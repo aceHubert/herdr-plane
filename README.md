@@ -1,0 +1,356 @@
+# plane-herdr：Plane + GitLab + herdr-core 调度系统（Mac 单机版 · Bun）
+
+Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）里拉起开发 Agent
+开发 → 提交 GitLab MR → MR 合并后自动清理 worktree 并关闭 Plane 单；
+MR 收到 `@plane` 评论时自动唤醒原 worktree 继续修改。
+
+> 🛠 **运维/卸载手册**：[`../plane-herdr-变更与卸载手册.md`](../plane-herdr-变更与卸载手册.md)
+> ——记录了三台机器（Mac / lejian_test_server / vps-relay）+ GitLab + Plane 应用层的全部改动点、
+> 密钥索引、已知坑和一键卸载顺序。
+
+**运行时为 Bun**（本机 1.4.5，经 nvm 的 npm 安装）：Webhook 服务用 `Bun.serve` 原生路由，
+队列用 `bun:sqlite`，零 npm 依赖、零 node_modules。
+
+## 流转图
+
+> 物理拓扑（实际部署）见[运维/卸载手册](../plane-herdr-变更与卸载手册.md)。
+
+### 1. 事件链路（打标签到 Agent 跑起来）
+
+```mermaid
+flowchart TD
+    T["Plane 工单打上 agent-ready 标签<br/>（单条可用 repo:frontend/test-pr 覆盖仓库）"]
+    T -->|"① 投递 X-Plane-Signature"| W["Mac daemon :8901<br/>tailnet 100.97.233.86 → Bun.serve"]
+    W --> P["② 解析<br/>labels UUID/对象 → 名称<br/>action 兼容 created/updated<br/>仓库：repo: 标签 &gt; 项目 description 首个 repo: 声明 &gt; 项目名"]
+    P --> C{"本地已有仓库？<br/>① WORKSPACE_ROOT 平铺<br/>② SEARCH_ROOTS 递归搜索"}
+    C -->|"都没有"| CL["GitLab API 搜 clone URL<br/>git clone → WORKSPACE_ROOT"]
+    C -->|"是"| Q
+    CL --> Q["③ work_bindings 入队（防重）"]
+    Q --> S["④ 调度：app 池并发 1（iOS/安卓/鸿蒙串行）<br/>普通池并发 3 · Event 唤醒 + 10s 轮询"]
+    S --> H["hc run --bg --name plane-仓库-seq<br/>--cwd 仓库 plane-worker | app-worker"]
+    H --> A["⑤ 按模板启动开发 Agent<br/>读取 Plane 工单 → 置 In Progress<br/>建 worktree → 开发 + 测试"]
+    A --> M["⑥ 提 GitLab MR<br/>Refs + Plane-Binding:id（待接入）"]
+
+    style T fill:#e1f5ff
+    style M fill:#fff3e0
+```
+
+### 2. 工单生命周期（work_bindings.status 状态机）
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued : webhook 入队
+
+    queued --> queued : dep-wait（上游未完结，10s 轮询复查）
+  queued --> running : 派发（并发池有空位且上游已完结）
+    running --> mr_open : MR open（Plane-Binding 绑定）
+    mr_open --> running : Note Hook @plane 评论<br/>（15s 聚合，原 worktree 唤醒重改）
+    running --> mr_open : 唤醒后推送完成
+
+    mr_open --> merged : MR merge
+    merged --> Done : 该工单全部绑定终结<br/>调 Plane API 置 Done
+
+    running --> failed : Reaper：会话死亡且未提 MR
+    running --> timeout : 超时 45min，hc kill
+    running --> mr_open : 会话死亡但已有 MR
+    mr_open --> closed : MR 被 close / herdr-ctl clean
+
+    failed --> queued : herdr-ctl retry（清旧现场）
+    timeout --> queued : herdr-ctl retry
+
+    note right of running
+        Reaper 每轮巡检：
+        · hc status = blocked → 告警等人工
+        · 会话不在 hc ls → 判定退出
+        · app 任务额外回收 ci- 临时模拟器
+    end note
+```
+
+### 3. 需求组织模式与状态流转（同需求 / 跨需求依赖 / 追加子项）
+
+#### 3.1 同一个需求、多个步骤：父项 + Sub-work items
+
+```mermaid
+flowchart TD
+    A["Plane：父 Work Item（需求本体）<br/>描述 / 引用 Pages 写清楚"] --> B["拆 Sub-work items 作为步骤清单"]
+    B --> C{"打 agent-ready"}
+    C -->|只打父项| D["派发一次<br/>一个 binding / worktree / 分支 / MR"]
+    C -->|"子项❌绝对不打<br/>（否则各开分支各提 MR）"| X["会被当独立单派发<br/>——禁止"]
+    D --> E["Agent 接单：Plane 父项 → In Progress"]
+    E --> F["Agent 按序完成子项<br/>逐个 → Done（进度看板）"]
+    F --> G["统一提交一个 MR"]
+    G --> H["MR merge → daemon 自动关父项 → Done"]
+
+    style X stroke-dasharray: 5 5
+```
+
+状态分工：**父项管生命周期**（In Progress → daemon 合并后置 Done），**子项管进度**（Agent 逐项勾）。
+Plane 无父子状态级联：Agent 漏勾会留下「父 Done / 子 Todo」脏状态，不影响调度（子项无标签不触发），人工补勾即可。
+
+#### 3.2 不同需求、有先后依赖：Blocked by
+
+```mermaid
+flowchart LR
+    A["单 B 打 agent-ready<br/>（可与 A 同时打）"] --> C{"派发前查 relations<br/>（任务#1：Blocked by 检查）"}
+    C -->|上游未完结| W["[dep-wait] 留在队列<br/>POLL 轮询复查"]
+    C -->|上游已完成 / 查询失败| D["正常派发"]
+    E["单 A：正常跑 → MR 合并<br/>→ Plane 自动关单"] -->|放行| C
+```
+
+依赖链下 B 从**合并后的新 main** 开独立分支（已含 A 的成果），各有各的 MR 与回滚能力。
+> 注：Blocked by 自动检查为主会话任务#1；合入前靠纪律控制——只给「依赖已清」的单打标签。
+
+#### 3.3 追加 Sub-work items：按父项所处阶段处理
+
+| 父项阶段 | 操作 | 原理 |
+|---|---|---|
+| Agent 还在跑（running） | `hc send plane-xxx "追加子项 X，读取并一并完成"` | 活会话直接补指令 |
+| MR 已提未合并（mr_open） | 同上 `hc send`，或在 MR 评论 `@plane 追加子项 X` | review 唤醒回同一 worktree |
+| 已合并关单（merged/Done） | ① 父单重开 In Progress ② 摘掉再重打 agent-ready | 标签变更触发重新派发；旧 binding 已终结不防重，**新 binding 从最新 main 增量执行** |
+
+> 注意：追加子项本身**不触发任何 webhook**（改的是子项、父项标签未变）——已关单后追加必须走手动重触发。
+
+## HTTP 路由（Bun.serve 原生 routes）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | Web 控制台（只读实时面板，见下节） |
+| GET | `/healthz` | 健康检查（隧道链路验证：服务器 `curl 127.0.0.1:9110/healthz`） |
+| GET | `/api/status` | 状态快照 JSON（绑定、计数、并发池；curl 排障可直接用） |
+| GET | `/api/events` | SSE：状态有变化时推送快照（15s 心跳；前端断流自动降级轮询） |
+| GET | `/api/log/:id` | 该绑定 hc 会话最近 200 行日志（去 ANSI 转义） |
+| POST | `/webhooks/plane` | 单/多 workspace 通用：验签时逐个尝试所有已配密钥 |
+| POST | `/webhooks/plane/workspaces/:key` | 按 workspace 精确验签：`key` 为 slug 或配置里的 UUID |
+| POST | `/webhooks/gitlab` | GitLab Merge Request Hook / Note Hook（`X-Gitlab-Token`） |
+
+## Web 控制台（只读实时面板）
+
+守护进程同端口内置控制台：浏览器打开 `http://127.0.0.1:8901/`（tailnet 内用 Mac 的 100.x 地址）。
+
+- **实时刷新**：`/api/events` SSE 推送，内容有变化才推一帧（运行时长/倒计时由前端本地走秒）；
+  SSE 断流 10s 后自动降级为 3s 轮询 `/api/status`，右上角指示灯区分 实时/轮询/离线。
+- **内容**：状态计数与过滤（活跃/全部/各状态）、并发池占用（App 池/普通池）、最近 50 条绑定
+  （仓库、平台、MR、待处理评审数、blocked 需人工、运行时长与超时进度条，>80% 变橙）。
+- **会话状态**：running 行的存活/退出/blocked 来自 Reaper 每轮的 `hc ls` / `hc get` 快照，
+  页脚显示快照时间（随 10s 调度轮询刷新）。
+- **日志弹窗**：点「日志」调 `/api/log/:id`（即 `hc read <会话> --lines 200`，已去 ANSI），
+  运行中的任务每 5s 自动刷新并滚到底部。
+- **一键接管**：running 且会话存活的行有「复制 attach」按钮，点击复制
+  `hc attach <会话>`（`blocked` 需人工的行同样用此命令进入处理），粘贴到终端即可接管；
+  经 tailnet 100.x 明文 http 访问时自动回退 `execCommand` 复制。
+- **只读无鉴权**：不含任何密钥，但会展示仓库/工单信息与 Agent 终端输出——仅限本机 / tailnet
+  私网访问，勿公网暴露；retry / clean 等写操作请用 `herdr-ctl`。
+- 页面 `src/web/dashboard.html` 经 Bun text import 打进 bundle（部署仍是单文件），改动后重跑
+  `./install.sh` 再 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon` 生效。
+
+## 文件清单
+
+> 带 🔑 的文件含真实密钥，已进 `.gitignore`，仓库只提交对应 `.example` 模板；
+> 全新 clone 后先 `cp xxx.example xxx` 填值再运行 `./install.sh`。
+
+
+| 文件 | 安装到 |
+|---|---|
+| `src/`（入口 `src/main.ts`，`bun build` 打包） | `~/bin/herdr_mac_daemon.js` 单文件 bundle（改码后重跑 `./install.sh` 即生效） |
+| `bin/herdr-ctl.ts` | `~/bin/herdr-ctl`（shebang `env bun`，无扩展名直接执行） |
+| `templates/herdr/*.md`（`plane-worker`、`app-worker`、`review-worker`） | `~/.config/herdr-core/templates/` 下同名文件 |
+| `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
+| `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent 通过 `HERDR_ENV_FILE` 指向它 |
+| `scripts/gen-launchd.ts` 生成 | `~/Library/LaunchAgents/com.herdr.mac-daemon.plist`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
+| `launchd/com.herdr.plane-tunnel.plist.disabled` | 需要服务器桥接链路时改名为 `.plist` 并 bootstrap（Plane webhook 直连 tailnet 时不需要） |
+
+`src/` 模块划分（依赖单向无环：基础设施 → 外部系统访问层 → 调度域 → HTTP 层 → `src/main.ts` 入口；`bin/` 只放 herdr-ctl CLI）：
+
+```
+src/config.ts        环境变量与常量（唯一配置来源）      src/plane.ts        Plane API 客户端 + 元数据缓存 + 关单
+src/log.ts           日志                               src/dependencies.ts 依赖门控（Blocked by 暂缓派发）
+src/sh.ts            子进程封装                         src/gitlab.ts       GitLab API + MR/Note 事件处理
+src/wake.ts          调度循环毫秒级唤醒                 src/repo.ts         仓库搜索/clone/平台检测 + 仓库名解析
+src/db.ts            SQLite 队列（work_bindings 等）    src/enqueue.ts      入队（webhook 与巡检共用）
+src/hc.ts            hc（herdr-core）CLI 封装           src/orchestrator.ts 调度循环 / Review 唤醒 / reaper
+src/cleanup.ts       worktree/模拟器回收                src/patrol.ts       兜底巡检（webhook 掉线补漏）
+src/trust.ts         各 Agent CLI 目录信任预置          src/webhooks.ts     Plane/GitLab Webhook 验签与处理
+src/web/             Web 控制台（/ 与 /api/*）
+src/env-file.ts      .env 解析与加载                    src/launchd.ts      LaunchAgent plist 渲染
+src/notify.ts        多渠道消息发送                     src/mr-notify.ts    工单/MR 状态多渠道通知（见 docs/notify.md）
+```
+
+常用命令（见 `package.json`）：`bun run dev`（前台 --watch 开发）、`bun run check`（构建校验）、
+`bun run start`（重启 LaunchAgent）、`bun run logs`（跟踪日志）、`bun run ls`（队列）。
+
+## 前置条件
+
+- **Bun**：本机已装（`bun 1.4.5`，位于 nvm node bin 下）。若换机/丢失：
+  `curl -fsSL https://bun.sh/install | bash` 或 `npm i -g bun`
+- 已安装 hc（herdr-core）≥ 0.1.22、所选 Agent CLI 和 tailscale。
+
+## 一、安装
+
+可在运行 `./install.sh` 前修改 `templates/herdr/` 中各角色的 `command`，详见「Agent 启动配置」。
+
+```bash
+cp .env.example .env  # 首次安装：填写真实地址与密钥
+./install.sh          # 打包 daemon bundle 到 ~/bin、安装模板、生成 LaunchAgent plist 并校验，不启动服务
+launchctl bootout gui/$(id -u)/com.herdr.mac-daemon 2>/dev/null
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist   # plist 有改动时需重新 bootstrap
+```
+
+> 本机 `.env` 的 `HOST=0.0.0.0` 不可删：Plane webhook 直连 `http://100.97.233.86:8901`（tailnet IP），
+> 只绑回环会拒收（症状：Plane webhook_logs 投递 500）。改端口需同步隧道 plist、Funnel 与 Plane/GitLab 后台的 Webhook 地址。
+
+然后手动完成：
+
+1. **编辑 `.env`**。把所有 `CHANGEME` 换成真实地址与密钥。生成的 plist `PATH` 已包含 bun、hc 所在目录及常用 bin 目录，Agent CLI 在其他目录时用 `EXTRA_PATH` 追加，再重跑 `./install.sh`（或 `bun run plist`）。
+2. **防休眠**：`sudo pmset -c sleep 0`（插电不休眠，防漏 Webhook、防中断模拟器）。
+3. **启动**：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist`
+   验证：`launchctl print gui/$(id -u)/com.herdr.mac-daemon | grep state` 为 running，
+   `tail -f ~/Library/Logs/herdr-mac-daemon.log` 出现 `[ready]`。
+4. **暴露 Webhook 入口**：
+   ```bash
+   launchctl load -w ~/Library/LaunchAgents/com.herdr.plane-tunnel.plist
+   # 验证：服务器上 curl http://127.0.0.1:9110/healthz 应返回 ok（经 nginx :8910 同理）
+   curl https://<你的Mac节点域名>.ts.net/webhooks/healthz   # 返回 ok 即链路通
+   ```
+
+## 二、Workspace 配置（单/多）
+
+### 单 workspace（默认）
+
+`.env` 里 `PLANE_WORKSPACES` 留空，用三件套：
+
+```bash
+PLANE_URL=https://plane.你的域名.com
+PLANE_WORKSPACE=你的workspace-slug
+PLANE_API_KEY=plane_api_你的密钥
+PLANE_WEBHOOK_SECRET=plane_wh_你的密钥
+```
+
+### 多 workspace
+
+改用 `PLANE_WORKSPACES`（JSON，键为 workspace slug；`id` 可选填 Plane workspace UUID）。在 `.env` 中写成一行并用单引号包裹：
+
+```bash
+PLANE_WORKSPACES='{"team-a":{"secret":"plane_wh_a","api_key":"plane_api_a","id":"uuid-a"},"team-b":{"secret":"plane_wh_b","api_key":"plane_api_b"}}'
+```
+
+- `PLANE_URL` 全局共用（所有 workspace 必须在同一 Plane 实例上）。
+- 每个 workspace 在 Plane 后台各建一条 Webhook（各自的 Secret key 填进对应项）。
+- Payload URL 两种填法都行：
+  - **推荐**：`https://<Mac节点>.ts.net/webhooks/plane/workspaces/<slug或uuid>`（精确匹配密钥）
+  - 或全部填裸 `https://<Mac节点>.ts.net/webhooks/plane`（daemon 按密钥自动识别归属）
+- 绑定表会记录每条 Work Item 的 workspace，关单时自动用对应 workspace 的 API Key。
+
+## 三、Agent 启动配置
+
+三个 Herdr 模板的头部各有一个可编辑的 `command`。调度器按模板名派发，Herdr 用该模板的命令启动交互式 Agent。模型和启动参数也可以按角色设置。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
+
+例如，使用 Codex 开发、Claude 验收时，在安装前修改这三处：
+
+- `templates/herdr/plane-worker.md` 和 `templates/herdr/app-worker.md` 使用 `command: codex --no-daemon --profile lj`。
+- `templates/herdr/review-worker.md` 使用 `command: claude`。
+
+模板中的 Codex 命令通过 `--profile lj` 使用 `~/.codex/lj.config.toml` 定义的模型服务，需在 Herdr 会话的登录 shell 环境中提供 `LJ_API_KEY`（如在 `~/.bash_profile` 中 `export`）。
+
+`./install.sh` 会安装仓库中的模板，并备份已有同名模板。改完仓库模板后重装，新启动的会话会采用更新后的命令。也可用 `DEFAULT_TEMPLATE`、`APP_TEMPLATE`、`REVIEW_TEMPLATE` 选择各自的 Herdr 模板。运行 `hc templates` 查看已安装的模板。
+
+## 四、Plane 后台配置
+
+1. **API Token**：每个 workspace 的 Workspace Settings → API tokens 各生成一个，
+   填入 `PLANE_WORKSPACES` 对应项（或单 workspace 的 `PLANE_API_KEY`）。
+2. **Webhook**：每个 workspace 的 Workspace Settings → Webhooks → Add webhook：
+   - URL：`https://<Mac节点>.ts.net/webhooks/plane/workspaces/<slug或uuid>`
+     （多 workspace 必须用带 key 的路径或各配裸路径；单 workspace 两种都行）
+   - Events 勾选 **Work items**（创建与更新）
+   - 建议顺手加内置过滤 **Label = agent-ready**，减少无效推送
+   - Secret key（`plane_wh_...`）填回 `.env` 并 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon`
+3. **命名约定**：仓库解析优先级为 `repo:xxx` 标签（单条覆盖）→ 项目 description 中首个
+   `repo:group/name` 声明（项目级默认，推荐写在这里，新单只打 agent-ready）→ Plane Project 名。
+   取到的末段必须与 GitLab 仓库 Path 完全一致（仅 `a-z 0-9 . _ -`），否则 clone 不到。
+
+## 五、GitLab 后台配置
+
+1. **PAT**：Preferences → Access Tokens，建一个带 `read_api` 的 Token
+   （用于按仓库名搜索 clone URL），填入 `.env` 的 `GITLAB_TOKEN`。
+2. **SSH 免密**：终端跑一次 `ssh -T git@你的GitLab域名` 把主机指纹写入 known_hosts，
+   且私钥已入 Keychain（`ssh-add --apple-use-keychain ~/.ssh/id_ed25519`）——
+   launchd 后台 clone 无人点确认。
+3. **Webhook**：群组（推荐）或各仓库 Settings → Webhooks：
+   - URL：`https://<Mac节点>.ts.net/webhooks/gitlab`
+   - Secret token：`openssl rand -hex 20` 生成，填入 `.env` 的 `GITLAB_WEBHOOK_TOKEN`
+   - Trigger 勾选 **Merge request events** 与 **Comments**
+   - 若私有化 GitLab 需回调内网地址，管理员在 Admin → Settings → Network →
+     Outbound requests 允许。
+
+## 六、端到端联调清单
+
+1. `LOG_RAW_PAYLOAD=1` 默认开启：第一次真实 Webhook 会把原始 payload 打进
+   `~/Library/Logs/herdr-mac-daemon.log`。**先核对其中的 `labels` / `sequence_id` /
+   `project` 字段形态**（Plane v2 的 labels 是 UUID 数组，daemon 自动做 UUID→名称映射，
+   映射失败会打 `[warn]`，对照日志修正）。
+2. 在 Plane 给一条测试 Work Item 打 `agent-ready` → 日志依次出现
+   `[enqueue] ws=...` →（本地无仓库时）`[clone]` → `[spawn] ... -> <repo>`。
+3. 用 `hc ls` 确认 `plane-<repo>-<seq>` 终端已启动。
+4. Agent 提交 MR 后，日志出现 MR 绑定记录；`herdr-ctl ls` 可核对（含 WS 列）。
+5. 在 MR 里留一条 `@plane` 评论 → 约 15 秒后日志出现 `[review]` + `[review-spawn]`。
+6. 合并 MR → 日志出现 `[merged]`；若该单只涉及这一个仓库，紧接 `[plane] ... 已自动关闭 Work Item`。
+7. 关闭（不合并）一条测试 MR → 日志出现 `[closed]`，worktree 被清，Plane 状态不变。
+8. `herdr-ctl ls / log <id> / retry <id> / clean <id>` 走一遍。
+
+> 冒烟已通过（本仓库开发期实测）：healthz、裸路径 try-all 验签、workspace 路径按 UUID
+> 精确验签、错密钥 401、GitLab 错 token 401、未知路径 404、双 workspace 入队字段、
+> 仓库缺失时标 failed 的失败回收。
+
+## 七、环境变量调参（.env）
+
+完整配置及注释见 [`.env.example`](.env.example)。新增或调整 [`src/config.ts`](src/config.ts) 的环境变量时，同步更新该示例。
+
+守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist 读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run start` 重启即可生效。plist 由 `scripts/gen-launchd.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh` 或 `bun run plist`，再重新 bootstrap。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PLANE_WORKSPACES` | 空 | 多 workspace JSON；设置后忽略单值三件套 |
+| `PLANE_URL` | 必填 | Plane 实例地址（全 workspace 共用） |
+| `PLANE_WORKSPACE` / `PLANE_API_KEY` / `PLANE_WEBHOOK_SECRET` | 单值回退 | `PLANE_WORKSPACES` 为空时生效 |
+| `SEARCH_ROOTS` | 空 | 额外的仓库搜索根目录，用冒号分隔，例如 `~/Desktop/lejian:~/Desktop/projects` |
+| `SEARCH_MAX_DEPTH` | 3 | 搜索最大下钻深度（遇 `.git` 即停不进仓库内部，跳过 node_modules 等目录，命中取最浅） |
+| `MAX_APP_CONCURRENT` | 1 | iOS/Android/鸿蒙仓并发（模拟器内存上限，串行最稳） |
+| `MAX_GENERAL_CONCURRENT` | 3 | 普通前后端仓并发 |
+| `MAX_WORKING_SECONDS` | 3600 | 工单处理时限（秒，含返修） |
+| `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | MR 交付或返修后的主会话空闲保留时间（秒），`0` 表示立即回收 |
+| `BOOT_GRACE_SEC` | 30 | 启动宽限期，防误判死亡 |
+| `REVIEW_TRIGGER_KEYWORD` | @plane | MR 评论触发词；留空则响应所有非系统评论 |
+| `REVIEW_DEBOUNCE_SEC` | 15 | 连续多条评论的聚合窗口 |
+| `TARGET_LABEL` | agent-ready | 触发标签 |
+| `PATROL_INTERVAL_MIN` | 60 | 兜底巡检间隔（分钟），负数关闭，`0` 使用默认值 |
+| `POLL_INTERVAL` | 10 | 空闲时槽位巡检间隔（秒） |
+| `GITLAB_GROUP` | 空 | 所有仓库同一群组时填写，免去 API 搜索 |
+| `LOG_RAW_PAYLOAD` | 1 | 联调期记录原始 payload，稳定后改 0 |
+| `FEISHU_WEBHOOK`、`DINGDING_WEBHOOK`、`WEIXIN_WEBHOOK`、`TELEGRAM_*`、`EMAIL_*`、`PUSHPLUS_TOKEN`、`SERVERPUSHKEY` | 空 | 通知渠道凭据；配置了哪个就向哪个发送工单与 MR 状态通知，可多选，见 [通知说明](docs/notify.md) |
+| `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed` | 启用的通知事件，另可选 `merged`、`closed` |
+| `EXTRA_PATH` | 空 | 生成 plist 时追加到 `PATH` 最前面的目录，冒号分隔 |
+| `PORT` | 8901 | 本地监听端口（改端口需同步隧道 plist 的 -R 转发目标与 Plane/GitLab 后台的 Webhook 地址） |
+
+## 八、已知限制与后续增强
+
+- **本地仓库搜索以 `.git` remote 为准**（remote URL 末段 === 仓库名即可命中，本地目录名可不同；
+  worktree 的 `.git` 文件或未配 remote 时退回目录名精确匹配）。遇 `.git` 即停止下钻——仓库内嵌套的
+  submodule/vendor 不算主仓；多命中取路径最浅并打 `[search]` 日志。
+  命中的已有工作副本直接复用（本地分支/stash 都在），
+  worktree 仍统一建在 `WORKSPACE_ROOT/.worktrees/` 下。匹配只缓存命中结果——手动 clone 新仓库后
+  无需重启 daemon 即可被发现。
+- **一个 Work Item 只绑一个仓库**（取第一个 `repo:` 标签，否则项目 description 首个
+  `repo:` 声明，再否则 Project 名）。
+  跨仓联调请拆成两条 Work Item；如需 fanout 可在 `enqueueWorkBinding` 里展开多个绑定。
+- **掉线推送按既定决策直接忽略**（Plane/GitLab webhook 失败会各自重试几次）。
+  双向兜底已内置，巡检每 `PATROL_INTERVAL_MIN`（默认 60）分钟一轮（启动 15s 后先跑）：
+  **GitLab 侧先做 MR 状态对账** —— `mr_open` 绑定查 GitLab API，实际已 merged/closed 的
+  按对应事件补收尾（清 worktree、杀会话、关单），与真实 webhook 走同一代码路径；
+  **Plane 侧再补漏** —— 扫带 `agent-ready` 但**从未有过绑定**的工单自动补入队
+  （已 merged/closed 的绑定视为终态不复活，completed/cancelled 工单跳过，
+  依赖门控在 dispatch 时照常拦截）。
+  手动补救：`herdr-ctl sync`（或 `bun run sync`）立即对账一次。
+- 旧版 Plane CE 的 API 路径可能是 `issues` 而非 `work-items`：关单函数已做 404 回退，
+  日志会标注实际使用的路径。
+- hc 终端名限 32 字符小写：超长 ident 自动回退 `plane-b<id>`。
+- 多个 **Plane 实例**（不同域名）暂不支持：`PLANE_URL` 只有一份；需要时把实例地址
+  下沉到 `PLANE_WORKSPACES` 每项即可扩展。

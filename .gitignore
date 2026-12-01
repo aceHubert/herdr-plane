@@ -1,0 +1,15 @@
+# ---- 含真实密钥/环境的配置（用对应 .example 作为模板） ----
+mcp/mcp-router-import.json
+server-deploy/plane-override.env
+
+# 运行产物
+__pycache__/
+*.log
+node_modules/
+.DS_Store
+
+# bun run build 产物
+dist/
+
+.env
+.env.local

@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>plane-herdr 控制台</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121821; --panel-2: #0e141c; --border: #1f2a37;
+    --text: #d7dee8; --muted: #7d8a9a; --accent: #58a6ff;
+    --queued: #8b949e; --working: #58a6ff; --publishing: #a371f7; --mr: #d29922; --merged: #3fb950;
+    --failed: #f85149; --timeout: #db6d28; --closed: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .numw { display: inline-block; min-width: 2ch; text-align: center; font-variant-numeric: tabular-nums; }
+  .nowrap { white-space: nowrap; }
+  a.mr-link { color: var(--mr); text-decoration: none; }
+  a.mr-link:hover { text-decoration: underline; }
+
+  header {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 18px; background: rgba(11, 15, 20, .92); backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 600; font-size: 14px; letter-spacing: .3px; white-space: nowrap; }
+  .brand .logo { color: var(--working); margin-right: 6px; }
+  .header-right { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: flex-end; }
+  .pools { display: flex; gap: 10px; }
+  .pool { color: var(--muted); white-space: nowrap; }
+  .pool b { color: var(--text); }
+  .pool.full b { color: var(--timeout); }
+  .conn { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
+  .conn .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .conn.ok .dot { background: var(--merged); box-shadow: 0 0 6px var(--merged); }
+  .conn.warn .dot { background: var(--mr); }
+  .conn.bad .dot { background: var(--failed); }
+
+  main { max-width: 1360px; margin: 0 auto; padding: 16px 18px 40px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 12px; border-radius: 999px; cursor: pointer;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    font: inherit; font-size: 12px;
+  }
+  .chip b { color: var(--text); font-size: 13px; font-weight: 600; }
+  .chip:hover { border-color: var(--accent); color: var(--text); }
+  .chip.on { border-color: var(--accent); background: rgba(88, 166, 255, .12); color: var(--text); }
+  .chip-dot { width: 7px; height: 7px; border-radius: 50%; }
+
+  .table-wrap { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; min-width: 1180px; }
+  th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  thead th {
+    position: sticky; top: 0; background: var(--panel-2); color: var(--muted);
+    font-weight: 500; font-size: 12px; white-space: nowrap;
+  }
+  tbody tr:hover { background: rgba(88, 166, 255, .05); }
+  tbody tr:last-child td { border-bottom: none; }
+  td .app { color: var(--mr); }
+
+  .badge {
+    --c: var(--muted);
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; color: var(--c);
+    background: color-mix(in srgb, var(--c) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--c) 45%, transparent);
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--c); }
+  .badge.active-pulse::before { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+
+  .tree { display: flex; flex-direction: column; gap: 4px; min-width: 260px; }
+  .tree-node { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+  .tree-branch { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .tree-status {
+    padding: 0 6px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border);
+  }
+  .tree-status.live { color: var(--working); border-color: rgba(88, 166, 255, .45); }
+  .tree-status.done { color: var(--merged); border-color: rgba(63, 185, 80, .45); }
+  .tree-status.blocked { color: var(--failed); border-color: var(--failed); font-weight: 600; }
+  .tree-status.error { color: var(--failed); background: rgba(248, 81, 73, .14); border-color: rgba(248, 81, 73, .6); font-weight: 600; }
+  .tree-status.finished { color: var(--muted); border-color: var(--border); }
+  .wt-hint { font-size: 11px; color: var(--muted); word-break: break-all; }
+
+  .notes { display: flex; gap: 4px; flex-wrap: wrap; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
+  .p-blocked { color: var(--failed); border: 1px solid var(--failed); }
+  .p-review { color: var(--mr); border: 1px solid var(--mr); }
+  .p-human { color: var(--timeout); border: 1px solid var(--timeout); }
+  .p-exited { color: var(--muted); border: 1px solid var(--muted); }
+
+  .run-cell { display: flex; flex-direction: column; gap: 3px; min-width: 90px; }
+  .runbar { display: block; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
+  .runbar i { display: block; height: 100%; width: 0; background: var(--working); transition: width .5s linear; }
+  .runbar i.warn { background: var(--timeout); }
+
+  .log-btn {
+    font: inherit; font-size: 12px; padding: 2px 8px; border-radius: 6px; cursor: pointer;
+    background: transparent; border: 1px solid var(--border); color: var(--muted);
+  }
+  .log-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .log-btn.copied { border-color: var(--merged); color: var(--merged); }
+  .log-btn.copy-fail { border-color: var(--failed); color: var(--failed); }
+  .mini-btn { font-size: 11px; padding: 1px 6px; }
+
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  footer { margin-top: 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  footer b { color: var(--text); font-weight: 500; }
+  .pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px;
+           color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .pager[hidden] { display: none; }
+  .log-btn:disabled { opacity: .45; cursor: default; }
+
+  .modal { position: fixed; inset: 0; z-index: 100; background: rgba(4, 7, 11, .7);
+           display: flex; align-items: center; justify-content: center; padding: 24px; }
+  .modal[hidden] { display: none; }
+  .modal-box { width: min(980px, 100%); max-height: 86vh; display: flex; flex-direction: column;
+               background: var(--panel); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+  .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 10px;
+                padding: 10px 14px; border-bottom: 1px solid var(--border); font-weight: 600; }
+  .modal-head .mono { color: var(--muted); font-weight: 400; }
+  .modal-head .btns { display: flex; gap: 8px; }
+  .modal-box pre { margin: 0; padding: 14px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+                   font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #b9c4d0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">◈</span>plane-herdr 控制台</div>
+  <div class="header-right">
+    <span id="pools" class="pools"></span>
+    <span id="updated" class="muted"></span>
+    <span id="conn" class="conn"><i class="dot"></i><span id="connText">连接中</span></span>
+  </div>
+</header>
+<main>
+  <div id="stats" class="stats"></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>ID</th><th>IDENT</th><th>仓库</th><th>WS</th><th>平台</th>
+        <th>状态</th><th>会话树 / 阶段</th><th>MR</th><th>附注</th><th>时间</th><th></th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="empty" class="empty">加载中…</div>
+  </div>
+  <div id="pager" class="pager" hidden></div>
+  <footer id="footer"></footer>
+</main>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span id="modalTitle"></span>
+      <span class="btns">
+        <button id="modalRefresh" class="log-btn" type="button">刷新</button>
+        <button id="modalClose" class="log-btn" type="button">关闭</button>
+      </span>
+    </div>
+    <pre id="modalBody"></pre>
+  </div>
+</div>
+
+<script>
+"use strict";
+const STATUS = {
+  queued:     { label: "排队中", color: "var(--queued)" },
+  working:    { label: "处理中", color: "var(--working)" },
+  publishing: { label: "发布中", color: "var(--publishing)" },
+  mr_open:    { label: "MR 待审", color: "var(--mr)" },
+  merged:     { label: "已合并", color: "var(--merged)" },
+  failed:     { label: "失败",   color: "var(--failed)" },
+  timeout:    { label: "超时",   color: "var(--timeout)" },
+  closed:     { label: "已关闭", color: "var(--closed)" },
+};
+const STATUS_KEYS = Object.keys(STATUS);
+const ACTIVE_SET = new Set(["queued", "working", "publishing", "mr_open"]);
+const CONN = {
+  live: ["实时", "ok"], polling: ["轮询", "warn"],
+  reconnecting: ["重连中", "warn"], connecting: ["连接中", "warn"], offline: ["离线", "bad"],
+};
+const NODE_STATUS_ZH = {
+  working: "工作中", idle: "等待中", done: "本轮完成", blocked: "已阻塞", error: "异常",
+};
+
+let snap = null;
+let filter = "active";
+let page = 1;
+let pageSize = 50;
+let offsetMs = 0;
+let connMode = "connecting";
+let lastMsgAt = 0;
+
+// 浏览器 URL 参数初始化视图（?page=&pageSize=&status=），便于刷新保持与链接分享
+{
+  const p = new URLSearchParams(location.search);
+  const num = (v) => { const x = Number(v); return Number.isInteger(x) && x > 0 ? x : 0; };
+  const qPage = num(p.get("page")); if (qPage > 0) page = qPage;
+  const qSize = num(p.get("pageSize")); if (qSize > 0) pageSize = Math.min(200, qSize);
+  const qStatus = (p.get("status") || "").trim();
+  if (qStatus === "all" || qStatus === "active" || STATUS_KEYS.includes(qStatus)) filter = qStatus;
+}
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const nowS = () => (Date.now() + offsetMs) / 1000;
+const pageQuery = () => "?page=" + page + "&pageSize=" + pageSize + (filter === "all" ? "" : "&status=" + filter);
+
+function fmtDur(sec) {
+  if (!Number.isFinite(sec) || sec < 0) sec = 0;
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+               : `${m}:${String(s).padStart(2, "0")}`;
+}
+function fmtRel(epochSec) {
+  const d = nowS() - epochSec;
+  if (d < 0 || d < 5) return "刚刚";
+  if (d < 60) return `${Math.floor(d)} 秒前`;
+  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`;
+  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`;
+  return `${Math.floor(d / 86400)} 天前`;
+}
+
+function countOf(k) { return (snap && snap.counts[k]) || 0; }
+function activeCount() { return [...ACTIVE_SET].reduce((n, k) => n + countOf(k), 0); }
+function totalCount() { return STATUS_KEYS.reduce((n, k) => n + countOf(k), 0); }
+
+function renderConn() {
+  const [text, cls] = CONN[connMode] || ["未知", "warn"];
+  $("conn").className = "conn " + cls;
+  $("connText").textContent = text;
+}
+
+function renderStats() {
+  const chip = (key, label, n, color) =>
+    `<button class="chip${filter === key ? " on" : ""}" data-filter="${key}" type="button">` +
+    `<span class="chip-dot" style="background:${color}"></span>${label}<b>${n}</b></button>`;
+  const parts = [
+    chip("active", "活跃", activeCount(), "var(--text)"),
+    chip("all", "全部", totalCount(), "var(--accent)"),
+  ];
+  for (const k of STATUS_KEYS) parts.push(chip(k, STATUS[k].label, countOf(k), STATUS[k].color));
+  $("stats").innerHTML = parts.join("");
+  for (const el of $("stats").querySelectorAll("[data-filter]")) {
+    el.addEventListener("click", () => {
+      if (filter === el.dataset.filter) return;
+      filter = el.dataset.filter;
+      page = 1;
+      reloadView();
+    });
+  }
+}
+
+function renderPools() {
+  const one = (name, p) =>
+    `<span class="pool${p.used >= p.max ? " full" : ""}">${name} <b>${p.used}</b>/${p.max}</span>`;
+  $("pools").innerHTML = one("App 池", snap.pools.app) + one("普通池", snap.pools.general);
+}
+
+function renderNodeStatus(n) {
+  if (n.state !== "live") {
+    const exitDetail = [n.reason, n.exit_code !== null && n.exit_code !== undefined ? `code=${n.exit_code}` : "", n.signal ? `sig=${n.signal}` : ""]
+      .filter(Boolean).join(" ");
+    const label = exitDetail ? `已退出 (${exitDetail})` : "已退出";
+    return `<span class="tree-status finished">${esc(label)}</span>`;
+  }
+  if (n.status === "blocked") {
+    return `<span class="tree-status blocked">已阻塞</span>`;
+  }
+  if (n.status) {
+    const cls = n.status === "done" ? "done" : n.status === "error" ? "error" : "live";
+    return `<span class="tree-status ${cls}">${esc(NODE_STATUS_ZH[n.status] || n.status)}</span>`;
+  }
+  // 缺少 Agent 状态时只显示终端存活情况
+  return `<span class="tree-status live">存活</span>`;
+}
+
+function renderTreeNode(bindingId, node, prefix, isLast) {
+  const connector = prefix === "" ? "" : (isLast ? "└─ " : "├─ ");
+  const label = node.template || node.name || node.agent || "terminal";
+  const logBtn = `<button class="log-btn mini-btn" data-log="${bindingId}" data-terminal="${esc(node.address)}" type="button">日志</button>`;
+  const attachBtn = node.state === "live"
+    ? `<button class="log-btn mini-btn" data-attach="${esc(node.address)}" type="button" title="${esc((snap.hcBin || "hc") + " attach " + node.address)}">复制 attach</button>`
+    : "";
+  const row = `<div class="tree-node">` +
+    (prefix ? `<span class="tree-branch">${esc(prefix + connector)}</span>` : "") +
+    `<span class="mono">${esc(node.address)}</span>` +
+    `<span class="muted">${esc(label)}</span>` +
+    renderNodeStatus(node) +
+    logBtn + attachBtn +
+    `</div>`;
+  const childPrefix = prefix === "" ? "  " : prefix + (isLast ? "   " : "│  ");
+  const childrenHtml = (node.children || [])
+    .map((c, idx, arr) => renderTreeNode(bindingId, c, childPrefix, idx === arr.length - 1))
+    .join("");
+  return row + childrenHtml;
+}
+
+function sessionTreeCellHtml(r) {
+  const ls = r.loop_state;
+  const phaseMap = {
+    developing: "开发中", awaiting_review: "等待验收", fixing: "返修中",
+    ready_to_publish: "待交付", delivered: "已交付", needs_human: "待人工",
+  };
+  const mf = ls && ls.mr_fix;
+  const phaseTag = ls
+    ? (mf && (mf.status === "in_progress" || mf.status === "prepared" || mf.status === "needs_human")
+      ? `<span class="muted">MR批次(${esc(mf.status)}${mf.round ? ` · R${mf.round}/${mf.max_rounds || 3}` : ""})</span>`
+      : `<span class="muted">${esc(phaseMap[ls.phase] || ls.phase)}${ls.round ? ` · R${ls.round}/${ls.max_rounds || 3}` : ""}</span>`)
+    : "";
+  const iw = ls && ls.idle_window;
+  const idleTag = (r.status === "mr_open" && iw && !iw.recycled_at && r.session_tree && r.session_tree.state === "live")
+    ? `<span class="muted" data-idle-deadline="${iw.deadline_at}">空闲保留中</span>`
+    : "";
+  if (r.session_tree) {
+    const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
+      ? `<div class="wt-hint mono">worktree: ${esc(r.worktree_path)}</div>`
+      : "";
+    return `<div class="tree">${renderTreeNode(r.id, r.session_tree, "", true)}${phaseTag}${idleTag}${wtTip}</div>`;
+  }
+  const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0;
+  const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
+    ? `<div class="wt-hint mono">worktree: ${esc(r.worktree_path)}</div>`
+    : "";
+  if (hasArtifacts || phaseTag) {
+    return `<div class="tree"><span class="muted">${r.status === "queued" ? "尚未启动" : "终端已回收"}</span>${phaseTag}${wtTip}</div>`;
+  }
+  return '<span class="muted">—</span>';
+}
+
+function rowHtml(r) {
+  const st = STATUS[r.status] || { label: r.status, color: "var(--muted)" };
+  const isWorking = r.status === "working";
+  const started = r.working_started_at || r.started_at;
+  let timeHtml;
+  if (isWorking && started) {
+    timeHtml = `<div class="run-cell"><span class="mono" data-elapsed="${started}"></span>` +
+               `<span class="runbar"><i></i></span></div>`;
+  } else {
+    timeHtml = `<span class="muted nowrap" data-rel="${r.created_at}"></span>`;
+  }
+  const notes = [];
+  if (r.blocked) notes.push('<span class="pill p-blocked">终端已阻塞</span>');
+  if (r.needs_human) notes.push('<span class="pill p-human">人工处理</span>');
+  if (r.fail_reason) notes.push(`<span class="pill p-blocked">${esc(r.fail_reason)}</span>`);
+  if (r.pending_notes > 0) notes.push(`<span class="pill p-review">评审 ${r.pending_notes}</span>`);
+  if (isWorking && r.live === false && snap.hcAt > (started || 0) * 1000) {
+    notes.push('<span class="pill p-exited">主终端已退出</span>');
+  }
+
+  const platform = r.is_app === 1
+    ? `<span class="app">${esc(r.platform_hint || "App")}</span>`
+    : (r.is_app === 0 ? `<span class="muted">${esc(r.platform_hint || "General")}</span>` : '<span class="muted">识别中</span>');
+  const mrCell = r.mr_iid
+    ? (r.mr_url
+        ? `<a class="mr-link" href="${esc(r.mr_url)}" target="_blank" rel="noopener">!${r.mr_iid}</a>`
+        : `!${r.mr_iid}`)
+    : '<span class="muted">—</span>';
+
+  const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0 || r.loop_state;
+  const reportsBtn = hasArtifacts
+    ? `<button class="log-btn" data-reports="${r.id}" type="button">报告/材料</button>`
+    : "";
+
+  return `<tr>
+    <td class="mono muted">#${r.id}</td>
+    <td class="mono" title="${esc(r.prompt_title)}">${esc(r.ident)}</td>
+    <td>${esc(r.repo_name)}</td>
+    <td class="muted">${esc(r.ws || "—")}</td>
+    <td class="nowrap">${platform}</td>
+    <td><span class="badge${isWorking ? " active-pulse" : ""}" style="--c:${st.color}">${st.label}</span></td>
+    <td>${sessionTreeCellHtml(r)}</td>
+    <td class="mono">${mrCell}</td>
+    <td><span class="notes">${notes.join("") || '<span class="muted">—</span>'}</span></td>
+    <td class="nowrap">${timeHtml}</td>
+    <td class="nowrap">${reportsBtn}</td>
+  </tr>`;
+}
+
+function renderRows() {
+  const rows = snap.bindings || [];
+  const empty = $("empty");
+  if (!rows.length) {
+    empty.hidden = false;
+    empty.textContent = (snap.total ?? 0) > 0
+      ? "没有更多数据"
+      : (filter === "all" ? "队列为空：给 Plane 工单打上 agent-ready 标签试试" : "当前过滤条件下没有绑定");
+    $("rows").innerHTML = "";
+    return;
+  }
+  empty.hidden = true;
+  $("rows").innerHTML = rows.map(rowHtml).join("");
+  for (const btn of $("rows").querySelectorAll("[data-log]")) {
+    btn.addEventListener("click", () => openLog(Number(btn.dataset.log), btn.dataset.terminal || ""));
+  }
+  for (const btn of $("rows").querySelectorAll("[data-reports]")) {
+    btn.addEventListener("click", () => { void openReports(Number(btn.dataset.reports)); });
+  }
+  for (const btn of $("rows").querySelectorAll("[data-attach]")) {
+    btn.addEventListener("click", () => { void copyAttachCmd(btn); });
+  }
+  updateTimes();
+}
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* 无 clipboard API */ }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.cssText = "position:fixed;opacity:0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* 兜底也失败 */ }
+  ta.remove();
+  return ok;
+}
+
+async function copyAttachCmd(btn) {
+  const cmd = `${snap.hcBin || "hc"} attach ${btn.dataset.attach}`;
+  const ok = await copyText(cmd);
+  btn.textContent = ok ? "已复制 ✓" : "复制失败";
+  btn.classList.toggle("copied", ok);
+  btn.classList.toggle("copy-fail", !ok);
+  setTimeout(() => {
+    btn.textContent = "复制 attach";
+    btn.classList.remove("copied", "copy-fail");
+  }, 1400);
+}
+
+function renderFooter() {
+  const hcAgo = snap.hcAt ? Math.max(0, Math.floor((nowS() * 1000 - snap.hcAt) / 1000)) : null;
+  const maxMin = Math.round(((snap.maxWorkingSec || snap.maxRunSec || 0) / 60));
+  $("footer").innerHTML =
+    `守护进程已运行 <b data-boot></b> · hc 会话快照 ${hcAgo === null ? "—" : `<span class="numw">${hcAgo}</span> 秒前`} · ` +
+    `调度轮询 ${snap.pollIntervalSec}s · 单工单上限 ${maxMin} 分钟 · ` +
+    `本页 ${snap.bindings.length} · 共 ${snap.total ?? snap.bindings.length} 条 · workspaces: <b>${esc((snap.workspaces || []).join(", ") || "—")}</b>`;
+  updateBoot();
+}
+
+function updateBoot() {
+  const el = document.querySelector("[data-boot]");
+  if (el && snap) el.textContent = fmtDur((nowS() * 1000 - snap.bootAt) / 1000);
+}
+
+function updateTimes() {
+  if (!snap) return;
+  const maxSec = snap.maxWorkingSec || snap.maxRunSec || 3600;
+  for (const el of document.querySelectorAll("[data-elapsed]")) {
+    const started = Number(el.dataset.elapsed);
+    el.textContent = fmtDur(nowS() - started);
+    const bar = el.closest(".run-cell")?.querySelector("i");
+    if (bar) {
+      const pct = Math.min(100, ((nowS() - started) / maxSec) * 100);
+      bar.style.width = pct.toFixed(1) + "%";
+      bar.classList.toggle("warn", pct > 80);
+    }
+  }
+  for (const el of document.querySelectorAll("[data-rel]")) el.textContent = fmtRel(Number(el.dataset.rel));
+  for (const el of document.querySelectorAll("[data-idle-deadline]")) {
+    const left = Math.max(0, Math.floor(Number(el.dataset.idleDeadline) - nowS()));
+    el.textContent = left > 0 ? `空闲保留 ${fmtDur(left)}` : "空闲窗口已到期（待回收）";
+  }
+  $("updated").innerHTML = lastMsgAt ? `更新于 <span class="numw">${Math.floor((Date.now() - lastMsgAt) / 1000)}</span> 秒前` : "";
+}
+
+/** 分页条：总数不超过一页时隐藏；翻页后带当前过滤条件重新拉取并重建 SSE。 */
+function renderPager() {
+  const el = $("pager");
+  const total = snap.total ?? 0;
+  const size = snap.pageSize ?? 50;
+  const totalPages = Math.max(1, Math.ceil(total / size));
+  if (total <= size) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML =
+    `<span>共 ${total} 条 · 第 ${snap.page}/${totalPages} 页</span>` +
+    `<button class="log-btn mini-btn" data-pg="prev" type="button"${snap.page <= 1 ? " disabled" : ""}>上一页</button>` +
+    `<button class="log-btn mini-btn" data-pg="next" type="button"${snap.page >= totalPages ? " disabled" : ""}>下一页</button>`;
+  for (const btn of el.querySelectorAll("[data-pg]")) {
+    btn.addEventListener("click", () => {
+      const np = (snap.page || 1) + (btn.dataset.pg === "prev" ? -1 : 1);
+      if (np < 1 || np > totalPages) return;
+      page = np;
+      reloadView();
+    });
+  }
+}
+
+function render() {
+  if (!snap) return;
+  renderStats(); renderPools(); renderRows(); renderFooter(); renderConn(); renderPager();
+}
+
+let es = null;
+function connectES() {
+  if (es) es.close();
+  es = new EventSource("/api/events" + pageQuery());
+  es.addEventListener("snapshot", (e) => {
+    snap = JSON.parse(e.data);
+    offsetMs = snap.serverNow - Date.now();
+    lastMsgAt = Date.now();
+    connMode = "live";
+    if (snap.page) page = snap.page;
+    if (snap.pageSize) pageSize = snap.pageSize;
+    render();
+  });
+  es.onerror = () => { if (connMode === "live") connMode = "reconnecting"; renderConn(); };
+}
+
+/** 翻页/切过滤：立即拉取当前页，让 SSE 跟随新的分页参数，并同步到地址栏。 */
+function reloadView() {
+  history.replaceState(null, "", location.pathname + pageQuery());
+  fetchStatus().then(() => connectES());
+}
+connectES();
+
+async function fetchStatus() {
+  try {
+    const r = await fetch("/api/status" + pageQuery());
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    snap = await r.json();
+    offsetMs = snap.serverNow - Date.now();
+    lastMsgAt = Date.now();
+    if (snap.page) page = snap.page;
+    if (snap.pageSize) pageSize = snap.pageSize;
+    render();
+    return true;
+  } catch { return false; }
+}
+fetchStatus().then((ok) => { if (!ok) { connMode = "offline"; renderConn(); } });
+
+setInterval(() => {
+  if (connMode === "live" && Date.now() - lastMsgAt < 10000) return;
+  fetchStatus().then((ok) => {
+    connMode = ok ? (es.readyState === 1 ? "live" : "polling") : "offline";
+    renderConn();
+  });
+}, 3000);
+
+setInterval(() => { updateTimes(); updateBoot(); }, 1000);
+
+let modalMode = null, modalBinding = null, modalTerminal = "", modalTimer = null;
+
+function isNearBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+}
+
+async function refreshLog(initial = false) {
+  if (!modalBinding || modalMode !== "log") return;
+  const body = $("modalBody");
+  const reqId = modalBinding.id;
+  const reqTerminal = modalTerminal;
+  if (initial) body.textContent = "加载中…";
+  try {
+    const qs = reqTerminal ? `?terminal=${encodeURIComponent(reqTerminal)}` : "";
+    const r = await fetch(`/api/log/${reqId}${qs}`);
+    const data = await r.json();
+    if (modalMode !== "log" || !modalBinding || modalBinding.id !== reqId || modalTerminal !== reqTerminal) return;
+    const srcTag = data.source === "archived" ? "[已归档离线日志]\n" : "";
+    const nextText = srcTag + (data.text || data.error || "（无输出）");
+    const stickBottom = initial || isNearBottom(body);
+    const prevTop = body.scrollTop;
+    if (body.textContent !== nextText) body.textContent = nextText;
+    body.scrollTop = stickBottom ? body.scrollHeight : prevTop;
+  } catch (e) {
+    if (initial && modalMode === "log" && modalBinding && modalBinding.id === reqId && modalTerminal === reqTerminal) {
+      body.textContent = "加载失败: " + e;
+    }
+  }
+}
+
+function openLog(id, terminal = "") {
+  const r = (snap && snap.bindings.find((b) => b.id === id)) || { id };
+  modalMode = "log";
+  modalBinding = r;
+  modalTerminal = terminal;
+  $("modalTitle").innerHTML = `#${r.id} · ${esc(r.ident)} <span class="mono">hc: ${esc(terminal || r.hc_session || "?")}</span>`;
+  $("modalRefresh").hidden = false;
+  $("modal").hidden = false;
+  refreshLog(true);
+  clearInterval(modalTimer);
+  modalTimer = setInterval(() => {
+    const cur = snap && snap.bindings.find((b) => b.id === id);
+    if (cur && cur.status === "working") refreshLog(false);
+  }, 5000);
+}
+
+async function openReports(id) {
+  const r = (snap && snap.bindings.find((b) => b.id === id)) || { id };
+  modalMode = "reports";
+  modalBinding = r;
+  modalTerminal = "";
+  clearInterval(modalTimer); modalTimer = null;
+  $("modalRefresh").hidden = true;
+  $("modalTitle").innerHTML = `#${r.id} · ${esc(r.ident)} <span class="mono">验收报告与排障材料</span>`;
+  $("modalBody").textContent = "加载中…";
+  $("modal").hidden = false;
+  try {
+    const res = await fetch(`/api/reports/${id}`);
+    const data = await res.json();
+    const parts = [];
+    const b = data.binding || {};
+    parts.push(
+      `=== 工单信息 ===\n` +
+      `状态: ${b.status || "-"} | trunk: ${b.trunk || "-"} | needs_human: ${b.needs_human || 0}\n` +
+      `worktree: ${b.worktree_path || "-"}\n` +
+      `fail_reason: ${b.fail_reason || "-"}\n` +
+      `MR: ${b.mr_iid ? "!" + b.mr_iid + " " + (b.mr_url || "") : "-"}`
+    );
+    if (data.resumeContext) {
+      parts.push(`=== 续接记录 (resume-context.json) ===\n` + JSON.stringify(data.resumeContext, null, 2));
+    }
+    if (data.state) {
+      parts.push(`=== 协议状态 (state.json) ===\n` + JSON.stringify(data.state, null, 2));
+    }
+    if (data.reviewNotes && data.reviewNotes.length) {
+      const noteLines = data.reviewNotes.map((n) =>
+        `- #${n.id} [${n.handled ? "已处理" : "待处理"}] @${n.author}${n.file_loc ? ` (${n.file_loc})` : ""}: ${n.note}`
+      );
+      parts.push(`=== MR 评论记录 (${data.reviewNotes.length}) ===\n` + noteLines.join("\n"));
+    }
+    if (data.batches && data.batches.length) {
+      for (const bat of data.batches) {
+        parts.push(`=== MR 返修批次: ${bat.name} ===\n${bat.content}`);
+      }
+    }
+    if (data.reports && data.reports.length) {
+      for (const rep of data.reports) {
+        parts.push(`=== 报告: ${rep.name} ===\n${rep.content}`);
+      }
+    } else {
+      parts.push(`=== 报告 ===\n（尚无验收报告）`);
+    }
+    if (data.archivedLogs && data.archivedLogs.length) {
+      for (const lg of data.archivedLogs) {
+        parts.push(`=== 归档日志: ${lg.name} ===\n${lg.content}`);
+      }
+    }
+    $("modalBody").textContent = parts.join("\n\n");
+  } catch (e) {
+    $("modalBody").textContent = "加载失败: " + e;
+  }
+}
+
+function closeLog() {
+  modalMode = null; modalBinding = null; modalTerminal = "";
+  clearInterval(modalTimer); modalTimer = null;
+  $("modal").hidden = true;
+}
+$("modalClose").addEventListener("click", closeLog);
+$("modalRefresh").addEventListener("click", () => { void refreshLog(false); });
+$("modal").addEventListener("click", (e) => { if (e.target === $("modal")) closeLog(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLog(); });
+</script>
+</body>
+</html>

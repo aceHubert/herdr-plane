@@ -1,0 +1,39 @@
+# Repository Guidelines
+
+## 项目结构
+
+`plane-herdr` 是运行在 macOS 上的 Bun 守护进程。`src/main.ts` 注册 HTTP 路由，`src/webhooks.ts` 接收 Plane 和 GitLab 事件，`src/db.ts` 保存 SQLite 队列，`src/orchestrator.ts` 调度 herdr-core 会话。
+
+- 修改管理命令时查看 `bin/herdr-ctl.ts`。控制台页面和只读 API 位于 `src/web/`，其中 `dashboard.html` 随守护进程打包。
+- 开发与评审 Agent 的 Herdr 模板位于 `templates/herdr/`。运行配置写在 Git 忽略的 `.env`（注释见 `.env.example`），LaunchAgent plist 由 `scripts/gen-launchd.ts` 生成，`launchd/` 只保留隧道示例，服务端部署文件位于 `server-deploy/`，MCP 配置示例位于 `mcp/`。
+
+## 本地开发与构建
+
+在仓库根目录执行以下命令。启动守护进程前，确认 `hc` 在 `PATH` 中，并按 README 配置测试工作区。
+
+- `bun run dev` 在前台启动守护进程，并监听源码变更。
+- `bun run check` 分别打包守护进程和 CLI，检查两个入口能否构建。
+- `bun run build` 生成单文件产物 `dist/index.js`。
+- `bun run ls` 查看队列中的工单及其状态。
+
+## 代码风格与命名
+
+TypeScript 使用 ES 模块、两空格缩进、双引号和分号。函数和变量采用 `camelCase`，类型采用 `PascalCase`，配置常量采用 `UPPER_SNAKE_CASE`。新增配置集中在 `src/config.ts`。仓库尚未配置格式化或 lint 工具，修改时沿用相邻代码的排版。
+
+## 测试与验证
+
+测试位于 `tests/`，没有覆盖率门槛。提交前运行 `bun run check` 和 `bun run test`。修改路由后，在本地服务运行时执行 `curl -fsS http://127.0.0.1:8901/healthz`，预期响应为 `ok`。修改调度逻辑时，按 README 的「端到端联调清单」给测试工单添加 `agent-ready` 标签，核对入队、会话启动和合并请求绑定。
+
+## 提交与合并请求
+
+当前仓库尚无提交历史。每次提交聚焦一项改动，并在提交说明中写明行为变化。处理 Plane 工单时，GitLab 合并请求标题采用 `feat(<ident>): <简短标题>` 或 `fix(<ident>): <简短标题>`。描述中列出改动摘要、验证命令及结果，用 `Refs <ident>` 关联工单，以免提前关单。末行原样保留任务提供的 `Plane-Binding: <id>`。
+
+## 配置与凭据
+
+从相应的 `.example` 复制本地配置。提交配置变更时只更新示例中的占位值，将真实的 Plane API 密钥、GitLab 令牌和 Webhook 密钥保存在 Git 忽略的本地文件中。
+
+## Execution Plans & Histories
+
+- **执行计划**：跨会话、涉及架构风险或需要分阶段验证的任务，从[执行计划模板](docs/exec-plans/templates/execution-plan.md)创建计划，放入 `docs/exec-plans/active/`。随进度更新决策和验证结果，完成后移至 `completed/`，延后处理的问题记入[技术债清单](docs/exec-plans/tech-debt-tracker.md)。详见[计划指南](docs/PLANS_GUIDE.md)。
+- **变更历史**：实际修改仓库的任务完成后，按[历史模板](docs/histories/template.md)填写 Git 作者、变更摘要与行数统计，保存为 `docs/histories/YYYY-MM/YYYYMMDD-HHmm-task-slug.md`。同一任务持续更新同一份记录。详见[历史指南](docs/HISTORY_GUIDE.md)。
+- 纯问答、调研，以及仅在 `docs/` 下创建或更新调研、评估、报告或执行计划的任务，免写历史。

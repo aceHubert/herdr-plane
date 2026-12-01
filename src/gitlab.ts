@@ -1,0 +1,522 @@
+/** GitLab：主分支探测 / 项目 ID 解析 / MR 交付核对 + PAT 搜 clone URL + MR / Note Webhook 事件处理。 */
+import { ACTIVE_STATUSES, dbGet, dbRun } from "./db";
+import { cleanupBindingTerminals, cleanupBindingWorkspace, saveBindingResumeSnapshot } from "./cleanup";
+import { BINDING_RE, GITLAB_GROUP, GITLAB_TOKEN, GITLAB_URL, REVIEW_TRIGGER_KEYWORD, WORKER_IDLE_TIMEOUT_SECONDS } from "./config";
+import { log } from "./log";
+import { notifyBinding } from "./mr-notify";
+import { closePlaneWorkItem } from "./plane";
+import { bindingArtifactDir, ensureLoopStateForBinding, markIdleRecycled, openIdleWindow, readLoopState } from "./review_protocol";
+import { sh } from "./sh";
+import { wakeNow } from "./wake";
+
+/** 探测仓库默认主分支：
+ * 1. git symbolic-ref --short refs/remotes/origin/HEAD -> 去 origin/
+ * 2. git ls-remote --heads origin master -> master
+ * 3. git ls-remote --heads origin main -> main
+ * 4. 当前分支上溯第一个远端分支
+ * 5. 都失败返回 null
+ */
+export function detectTrunk(repoDir: string): string | null {
+  const sym = sh(["git", "-C", repoDir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], 10000);
+  if (sym.code === 0) {
+    const ref = sym.stdout.trim();
+    if (ref) return ref.replace(/^origin\//, "");
+  }
+
+  for (const cand of ["master", "main"]) {
+    const ls = sh(["git", "-C", repoDir, "ls-remote", "--heads", "origin", cand], 15000);
+    if (ls.code === 0 && ls.stdout.trim()) return cand;
+  }
+
+  const upstream = sh(["git", "-C", repoDir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], 10000);
+  if (upstream.code === 0) {
+    const ref = upstream.stdout.trim();
+    if (ref.startsWith("origin/") && ref !== "origin/HEAD") return ref.slice("origin/".length);
+  }
+
+  const deco = sh(
+    ["git", "-C", repoDir, "log", "--decorate=short", "--simplify-by-decoration", "--format=%D", "-n", "20"],
+    10000,
+  );
+  if (deco.code === 0) {
+    for (const line of deco.stdout.split("\n")) {
+      for (const part of line.split(",")) {
+        const ref = part.trim().replace(/^HEAD ->\s*/, "");
+        if (ref.startsWith("origin/") && ref !== "origin/HEAD") {
+          return ref.slice("origin/".length);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** 从 git remote URL 提取 GitLab path_with_namespace（如 group/sub/repo）。 */
+export function parseGitlabPathFromRemote(remoteUrl: string): string | null {
+  const url = remoteUrl.trim().replace(/\/+$/, "").replace(/\.git$/, "");
+  if (!url) return null;
+  if (/^https?:\/\//i.test(url) || /^ssh:\/\//i.test(url)) {
+    try {
+      const p = new URL(url).pathname.replace(/^\/+/, "");
+      return p || null;
+    } catch {
+      return null;
+    }
+  }
+  const m = url.match(/^[^@]+@[^:]+:(.+)$/);
+  return m ? m[1].replace(/^\/+/, "") : null;
+}
+
+/** 通过本地 origin remote URL 或仓库名查询 GitLab Project ID。 */
+export async function resolveGitlabProjectId(repoDir: string, repoName: string): Promise<number | null> {
+  if (!GITLAB_URL || !GITLAB_TOKEN) return null;
+  const r = sh(["git", "-C", repoDir, "remote", "get-url", "origin"], 10000);
+  const pathWithNs = r.code === 0 ? parseGitlabPathFromRemote(r.stdout) : null;
+  if (pathWithNs) {
+    try {
+      const res = await fetch(`${GITLAB_URL}/api/v4/projects/${encodeURIComponent(pathWithNs)}`, {
+        headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        if (typeof data?.id === "number") return data.id;
+      }
+    } catch (e) {
+      log(`[warn] GitLab 项目精准查询失败 ${pathWithNs}: ${e}`);
+    }
+  }
+  try {
+    const qs = new URLSearchParams({ search: repoName, per_page: "20", simple: "true" });
+    const res = await fetch(`${GITLAB_URL}/api/v4/projects?${qs}`, {
+      headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    for (const proj of (await res.json()) as any[]) {
+      if (proj?.path === repoName || proj?.name === repoName) {
+        if (typeof proj.id === "number") return proj.id;
+      }
+    }
+  } catch (e) {
+    log(`[warn] GitLab 项目搜索失败 ${repoName}: ${e}`);
+  }
+  return null;
+}
+
+export type CreateMrResult =
+  | { ok: true; iid: number; webUrl: string; projectId: number }
+  | { ok: false; status: number; error: string };
+
+export type DeliveredMrCheck =
+  | {
+      status: "confirmed";
+      mr: {
+        iid: number;
+        webUrl: string;
+        projectId: number;
+        sha: string;
+        state: string;
+        description: string;
+      };
+    }
+  | { status: "not_found" }
+  | { status: "unreachable"; error: string };
+
+function shaPrefixMatch(expected: string, actual: string): boolean {
+  const a = expected.trim().toLowerCase();
+  const b = actual.trim().toLowerCase();
+  if (!a || !b) return false;
+  return a === b || (a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a)));
+}
+
+async function resolveProjectIdDetailed(
+  repoDir: string,
+  repoName: string,
+): Promise<{ status: "ok"; id: number } | { status: "not_found" } | { status: "unreachable"; error: string }> {
+  if (!GITLAB_URL || !GITLAB_TOKEN) return { status: "unreachable", error: "gitlab_not_configured" };
+  const r = repoDir ? sh(["git", "-C", repoDir, "remote", "get-url", "origin"], 10000) : { code: 1, stdout: "", stderr: "" };
+  const pathWithNs = r.code === 0 ? parseGitlabPathFromRemote(r.stdout) : null;
+  if (pathWithNs) {
+    try {
+      const res = await fetch(`${GITLAB_URL}/api/v4/projects/${encodeURIComponent(pathWithNs)}`, {
+        headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        if (typeof data?.id === "number") return { status: "ok", id: data.id };
+      } else if (res.status >= 500 || res.status === 429) {
+        return { status: "unreachable", error: `HTTP ${res.status}` };
+      }
+    } catch (e) {
+      return { status: "unreachable", error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  try {
+    const qs = new URLSearchParams({ search: repoName, per_page: "20", simple: "true" });
+    const res = await fetch(`${GITLAB_URL}/api/v4/projects?${qs}`, {
+      headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      if (res.status >= 500 || res.status === 429) return { status: "unreachable", error: `HTTP ${res.status}` };
+      return { status: "not_found" };
+    }
+    for (const proj of (await res.json()) as any[]) {
+      if (proj?.path === repoName || proj?.name === repoName) {
+        if (typeof proj.id === "number") return { status: "ok", id: proj.id };
+      }
+    }
+    return { status: "not_found" };
+  } catch (e) {
+    return { status: "unreachable", error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** 核对 GitLab 上是否已交付对应工单绑定、源分支、目标分支及提交 SHA 的 MR。 */
+export async function findDeliveredMr(params: {
+  projectId?: number | null;
+  repoDir: string;
+  repoName: string;
+  sourceBranch: string;
+  targetBranch?: string | null;
+  bindingId: number;
+  expectedSha?: string | null;
+}): Promise<DeliveredMrCheck> {
+  if (!GITLAB_URL || !GITLAB_TOKEN) {
+    return { status: "unreachable", error: "gitlab_not_configured" };
+  }
+
+  let projectId = params.projectId ?? null;
+  if (!projectId) {
+    const resolved = await resolveProjectIdDetailed(params.repoDir, params.repoName);
+    if (resolved.status === "unreachable") return { status: "unreachable", error: resolved.error };
+    if (resolved.status === "not_found") return { status: "not_found" };
+    projectId = resolved.id;
+  }
+
+  try {
+    const qs = new URLSearchParams({
+      source_branch: params.sourceBranch,
+      order_by: "updated_at",
+      sort: "desc",
+      per_page: "10",
+    });
+    const res = await fetch(`${GITLAB_URL}/api/v4/projects/${projectId}/merge_requests?${qs}`, {
+      headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      if (res.status >= 500 || res.status === 429) {
+        return { status: "unreachable", error: `HTTP ${res.status}` };
+      }
+      return { status: "not_found" };
+    }
+
+    const list = await res.json();
+    if (!Array.isArray(list) || !list.length) return { status: "not_found" };
+
+    const candidates = list.filter((mr: any) => {
+      if (!mr || mr.state === "closed") return false;
+      if (params.targetBranch && mr.target_branch && mr.target_branch !== params.targetBranch) return false;
+      const m = BINDING_RE.exec(String(mr.description ?? ""));
+      if (m && Number(m[1]) !== params.bindingId) return false;
+      const mrSha = String(mr.sha ?? mr.diff_refs?.head_sha ?? "");
+      if (params.expectedSha && mrSha && !shaPrefixMatch(params.expectedSha, mrSha)) return false;
+      return true;
+    });
+
+    if (!candidates.length) return { status: "not_found" };
+
+    // 优先匹配显式包含 Plane-Binding: <id> 且状态为 opened / merged 的 MR
+    const exactBound = candidates.find((mr: any) => {
+      const m = BINDING_RE.exec(String(mr.description ?? ""));
+      return m && Number(m[1]) === params.bindingId;
+    });
+    const chosen = exactBound ?? candidates[0];
+    return {
+      status: "confirmed",
+      mr: {
+        iid: Number(chosen.iid),
+        webUrl: String(chosen.web_url ?? ""),
+        projectId: Number(chosen.project_id ?? projectId),
+        sha: String(chosen.sha ?? chosen.diff_refs?.head_sha ?? ""),
+        state: String(chosen.state ?? ""),
+        description: String(chosen.description ?? ""),
+      },
+    };
+  } catch (e) {
+    return { status: "unreachable", error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** 创建 GitLab Merge Request（409 Conflict 时幂等查询已存在的 opened MR）。 */
+export async function createMergeRequest(params: {
+  projectId: number;
+  sourceBranch: string;
+  targetBranch: string;
+  title: string;
+  description: string;
+}): Promise<CreateMrResult> {
+  if (!GITLAB_URL || !GITLAB_TOKEN) {
+    return { ok: false, status: 0, error: "GITLAB_URL 或 GITLAB_TOKEN 未配置" };
+  }
+  const baseUrl = `${GITLAB_URL}/api/v4/projects/${params.projectId}/merge_requests`;
+  try {
+    const res = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "PRIVATE-TOKEN": GITLAB_TOKEN,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        source_branch: params.sourceBranch,
+        target_branch: params.targetBranch,
+        title: params.title,
+        description: params.description,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    if (res.ok) {
+      const data = text ? JSON.parse(text) : {};
+      return {
+        ok: true,
+        iid: Number(data.iid),
+        webUrl: String(data.web_url ?? ""),
+        projectId: Number(data.project_id ?? params.projectId),
+      };
+    }
+    if (res.status === 409) {
+      const qs = new URLSearchParams({
+        state: "opened",
+        source_branch: params.sourceBranch,
+        target_branch: params.targetBranch,
+      });
+      const existingRes = await fetch(`${baseUrl}?${qs}`, {
+        headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (existingRes.ok) {
+        const list = await existingRes.json();
+        if (Array.isArray(list) && list.length > 0) {
+          const mr = list[0];
+          return {
+            ok: true,
+            iid: Number(mr.iid),
+            webUrl: String(mr.web_url ?? ""),
+            projectId: Number(mr.project_id ?? params.projectId),
+          };
+        }
+      }
+    }
+    return { ok: false, status: res.status, error: text.slice(0, 300) };
+  } catch (e) {
+    return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export async function findGitlabCloneUrl(repoName: string): Promise<string | null> {
+  const host = GITLAB_URL ? new URL(GITLAB_URL).hostname : null;
+  if (GITLAB_GROUP && host) return `git@${host}:${GITLAB_GROUP}/${repoName}.git`;
+  if (!GITLAB_URL || !GITLAB_TOKEN) return null;
+  try {
+    const qs = new URLSearchParams({ search: repoName, per_page: "20", simple: "true" });
+    const res = await fetch(`${GITLAB_URL}/api/v4/projects?${qs}`, {
+      headers: { "PRIVATE-TOKEN": GITLAB_TOKEN },
+      signal: AbortSignal.timeout(8000),
+    });
+    for (const proj of (await res.json()) as any[]) {
+      if (proj?.path === repoName || proj?.name === repoName) {
+        return proj.ssh_url_to_repo ?? proj.http_url_to_repo ?? null;
+      }
+    }
+  } catch (e) {
+    log(`[warn] GitLab 项目搜索失败 ${repoName}: ${e}`);
+  }
+  return null;
+}
+
+export async function handleGitlabMrEvent(body: any): Promise<void> {
+  const attrs = body?.object_attributes ?? {};
+  const action = attrs.action;
+  const glProjId = body?.project?.id;
+  const repoName = body?.project?.path ?? body?.project?.path_with_namespace?.split("/").pop() ?? body?.project?.name ?? "";  // Jihu payload 无 path 字段
+  const mrIid = attrs.iid;
+  const branch = attrs.source_branch ?? "";
+  const desc = attrs.description ?? "";
+
+  const mrUrl = String(attrs.url ?? "");
+  const mrHeadSha = String(attrs.last_commit?.id ?? "");
+
+  // 阶段 1：MR 创建/更新时按 Plane-Binding 行绑定（同步只读参考 state.json 中的 needs_human 与待交付 SHA）
+  if (["open", "reopen", "update"].includes(action)) {
+    const m = BINDING_RE.exec(desc);
+    let targetRow = m
+      ? dbGet("SELECT * FROM work_bindings WHERE id = ? AND status NOT IN ('merged', 'closed')", Number(m[1]))
+      : null;
+    if (!targetRow && branch) {
+      targetRow = dbGet(
+        "SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND mr_iid IS NULL AND status NOT IN ('merged', 'closed')",
+        repoName, branch,
+      );
+    }
+    if (!targetRow) return;
+
+    const dir = bindingArtifactDir(targetRow.id);
+    const loopState = readLoopState(dir);
+    const isMrFixing = Boolean(
+      targetRow.mr_iid != null && (
+        targetRow.status === "working" ||
+        loopState?.mr_fix?.status === "in_progress" ||
+        loopState?.mr_fix?.status === "prepared"
+      ),
+    );
+    if (isMrFixing) {
+      dbRun(
+        "UPDATE work_bindings SET gitlab_project_id = COALESCE(gitlab_project_id, ?), mr_iid = COALESCE(mr_iid, ?), "
+        + "mr_url = COALESCE(NULLIF(mr_url, ''), ?) WHERE id = ? AND status NOT IN ('merged', 'closed')",
+        glProjId, mrIid, mrUrl, targetRow.id,
+      );
+      log(`[gitlab] binding=${targetRow.id} 处于 MR 返修中，${action} 事件仅同步元数据，不切回 mr_open 或清理 reviewer`);
+      return;
+    }
+    if (targetRow.mr_iid != null && targetRow.status === "mr_open" && action === "update") {
+      dbRun(
+        "UPDATE work_bindings SET gitlab_project_id = COALESCE(gitlab_project_id, ?), "
+        + "mr_url = COALESCE(NULLIF(mr_url, ''), ?) WHERE id = ? AND status NOT IN ('merged', 'closed')",
+        glProjId, mrUrl, targetRow.id,
+      );
+      return;
+    }
+
+    if (loopState?.delivery?.sha && mrHeadSha && !shaPrefixMatch(loopState.delivery.sha, mrHeadSha)) {
+      log(`[warn] binding=${targetRow.id} MR !${mrIid} head SHA(${mrHeadSha}) 与待交付 SHA(${loopState.delivery.sha}) 不一致，暂不自动绑定`);
+      return;
+    }
+    const needsHuman = loopState?.delivery?.needs_human ? 1 : Number(targetRow.needs_human ?? 0);
+    dbRun(
+      "UPDATE work_bindings SET gitlab_project_id = ?, mr_iid = ?, "
+      + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), needs_human = ?, status = 'mr_open', fail_reason = '' "
+      + "WHERE id = ? AND status NOT IN ('merged', 'closed')",
+      glProjId, mrIid, mrUrl, needsHuman, targetRow.id,
+    );
+    const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", targetRow.id);
+    if (fresh && fresh.status === "mr_open") {
+      notifyBinding(fresh, "delivered", { key: fresh.mr_iid });
+      ensureLoopStateForBinding(dir, fresh);
+      const now = Date.now() / 1000;
+      if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
+        saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now });
+        const rmRes = cleanupBindingTerminals(fresh);
+        if (rmRes.ok) {
+          markIdleRecycled(dir, { reason: "immediate_recycle", now });
+        } else {
+          openIdleWindow(dir, {
+            timeoutSec: 0,
+            workerTerminalId: loopState?.worker_terminal_id || fresh.hc_session,
+            now,
+            preserveExisting: false,
+          });
+        }
+      } else {
+        saveBindingResumeSnapshot(fresh);
+        openIdleWindow(dir, {
+          timeoutSec: WORKER_IDLE_TIMEOUT_SECONDS,
+          workerTerminalId: loopState?.worker_terminal_id || fresh.hc_session,
+          now,
+          preserveExisting: true,
+        });
+      }
+    }
+    wakeNow();
+    return;
+  }
+
+  // 阶段 2：MR 被直接 Close（未合并）：立即归档日志/续接记录并回收整棵会话树，释放槽位，但不关 Plane 单
+  if (action === "close") {
+    let row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
+      ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed')",
+               repoName, branch);
+    if (!row) return;
+    const dir = bindingArtifactDir(row.id);
+    const now = Date.now() / 1000;
+    saveBindingResumeSnapshot(row, { reason: "mr_closed", recycledAt: null });
+    dbRun("UPDATE work_bindings SET status = 'closed' WHERE id = ?", row.id);
+    dbRun("UPDATE review_notes SET handled = 1 WHERE binding_id = ?", row.id);
+    const cleanedOk = cleanupBindingWorkspace(row, true);
+    if (cleanedOk) {
+      markIdleRecycled(dir, { reason: "mr_closed", now });
+      saveBindingResumeSnapshot(row, { reason: "mr_closed", recycledAt: now });
+    }
+    log(`[closed] binding=${row.id} MR 已关闭，已归档日志、回收会话树(ok=${cleanedOk})并清理 worktree（Plane 状态保持不变）`);
+    notifyBinding(dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id), "closed", { key: row.mr_iid ?? mrIid });
+    wakeNow();
+    return;
+  }
+
+  // 阶段 3：MR 合并：立即归档日志并回收整棵会话树，清理 worktree，全部终结后关 Plane 单
+  if (action === "merge") {
+    let row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
+      ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed')",
+               repoName, branch);
+    if (!row) return;
+    const dir = bindingArtifactDir(row.id);
+    const now = Date.now() / 1000;
+    saveBindingResumeSnapshot(row, { reason: "mr_merged", recycledAt: null });
+    const rmRes = cleanupBindingTerminals(row);
+    cleanupBindingWorkspace(row, false);
+    if (rmRes.ok) {
+      markIdleRecycled(dir, { reason: "mr_merged", now });
+      saveBindingResumeSnapshot(row, { reason: "mr_merged", recycledAt: now });
+    }
+    dbRun("UPDATE work_bindings SET status = 'merged' WHERE id = ?", row.id);
+
+    const activeCnt = dbGet(
+      `SELECT COUNT(*) AS c FROM work_bindings WHERE work_item_id = ? AND status IN (${ACTIVE_STATUSES.map(() => "?").join(",")})`,
+      row.work_item_id, ...ACTIVE_STATUSES).c;
+    const mergedCnt = dbGet(
+      "SELECT COUNT(*) AS c FROM work_bindings WHERE work_item_id = ? AND status = 'merged'",
+      row.work_item_id).c;
+    const needsHumanCnt = dbGet(
+      "SELECT COUNT(*) AS c FROM work_bindings WHERE work_item_id = ? AND needs_human = 1",
+      row.work_item_id).c;
+    log(`[merged] binding=${row.id} 已清理 ${row.worktree_path}，活跃=${activeCnt} 已合=${mergedCnt} 人工=${needsHumanCnt}`);
+    let planeClosed = false;
+    if (activeCnt === 0 && mergedCnt >= 1 && needsHumanCnt === 0) {
+      planeClosed = await closePlaneWorkItem(row.plane_workspace, row.plane_project_id, row.work_item_id, row.ident);
+    } else if (needsHumanCnt > 0) {
+      log(`[merged] binding=${row.id} 存在 needs_human=1 标记，按约定不自动关闭 Plane 工单`);
+    }
+    notifyBinding(dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id), "merged", { key: row.mr_iid ?? mrIid, planeClosed });
+    wakeNow();
+  }
+}
+
+export async function handleGitlabNoteEvent(body: any): Promise<void> {
+  const attrs = body?.object_attributes ?? {};
+  if (attrs.noteable_type !== "MergeRequest" || attrs.system) return;
+  const noteText = String(attrs.note ?? "").trim();
+  const author = body?.user?.username ?? "";
+  if (!noteText || noteText.startsWith("[Agent]")) return;
+  if (REVIEW_TRIGGER_KEYWORD && !noteText.includes(REVIEW_TRIGGER_KEYWORD)) return;
+
+  const glProjId = body?.project?.id;
+  const mrIid = body?.merge_request?.iid;
+  if (!glProjId || !mrIid) return;
+  const row = dbGet(
+    "SELECT id FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ? "
+    + "AND (status = 'mr_open' OR (status = 'working' AND mr_iid IS NOT NULL))",
+    glProjId, mrIid);
+  if (!row) return;
+
+  const pos = attrs.position ?? {};
+  const filePath = pos.new_path ?? pos.old_path ?? "";
+  const lineNum = pos.new_line ?? pos.old_line ?? "";
+  const fileLoc = filePath ? `${filePath}:${lineNum}` : "";
+  dbRun("INSERT INTO review_notes (binding_id, author, file_loc, note, note_url, created_at) VALUES (?,?,?,?,?,?)",
+        row.id, author, fileLoc, noteText, attrs.url ?? "", Date.now() / 1000);
+  log(`[review] binding=${row.id} 收到 @${author} 评论（${fileLoc || "MR 全局"}）`);
+  wakeNow();
+}

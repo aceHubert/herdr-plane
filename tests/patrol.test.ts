@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { runIsolated, withTempDir, writeExecutableScript } from "./_helpers.ts";
+
+test("reapOrphanTerminals：保护活跃/排障/活父后代终端与非前缀终端，仅清理无主 finished 孤儿", () => {
+  withTempDir("herdr-patrol-orphan-", (root) => {
+    const callsLog = path.join(root, "hc.log");
+    const mockHc = writeExecutableScript(
+      root,
+      "mock-hc",
+      `#!/bin/sh
+echo "$@" >> "${callsLog}"
+exit 0
+`,
+    );
+
+    const res = runIsolated(
+      `
+      import { initDb, dbRun } from "./src/db.ts";
+      import { reapOrphanTerminals } from "./src/patrol.ts";
+
+      initDb();
+      const ins = (ident, status, needsHuman = 0) => {
+        dbRun(
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, needs_human, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", status, needsHuman, 1
+        );
+      };
+      ins("active-1", "working", 0);
+      ins("human-2", "failed", 1);
+
+      const terminals = [
+        { address: "t_live_parent", name: "plane-active-1", parent: null, state: "live" },
+        { address: "t_live_child", name: "acc-active-1", parent: "t_live_parent", state: "finished" },
+        { address: "t_human", name: "plane-human-2", parent: null, state: "finished" },
+        { address: "t_other_prefix", name: "shell-misc", parent: null, state: "finished" },
+        { address: "t_orphan", name: "plane-orphan-9", parent: null, state: "finished" },
+        { address: "t_orphan_acc", name: "acc-orphan-9", parent: null, state: "finished" },
+      ];
+      const removed = reapOrphanTerminals(terminals);
+      console.log(JSON.stringify({ removed }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    assert.equal(res.json().removed, 2);
+    const logContent = fs.readFileSync(callsLog, "utf8");
+    assert.match(logContent, /rm t_orphan/);
+    assert.match(logContent, /rm t_orphan_acc/);
+    assert.doesNotMatch(logContent, /t_live_parent|t_live_child|t_human|t_other_prefix/);
+  });
+});
+
+test("reapUnrecycledTerminalBindings：补回收已 merged/closed 未标记 recycled 的残留终端", () => {
+  withTempDir("herdr-patrol-recycle-", (root) => {
+    const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
+    const res = runIsolated(
+      `
+      import { initDb, dbRun } from "./src/db.ts";
+      import { reapUnrecycledTerminalBindings } from "./src/patrol.ts";
+      import { bindingArtifactDir, readLoopState } from "./src/review_protocol.ts";
+
+      initDb();
+      const r = dbRun(
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "wi-1", "p1", "m-1", "demo", "/r", "/w", "feat/m-1", "plane-m-1", "plane-worker", "merged", 1
+      );
+      const id = Number(r.lastInsertRowid);
+      const terminals = [
+        { address: "t1", name: "plane-m-1", parent: null, state: "finished" },
+      ];
+      const first = reapUnrecycledTerminalBindings(terminals, { now: 5000 });
+      const second = reapUnrecycledTerminalBindings(terminals, { now: 5010 });
+      const state = readLoopState(bindingArtifactDir(id));
+      console.log(JSON.stringify({ first, second, recycledAt: state?.idle_window?.recycled_at ?? null }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    const d = res.json();
+    assert.equal(d.first, 1);
+    assert.equal(d.second, 0);
+    assert.equal(d.recycledAt, 5000);
+  });
+});

@@ -1,0 +1,146 @@
+name: plane
+
+# Plane AIO 部署：virt-232-ocrtest（172.16.30.232）
+# 入口：http://172.16.30.232:8900 （宿主 8900 -> 容器内 Caddy :80，全相对路径路由）
+# 依赖件全部走内部网络 plane，不占宿主端口；业务容器零干扰。
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: always
+    mem_limit: 1g
+    # CentOS 7 (3.10 内核) + Docker 26 默认 seccomp 会以 EPERM 拦截 postgres 的部分调用
+    # （与 e2e 团队遇到的 clone3 EPERM 同源）；测试环境对 db 关闭 seccomp 规避
+    security_opt:
+      - seccomp=unconfined
+    environment:
+      POSTGRES_USER: plane
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: plane
+    volumes:
+      - /data/docker-compose/plane/pgdata:/var/lib/postgresql/data:z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plane -d plane"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [plane]
+
+  redis:
+    image: redis:7-alpine
+    restart: always
+    mem_limit: 256m
+    command: redis-server --appendonly yes
+    volumes:
+      - /data/docker-compose/plane/redisdata:/data:z
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [plane]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: always
+    mem_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_USER: plane
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes:
+      - /data/docker-compose/plane/rabbitmq:/var/lib/rabbitmq:z
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+    networks: [plane]
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    restart: always
+    mem_limit: 512m
+    # 宿主目录需 chown 10001:10001（RustFS 运行用户），部署脚本已处理
+    environment:
+      RUSTFS_VOLUMES: /data/rustfs{0...3}
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY}
+      RUSTFS_OBS_LOGGER_LEVEL: info
+      RUSTFS_OBS_LOG_DIRECTORY: /data/logs
+      # 单盘 VM 无法满足纠删码多物理盘拓扑，测试环境旁路（官方文档指定的本地测试开关）
+      RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+    volumes:
+      - /data/docker-compose/plane/rustfs:/data:z
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 6
+      start_period: 40s
+    networks: [plane]
+
+  rustfs-bucket-init:
+    image: amazon/aws-cli
+    restart: "no"
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_EC2_METADATA_DISABLED: "true"
+    entrypoint: >
+      /bin/sh -c "
+      aws s3api create-bucket --bucket plane-app --endpoint-url http://rustfs:9000 --region us-east-1
+      && echo bucket-created || echo bucket-already-exists"
+    networks: [plane]
+
+  plane-aio:
+    image: makeplane/plane-aio-community:deployed
+    restart: always
+    mem_limit: 3g
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      rustfs-bucket-init:
+        condition: service_completed_successfully
+    ports:
+      # 仅回环发布，外部入口走宿主 Nginx（172.16.30.232:8900 → 127.0.0.1:8900，同 e2e 模式）
+      - "127.0.0.1:8900:80"
+    environment:
+      # DOMAIN_NAME 必须是纯 IP/FQDN（容器启动脚本校验，带端口会被拒）
+      # 端口在对外访问 URL 中体现，SPA 全相对路径路由，无需写进 WEB_URL
+      DOMAIN_NAME: 172.16.30.232
+      APP_PROTOCOL: http
+      # [local patch] 让 WEB_URL/APP_DOMAIN/CORS 带上 :8900（见挂载的 start.sh），登录跳转不再去 80
+      WEB_PORT: "8900"
+      # [local patch] webhook 走 SSH 隧道（127.0.0.1:9100），放行回环投递（绕过 SSRF 私网拦截）
+      WEBHOOK_ALLOWED_IPS: "127.0.0.1/32"
+      DATABASE_URL: postgresql://plane:${POSTGRES_PASSWORD}@db:5432/plane
+      REDIS_URL: redis://redis:6379
+      AMQP_URL: amqp://plane:${RABBITMQ_PASSWORD}@rabbitmq:5672
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      AWS_S3_BUCKET_NAME: plane-app
+      AWS_S3_ENDPOINT_URL: http://rustfs:9000
+      FILE_SIZE_LIMIT: "52428800"
+      SECRET_KEY: ${SECRET_KEY}
+      LIVE_SERVER_SECRET_KEY: ${LIVE_SERVER_SECRET_KEY}
+    volumes:
+      - /data/docker-compose/plane/logs:/app/logs:z
+      - /data/docker-compose/plane/start.sh:/app/start.sh
+      # 运维覆盖文件：在 start.sh 导出 plane.env 后再次 export（修复镜像内置空 WEBHOOK_ALLOWED_IPS）
+      - /data/docker-compose/plane/plane-override.env:/app/plane-override.env:z
+    networks: [plane]
+
+networks:
+  plane:
+    driver: bridge
