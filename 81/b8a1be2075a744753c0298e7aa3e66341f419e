@@ -1,0 +1,26 @@
+README.md
+  s_42fc0929076141::t_fa5fc8779ce10d 312
+docs/histories/2026-12/20261202-1924-kiro-trust-all-confirmation-readme.md
+  s_42fc0929076141::t_e84e3a0ce76b74 1-42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "81b8a1be2075a744753c0298e7aa3e66341f419e",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_42fc0929076141": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_f7d36180-09e9-4194-b19f-27f030005ba1",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
