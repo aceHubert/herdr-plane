@@ -1,0 +1,40 @@
+.env.example
+  h_8158b585b672a3 93-94,103-104
+docs/exec-plans/completed/agent-stall-notification.md
+  h_8158b585b672a3 1-66
+docs/histories/2026-12/20261202-1618-strengthen-review-worker-prompt.md
+  h_8158b585b672a3 1-41
+docs/histories/2026-12/20261202-1640-agent-stall-notification.md
+  h_8158b585b672a3 1-60
+docs/notify.md
+  h_8158b585b672a3 47,51,82-83,89
+src/config.ts
+  h_8158b585b672a3 84,90,92
+src/hc.ts
+  h_8158b585b672a3 58,253
+src/mr-notify.ts
+  h_8158b585b672a3 9,13,27,120-123,152-161,255-263
+src/orchestrator.ts
+  h_8158b585b672a3 19,44,47,77-79,82-145,411-444,456-457,461-463,474-475,564,566,568-592,599-642,644,655,710-712,737-757,760
+templates/README.md
+  h_8158b585b672a3 1-149
+templates/herdr/review-worker.md
+  h_8158b585b672a3 18-23,29-36,39,41-45,50,55,61,64,68-69,71
+templates/notify/blocked.md
+  h_8158b585b672a3 1-9
+tests/mr-notify.test.ts
+  h_8158b585b672a3 111-113,203,208
+tests/orchestrator.test.ts
+  h_8158b585b672a3 165-434
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a84c2ac22e8ca047f64c11fcd8822cb2a62ab8d2",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
