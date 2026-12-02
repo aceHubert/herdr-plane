@@ -44,10 +44,11 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 | `fix_done` | MR 评论返修批次完成 | 是 |
 | `fix_needs_human` | 返修批次需人工介入、返修主会话中途退出或超时 | 是 |
 | `failed` | 未产出 MR 的失败：仓库缺失、主分支探测失败、会话启动失败、主会话退出或超时 | 是 |
+| `blocked` | 任务仍在执行但整棵会话树已无 Agent 处于 `working`（如等待确认、异常暂停、静默挂起或验收异常耗尽）且 MR 尚未创建/返修未完成；或 `mr_open` 有待发评论但主终端阻塞 | 是 |
 | `merged` | MR 合并，附带工单是否已自动关闭 | 否 |
 | `closed` | MR 关闭未合并 | 否 |
 
-`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用前四项。
+`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用前五项。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。
 
 **渠道与正文**：渠道凭据见下文「渠道与配置」。飞书和 Server 酱收到 Markdown 正文；钉钉、企业微信、Telegram、PushPlus 和邮件收到纯文本，模板中的链接写成「文字 地址」，粗体和行内代码标记去掉。邮件发往 `EMAIL_TO`（逗号分隔），未设置时邮件记为 `failed / INVALID_MESSAGE`。某个渠道凭据不全（例如只配了 `TELEGRAM_BOT_TOKEN`）时该渠道记为 `failed / CONFIG_MISSING`，不影响其他渠道。
 
@@ -78,11 +79,14 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 | `review.round` | 交付时的验收轮次 |
 | `fix.batchId` / `fix.noteCount` | 返修批次 ID / 本批评论数 |
 | `status` / `failReason` | 绑定状态 / 失败原因 |
+| `terminal.id` / `terminal.name` | `blocked` 事件中卡住或需接入的终端地址（如 `t7`）与终端名 |
+| `blocked.reason` | `blocked` 事件的简短中文原因说明 |
 
 | 条件 | 含义 |
 | --- | --- |
 | `needsHuman` | 绑定标记了需人工 |
 | `planeClosed` | `merged` 事件中工单已自动关闭 |
+| `hasMr` | 绑定已关联有效的 MR 编号与链接 |
 
 消息只含工单标题、链接、状态与原因码和本地排查命令，不含 `.env` 中的值、日志或验收报告内容。各渠道应指向有权查看这些项目的群或人。机器人开启关键词校验时，标题须包含该关键词。
 

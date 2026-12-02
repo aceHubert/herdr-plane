@@ -55,6 +55,7 @@ export type SessionTreeNode = {
   signal: number | null;
   agent: string | null;
   template: string | null;
+  turn: number | null;
   children: SessionTreeNode[];
 };
 
@@ -249,6 +250,7 @@ function buildTreeFromRoot(terminals: HcTerminal[], root: HcTerminal): SessionTr
       signal: t.signal ?? null,
       agent: t.agent ?? null,
       template: t.template ?? null,
+      turn: typeof t.turn === "number" ? t.turn : null,
       children: rawChildren.map(toNode),
     };
   };

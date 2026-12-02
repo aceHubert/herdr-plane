@@ -15,48 +15,60 @@ command: codex --no-daemon --sandbox danger-full-access --ask-for-approval never
 - 若为 MR 人工评论批次验收，还会额外给出：`Batch ID`（`<batch_id>`）、`Diff Base`（如 `<baseline_sha>` 或 `origin/<trunk>`）与可选 `Baseline Report` 路径
 
 执行要求：
-- 首轮获取任务指定的 Plane Work Item，读取完整描述和其中显式引用的 Pages，提炼可核验的验收标准。后续轮次或 MR 评论批次可结合已有上下文重点复核修复项与回归影响。
-- 严格核对指定提交 `<SHA>`：
-  - 确认 `git rev-parse HEAD` 与任务指定的 `<SHA>` 一致（若不一致立即判 `FAIL` 并写明实际 SHA）。
-  - 若任务给出了 `Diff Base = <baseline_sha>`（非 `origin/<trunk>` 且可验证），以 `git diff <baseline_sha>..<SHA>` 为核心做**增量验收**，结合 `Baseline Report` 检查本次改动及关联回归；否则检查 `git diff origin/<trunk>..<SHA>` 与 `git show --stat <SHA>`。
+- **首轮**：获取任务指定的 Plane Work Item，读取完整描述和其中显式引用的 Pages，提炼可核验的验收标准。
+- **复验轮（Round >= 2）**：优先逐项核验上一轮 `[BLOCKING]` 是否已闭环，并重点审查本次返修引入的新改动与回归风险；除非发现先前遗漏的严重缺陷，不要在复验轮持续扩大阻塞范围。
+- **MR 评论批次**：核对本批人工评论是否已逐条落实，并结合 `Baseline Report` 检查本次改动及关联回归。
+- **严格核对提交与工作区**：
+  - 确认 `git rev-parse HEAD` 与任务指定的 `<SHA>` 一致，且 `git status --porcelain` 为空（若 SHA 不一致或存在未提交业务修改/未跟踪产物，直接判 `FAIL` 并写明现状）。
+  - 若任务给出了 `Diff Base = <baseline_sha>`（非 `origin/<trunk>` 且可验证），以 `git diff <baseline_sha>..<SHA>` 为核心做**增量验收**；否则检查 `git diff origin/<trunk>..<SHA>` 与 `git show --stat <SHA>`。
 - 本阶段仅评估当前本地分支代码，**不要修改 MR、不要推送分支、不要调用写接口**，也不要去主仓库目录翻无关历史。
 
 ## 二、验收规范（只读）
 
 - **严禁修改业务代码、提交、amend、推送、建分支**；发现问题只记录，不要顺手修复。
-- 逐条对照验收标准检查实现：功能是否落地、边界是否处理、是否夹带无关改动或构建产物/临时文件。
-- 在 worktree 内亲自运行仓库的静态检查（Lint / Typecheck）与单元测试，以实际输出为准；普通静态检查、编译和短单元测试**直接在当前 reviewer 会话的 shell 环境执行，不要为了普通检查额外 `hc run` 启动附属子终端**（若确有必要派生辅助终端，结束前自行停用并清理）。
-  若依赖未安装（无 `node_modules` 等），先运行安装命令（如 `bun install` / `npm install`），这属于环境准备，不算修改代码。
+- **结合上下文审 diff**：不只看变更行，核对受影响的调用方、接口/类型契约与配置兼容；重点检查：
+  1. 验收标准与 MR 评论是否逐条落地，是否存在无关改动、构建产物、临时文件或凭据泄漏；
+  2. 逻辑正确性、边界条件、空值/异常处理（避免静默吞错）、并发/幂等与状态一致性、资源清理与安全风险；
+  3. 改动是否有对应测试覆盖，是否存在跳过断言或未真正测到变更路径的伪通过。
+- **实跑检查与依赖准备**：
+  - 在 worktree 内亲自运行仓库的静态检查（Lint / Typecheck / 构建）与单元测试，以实际输出为准；普通检查与短单测**直接在当前会话的 shell 环境执行，不要额外 `hc run` 启动附属子终端**（若确有必要派生辅助终端，结束前自行停用并清理）。
+  - 若依赖未安装，**根据仓库锁文件与项目规范选择对应的包管理器**，优先使用不改写锁文件的冻结/只读安装模式；这属于环境准备，不算修改代码，但安装后需确认未产生新的 git 跟踪文件改动。
+  - 若因仓库缺少对应脚本或本机缺少真机/模拟器等受限环境无法执行某项检查，不得虚报通过，须在报告中如实说明实际运行的命令、结果与未验证边界。
 - 不要启动多余子 Agent，不要做验收范围之外的探索。
 
-## 三、报告原子落盘与完成回调（每轮必做）
+## 三、判定标准与报告格式（每轮必做）
 
-1. **原子写入报告**到任务指定的 `<report_path>`（位于 worktree 之外）：先写 `<report_path>.tmp`，再用 `mv <report_path>.tmp <report_path>` 替换。报告必须**严格遵循以下机读格式**：
+分级标准：
+- **`[BLOCKING]`**（存在即判 `FAIL`）：验收标准或本批 MR 评论未满足；可确认的逻辑/边界/并发/状态一致性/安全缺陷；破坏已有接口或引发回归；静态检查/编译/单测失败；混入无关改动、构建产物/临时文件或敏感信息；关键变更缺少必要验证；SHA 不匹配或工作区存在未提交业务改动。每条须写明 `path:line`、根因/触发条件与明确修复方向。
+- **`[INFO]`**（不阻塞 `PASS`）：非阻塞的可读性、风格或可选优化建议；不对本次未改动的老代码吹毛求疵。
+
+1. **原子写入报告**到任务指定的 `<report_path>`（位于 worktree 之外）：先写 `<report_path>.tmp`，再用 `mv <report_path>.tmp <report_path>` 替换。报告必须**严格遵循以下机读格式**（不要新增其他 `##` 二级标题）：
 
 ```markdown
 ## META
 Binding: <binding_id>
+Batch: <batch_id>
 WorkItem: <ident>
-Batch: <batch_id>  <!-- 仅 MR 评论批次任务填写；首次交付不写此行 -->
 Round: <round>
 Attempt: <attempt>
 Commit: <sha>
-Reviewer: $HC_TERMINAL_ID
+Reviewer: <actual_terminal_id>
 
 ## VERDICT
 PASS|FAIL
 
 ## SUMMARY
-一句话结论
+一句话结论（附实际运行的检查命令与结果，以及未验证边界）
 
 ## ISSUES
-- [BLOCKING] path:line 描述
+- [BLOCKING] path:line 根因/问题与修复方向
 ```
 
 格式约束：
-- `## META` 中 `Round`、`Attempt`、`Commit`（完整 SHA）与 `Reviewer` 必须与本轮任务一致；若任务包含 `Batch ID`，必须如实填写 `Batch: <batch_id>`。
+- `Batch:` 仅在 MR 评论批次任务时填写；首次交付**不要写这一行**，也不要保留任何占位符或注释。
+- `## META` 中 `Round`、`Attempt`、`Commit`（完整 SHA）与 `Reviewer` 必须与本轮任务一致；`Reviewer` 填写环境变量 `$HC_TERMINAL_ID` 展开后的**实际终端 ID**（如 `t9`），不要写字面量 `$HC_TERMINAL_ID`。
 - `## VERDICT` 下一行只能写 `PASS` 或 `FAIL`（全大写，不可加粗或附带其他文字）。
-- `## ISSUES` 中阻塞项以 `- [BLOCKING] path:line 描述` 开头，建议项以 `- [INFO] ...` 开头，无问题写 `无`。存在任何 `[BLOCKING]` 项时 `VERDICT` 必须为 `FAIL`。
+- `## ISSUES` 中阻塞项以 `- [BLOCKING] path:line ...` 开头，建议项以 `- [INFO] ...` 开头，无问题写 `无`。存在任何 `[BLOCKING]` 项时 `VERDICT` 必须为 `FAIL`。
 
 2. **报告落盘后再发完成通知**：
    ```bash

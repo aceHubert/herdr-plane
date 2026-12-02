@@ -16,6 +16,7 @@ import {
   POLL_INTERVAL,
   REVIEW_DEBOUNCE_SEC,
   REVIEW_TEMPLATE,
+  STALL_NOTIFY_DELAY_SEC,
   WORKER_IDLE_TIMEOUT_SECONDS,
 } from "./config";
 import { dbAll, dbGet, dbRun } from "./db";
@@ -40,9 +41,10 @@ import {
   hcRunBg,
   hcSend,
   type HcTerminal,
+  type SessionTreeNode,
 } from "./hc";
 import { log } from "./log";
-import { notifyBinding } from "./mr-notify";
+import { hasNotified, notifyBinding, type NotifierDeps } from "./mr-notify";
 import { ensureBindingRepo } from "./repo";
 import {
   abortPreparedMrFixBatch,
@@ -72,7 +74,74 @@ export type ReconcileOpts = {
   maxReviewErrors?: number;
   reviewTimeoutSec?: number;
   reviewTemplate?: string;
+  stallDelaySec?: number;
+  findDeliveredMrFn?: typeof findDeliveredMr;
+  notifyDeps?: NotifierDeps;
 };
+
+const STALL_SINCE = new Map<number, number>();
+const STALL_HANDLED_KEY = new Map<number, string>();
+const MR_OPEN_BLOCKED_SINCE = new Map<number, number>();
+
+type WorkingStallInfo = {
+  target: SessionTreeNode;
+  reason: string;
+  keySuffix: string;
+  immediate: boolean;
+  hasExplicitBlock: boolean;
+};
+
+/** 统一停摆判定：任务未结束且整棵会话树无存活终端处于 working 时返回停摆信息。 */
+function inspectWorkingStall(
+  tree: SessionTreeNode,
+  state: ReviewLoopState | null,
+  hasMr: boolean,
+): WorkingStallInfo | null {
+  const liveNodes = flattenSessionTree(tree).filter(n => n.state === "live");
+  if (!liveNodes.length) return null;
+  if (liveNodes.some(n => n.status === "working")) return null;
+
+  const blockedNode = liveNodes.find(n => n.status === "blocked") ?? null;
+  const errorNode = liveNodes.find(n => n.status === "error") ?? null;
+  const phaseNeedsHuman = !hasMr && state?.phase === "needs_human" && !state?.delivery;
+  // 普通 shell 或未报状态的终端 status 为 null，除非树上已明确出现 blocked/error/needs_human，否则不误判为停摆
+  if (!blockedNode && !errorNode && !phaseNeedsHuman && liveNodes.some(n => n.status === null)) {
+    return null;
+  }
+
+  const target = blockedNode ?? errorNode ?? tree;
+  const reason = phaseNeedsHuman
+    ? `验收异常重试耗尽 (${state?.last_error || "needs_human"})`
+    : blockedNode
+      ? "终端等待人工确认 (blocked)"
+      : errorNode
+        ? "终端异常暂停 (error)"
+        : hasMr
+          ? "所有 Agent 已停止工作，MR 返修尚未完成"
+          : "所有 Agent 已停止工作，MR 尚未创建";
+
+  let keySuffix = "";
+  if (phaseNeedsHuman) {
+    keySuffix = `phase_needs_human:${state?.last_error || "exhausted"}`;
+  } else if (liveNodes.some(n => n.turn !== null)) {
+    keySuffix = [...liveNodes]
+      .sort((a, b) => a.address.localeCompare(b.address))
+      .map(n => `${n.address}@${n.turn ?? "-"}`)
+      .join(",");
+  }
+  return {
+    target,
+    reason,
+    keySuffix,
+    immediate: phaseNeedsHuman,
+    hasExplicitBlock: Boolean(blockedNode || errorNode),
+  };
+}
+
+function clearStallTracking(bindingId: number): void {
+  STALL_SINCE.delete(bindingId);
+  STALL_HANDLED_KEY.delete(bindingId);
+}
 
 function buildDevPrompt(row: any, artifactDir: string): string {
   return (
@@ -339,6 +408,40 @@ function enterIdleOrRecycle(
   log(`[idle-window] binding=${row.id} ${row.ident} 主会话与 reviewer 一同进入空闲窗口 (${idleTimeoutSec}s, terminal=${workerId || row.hc_session})`);
 }
 
+function confirmDeliveredMr(params: {
+  row: any;
+  dir: string;
+  state: ReviewLoopState | null;
+  mr: { projectId: number; iid: number; webUrl: string };
+  live: boolean;
+  tree: SessionTreeNode | null;
+  terminals: HcTerminal[];
+  idleTimeoutSec: number;
+  now: number;
+  notifyDeps?: NotifierDeps;
+}): void {
+  const { row, dir, state, mr, live, tree, terminals, idleTimeoutSec, now, notifyDeps } = params;
+  const needsHuman = state?.delivery?.needs_human ? 1 : Number(row.needs_human ?? 0);
+  dbRun(
+    "UPDATE work_bindings SET gitlab_project_id = ?, mr_iid = ?, "
+    + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), needs_human = ?, status = 'mr_open', fail_reason = '' "
+    + "WHERE id = ?",
+    mr.projectId, mr.iid, mr.webUrl, needsHuman, row.id,
+  );
+  clearStallTracking(row.id);
+  const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id);
+  if (live && tree) {
+    enterIdleOrRecycle(fresh, terminals, tree.address, idleTimeoutSec, now, "immediate_recycle");
+  } else {
+    saveBindingResumeSnapshot(fresh, { reason: "delivered_exited", recycledAt: now, terminals });
+    const rmRes = cleanupBindingTerminals(fresh, terminals);
+    if (rmRes.ok) markIdleRecycled(dir, { reason: "delivered_exited", now });
+  }
+  if (row.is_app) cleanupTempSimulators(row.ident);
+  log(`[delivered] binding=${row.id} ${row.ident} 对账确认 MR !${mr.iid}（needs_human=${needsHuman}）→ mr_open`);
+  notifyBinding(fresh, "delivered", { key: mr.iid }, notifyDeps);
+}
+
 /** 2. 监督 working 绑定：更新会话树快照、对账 MR 交付、显式确认 MR 返修完成并管理空闲窗口。 */
 export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | ReconcileOpts): Promise<boolean> {
   const opts = resolveOpts(arg);
@@ -350,9 +453,14 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
 
   refreshSnapshot(terminals);
   const idleTimeoutSec = opts.idleTimeoutSec ?? WORKER_IDLE_TIMEOUT_SECONDS;
+  const stallDelaySec = opts.stallDelaySec ?? STALL_NOTIFY_DELAY_SEC;
+  const findDeliveredMrFn = opts.findDeliveredMrFn ?? findDeliveredMr;
   const now = opts.now ?? (Date.now() / 1000);
   let progressed = false;
   const rows = dbAll("SELECT * FROM work_bindings WHERE status = 'working'");
+  const workingIds = new Set(rows.map(r => r.id));
+  for (const id of STALL_SINCE.keys()) if (!workingIds.has(id)) STALL_SINCE.delete(id);
+  for (const id of STALL_HANDLED_KEY.keys()) if (!workingIds.has(id)) STALL_HANDLED_KEY.delete(id);
 
   for (const r of rows) {
     const dir = bindingArtifactDir(r.id);
@@ -363,6 +471,8 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
         HC_SNAPSHOT.blocked.add(node.address);
         if (node.name) HC_SNAPSHOT.blocked.add(node.name);
         log(`[blocked] binding=${r.id} 终端 ${node.address} (${node.name ?? node.agent ?? "-"}) 卡在确认/输入态，需要 hc attach 处理`);
+      } else if (node.state === "live" && node.status === "error") {
+        log(`[error] binding=${r.id} 终端 ${node.address} (${node.name ?? node.agent ?? "-"}) 处于异常暂停态，需要 hc read/attach 处理`);
       }
     }
 
@@ -451,18 +561,87 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
         saveBindingResumeSnapshot(fresh, { reason: "fix_timeout", recycledAt: now, terminals });
         markIdleRecycled(dir, { reason: "fix_timeout", now });
         log(`[timeout] binding=${r.id} MR 返修超 ${MAX_WORKING_SECONDS}s，已停用活进程、标 needs_human=1 并保留现场`);
-        notifyBinding(fresh, "fix_needs_human", { key: state?.mr_fix?.batch_id ?? `${failReason}:${r.working_started_at ?? ""}` });
+        notifyBinding(fresh, "fix_needs_human", { key: state?.mr_fix?.batch_id ?? `${failReason}:${r.working_started_at ?? ""}` }, opts.notifyDeps);
         if (r.is_app) cleanupTempSimulators(r.ident);
+        clearStallTracking(r.id);
         progressed = true;
+        continue;
+      }
+
+      // 返修仍在进行但整棵会话树无任何 Agent 处于 working：防抖后发一次 blocked 提醒
+      if (tree) {
+        const stall = inspectWorkingStall(tree, state, true);
+        if (!stall) {
+          STALL_SINCE.delete(r.id);
+        } else if (stall.hasExplicitBlock || elapsed >= BOOT_GRACE_SEC) {
+          const since = STALL_SINCE.get(r.id) ?? now;
+          STALL_SINCE.set(r.id, since);
+          if (now - since >= stallDelaySec) {
+            const stallKey = stall.keySuffix ? `stall:${started}:${stall.keySuffix}` : `stall:${started}`;
+            if (STALL_HANDLED_KEY.get(r.id) !== stallKey && !hasNotified(r.id, "blocked", stallKey)) {
+              STALL_HANDLED_KEY.set(r.id, stallKey);
+              log(`[stall] binding=${r.id} ${r.ident} 返修停摆（${stall.reason}，终端 ${stall.target.address}），发送一次 blocked 提醒`);
+              notifyBinding(r, "blocked", {
+                key: stallKey,
+                terminalId: stall.target.address,
+                terminalName: stall.target.name ?? r.hc_session,
+                blockedReason: stall.reason,
+              }, opts.notifyDeps);
+            }
+          }
+        }
       }
       continue;
     }
 
     // 2b. 新工单交付对账：主会话已准备交付 / 已退出 / 已超总时限
     const shouldCheckDelivery = Boolean(state?.delivery) || (!live && elapsed >= BOOT_GRACE_SEC) || isTimeout;
-    if (!shouldCheckDelivery) continue;
+    if (!shouldCheckDelivery) {
+      if (!live || !tree) continue;
+      const stall = inspectWorkingStall(tree, state, false);
+      if (!stall) {
+        STALL_SINCE.delete(r.id);
+        continue;
+      }
+      if (!stall.hasExplicitBlock && !stall.immediate && elapsed < BOOT_GRACE_SEC) continue;
+      const since = STALL_SINCE.get(r.id) ?? now;
+      STALL_SINCE.set(r.id, since);
+      if (!stall.immediate && now - since < stallDelaySec) continue;
 
-    const mrCheck = await findDeliveredMr({
+      const stallKey = stall.keySuffix ? `stall:${started}:${stall.keySuffix}` : `stall:${started}`;
+      if (STALL_HANDLED_KEY.get(r.id) === stallKey || hasNotified(r.id, "blocked", stallKey)) continue;
+
+      // 提醒前先查一次 GitLab MR：若 MR 其实已经创建则直接按交付收口，不误报受限
+      const mrCheck = await findDeliveredMrFn({
+        projectId: r.gitlab_project_id,
+        repoDir: r.repo_dir,
+        repoName: r.repo_name,
+        sourceBranch: r.branch,
+        targetBranch: r.trunk || null,
+        bindingId: r.id,
+        expectedSha: null,
+      });
+      if (mrCheck.status === "confirmed") {
+        confirmDeliveredMr({ row: r, dir, state, mr: mrCheck.mr, live, tree, terminals, idleTimeoutSec, now, notifyDeps: opts.notifyDeps });
+        progressed = true;
+        continue;
+      }
+      if (mrCheck.status === "unreachable") {
+        log(`[stall] binding=${r.id} 停摆核实 MR 时 GitLab 暂不可查（${mrCheck.error}），留待下轮重试`);
+        continue;
+      }
+      STALL_HANDLED_KEY.set(r.id, stallKey);
+      log(`[stall] binding=${r.id} ${r.ident} 无 Agent 工作且 MR 未创建（${stall.reason}，终端 ${stall.target.address}），发送一次 blocked 提醒`);
+      notifyBinding(r, "blocked", {
+        key: stallKey,
+        terminalId: stall.target.address,
+        terminalName: stall.target.name ?? r.hc_session,
+        blockedReason: stall.reason,
+      }, opts.notifyDeps);
+      continue;
+    }
+
+    const mrCheck = await findDeliveredMrFn({
       projectId: r.gitlab_project_id,
       repoDir: r.repo_dir,
       repoName: r.repo_name,
@@ -473,24 +652,7 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
     });
 
     if (mrCheck.status === "confirmed") {
-      const needsHuman = state?.delivery?.needs_human ? 1 : Number(r.needs_human ?? 0);
-      dbRun(
-        "UPDATE work_bindings SET gitlab_project_id = ?, mr_iid = ?, "
-        + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), needs_human = ?, status = 'mr_open', fail_reason = '' "
-        + "WHERE id = ?",
-        mrCheck.mr.projectId, mrCheck.mr.iid, mrCheck.mr.webUrl, needsHuman, r.id,
-      );
-      const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
-      if (live && tree) {
-        enterIdleOrRecycle(fresh, terminals, tree.address, idleTimeoutSec, now, "immediate_recycle");
-      } else {
-        saveBindingResumeSnapshot(fresh, { reason: "delivered_exited", recycledAt: now, terminals });
-        const rmRes = cleanupBindingTerminals(fresh, terminals);
-        if (rmRes.ok) markIdleRecycled(dir, { reason: "delivered_exited", now });
-      }
-      if (r.is_app) cleanupTempSimulators(r.ident);
-      log(`[delivered] binding=${r.id} ${r.ident} 对账确认 MR !${mrCheck.mr.iid}（needs_human=${needsHuman}）→ mr_open`);
-      notifyBinding(fresh, "delivered", { key: mrCheck.mr.iid });
+      confirmDeliveredMr({ row: r, dir, state, mr: mrCheck.mr, live, tree, terminals, idleTimeoutSec, now, notifyDeps: opts.notifyDeps });
       progressed = true;
       continue;
     }
@@ -545,6 +707,9 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
 
   let progressed = false;
   const mrOpenRows = dbAll("SELECT * FROM work_bindings WHERE status = 'mr_open' ORDER BY id ASC");
+  const stallDelaySec = opts.stallDelaySec ?? STALL_NOTIFY_DELAY_SEC;
+  const mrOpenIds = new Set(mrOpenRows.map(r => r.id));
+  for (const id of MR_OPEN_BLOCKED_SINCE.keys()) if (!mrOpenIds.has(id)) MR_OPEN_BLOCKED_SINCE.delete(id);
 
   for (const r of mrOpenRows) {
     const dir = bindingArtifactDir(r.id);
@@ -569,12 +734,30 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
         preserveExisting: true,
       });
 
-      if (tree.status === "blocked") {
-        HC_SNAPSHOT.blocked.add(tree.address);
-        if (tree.name) HC_SNAPSHOT.blocked.add(tree.name);
-        log(`[blocked] binding=${r.id} 空闲窗口内终端 ${tree.address} 处于 blocked，评论保留等待人工接管`);
+      if (tree.status === "blocked" || tree.status === "error") {
+        if (tree.status === "blocked") {
+          HC_SNAPSHOT.blocked.add(tree.address);
+          if (tree.name) HC_SNAPSHOT.blocked.add(tree.name);
+        }
+        log(`[blocked] binding=${r.id} 空闲窗口内终端 ${tree.address} 处于 ${tree.status}，评论保留等待人工接管`);
+        if (notesReady) {
+          const since = MR_OPEN_BLOCKED_SINCE.get(r.id) ?? now;
+          MR_OPEN_BLOCKED_SINCE.set(r.id, since);
+          if (now - since >= stallDelaySec) {
+            const key = `mr_open:${tree.address}:${tree.status}:${tree.turn ?? 0}`;
+            notifyBinding(r, "blocked", {
+              key,
+              terminalId: tree.address,
+              terminalName: tree.name ?? r.hc_session,
+              blockedReason: `空闲主会话处于 ${tree.status}，${notes.length} 条 MR 评论等待派发`,
+            }, opts.notifyDeps);
+          }
+        } else {
+          MR_OPEN_BLOCKED_SINCE.delete(r.id);
+        }
         continue;
       }
+      MR_OPEN_BLOCKED_SINCE.delete(r.id);
 
       const isIdle = tree.status === "idle" || tree.status === "done" || tree.status === null;
       if (!isIdle) {

@@ -162,3 +162,273 @@ exit 0
     assert.match(hcCalls, /rm t2/);
   });
 });
+
+test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖发一次 blocked 提醒且不重复；MR 已建则直接交付收口", () => {
+  withTempDir("herdr-orch-stall-", (root) => {
+    const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
+    const res = runIsolated(
+      `
+      import { initDb, dbRun, dbGet, dbAll } from "./src/db.ts";
+      import { reconcileWorkingBindings } from "./src/orchestrator.ts";
+      import { bindingArtifactDir, initLoopState, readLoopState, writeLoopState } from "./src/review_protocol.ts";
+
+      initDb();
+      const ins = (ident, extra = {}) => {
+        const row = {
+          work_item_id: "wi-" + ident, plane_project_id: "p1", plane_workspace: "ws", ident,
+          repo_name: "demo", repo_dir: "/r", worktree_path: "/w", branch: "feat/" + ident,
+          hc_session: "plane-" + ident, template: "plane-worker", prompt_title: "需求 " + ident,
+          is_app: 0, gitlab_project_id: 1, mr_iid: null, mr_url: "", status: "working",
+          started_at: 1000, working_started_at: 1000, created_at: 1000, ...extra,
+        };
+        const keys = Object.keys(row);
+        const r = dbRun(\`INSERT INTO work_bindings (\${keys.join(",")}) VALUES (\${keys.map(() => "?").join(",")})\`, ...keys.map(k => row[k]));
+        return Number(r.lastInsertRowid);
+      };
+
+      const idStall = ins("stall-1");
+      const idHasMr = ins("hasmr-2");
+      const idPhase = ins("phase-3");
+      const idFixErr = ins("fixerr-4", { mr_iid: 20, mr_url: "https://git.example.com/g/demo/-/merge_requests/20" });
+
+      // idPhase 处于 state.phase = needs_human，无需等防抖立即核对并提醒
+      const dirPhase = bindingArtifactDir(idPhase);
+      initLoopState(dirPhase, {
+        bindingId: idPhase, ident: "phase-3", trunk: "main", branch: "feat/phase-3",
+        worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+      });
+      const stPhase = readLoopState(dirPhase);
+      stPhase.phase = "needs_human";
+      stPhase.last_error = "review_error_exhausted";
+      writeLoopState(dirPhase, stPhase);
+
+      const sent = [];
+      const mrChecks = [];
+      const notifyDeps = {
+        env: { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test" },
+        events: new Set(["delivered", "blocked"]),
+        kit: {
+          async pushMessage(factory, { channels }) {
+            for (const ch of channels) sent.push({ ch, msg: await factory(ch) });
+            return channels.map(ch => ({ channel: ch, status: "accepted" }));
+          },
+        },
+      };
+      const findDeliveredMrFn = async (params) => {
+        mrChecks.push(params.bindingId);
+        if (params.bindingId === idHasMr) {
+          return { status: "confirmed", mr: { projectId: 1, iid: 99, webUrl: "https://git.example.com/g/demo/-/merge_requests/99" } };
+        }
+        return { status: "not_found" };
+      };
+
+      // t=1050：idStall 子终端仍在 working；idHasMr 刚开始停摆；idPhase 立即提醒；idFixErr 子终端刚 error
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "working", turn: 1 },
+          { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
+          { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+        ],
+        stallDelaySec: 30,
+        now: 1050,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await Bun.sleep(10);
+      const after1050 = { sent: sent.length, mrChecks: [...mrChecks] };
+
+      // t=1060：idStall 刚全停（未满 30s）；idHasMr / idFixErr 仅停 10s（未满 30s）
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
+          { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+        ],
+        stallDelaySec: 30,
+        now: 1060,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await Bun.sleep(10);
+      const after1060 = { sent: sent.length, mrChecks: [...mrChecks] };
+
+      // t=1095：idStall 停满 35s -> 查 MR 未建发 1 次 blocked；idHasMr 停满 45s -> 查 MR 已建直接转 mr_open 发 delivered；idFixErr 停满 45s -> 发 1 次 blocked
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
+          { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+        ],
+        stallDelaySec: 30,
+        now: 1095,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await Bun.sleep(10);
+      const after1095 = { sent: sent.length, mrChecks: [...mrChecks] };
+
+      // t=1110：再次轮询，状态与 turn 未变 -> 绝不重复发通知，也不再重复查 GitLab
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
+          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+        ],
+        stallDelaySec: 30,
+        now: 1110,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await Bun.sleep(10);
+      const after1110 = { sent: sent.length, mrChecks: [...mrChecks] };
+
+      // t=1120 -> 1130 -> 1165：人工介入后 idStall 恢复 working 再进入 turn=2 且子终端 blocked -> 允许再次提醒 1 次并指向 t1c
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "working", turn: 2 },
+        ],
+        stallDelaySec: 30,
+        now: 1120,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
+        ],
+        stallDelaySec: 30,
+        now: 1130,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await reconcileWorkingBindings({
+        terminals: [
+          { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
+          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
+        ],
+        stallDelaySec: 30,
+        now: 1165,
+        findDeliveredMrFn,
+        notifyDeps,
+      });
+      await Bun.sleep(10);
+
+      console.log(JSON.stringify({
+        after1050, after1060, after1095, after1110,
+        finalSentCount: sent.length,
+        sentMsgs: sent.map(s => ({ title: s.msg.title, content: s.msg.content })),
+        hasMrRow: dbGet("SELECT status, mr_iid FROM work_bindings WHERE id = ?", idHasMr),
+        notifRows: dbAll("SELECT binding_id, event, dedup_key, status FROM notifications ORDER BY id"),
+      }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+        BOOT_GRACE_SEC: "30",
+        PLANE_URL: "https://plane.example.com",
+        PLANE_WORKSPACES: JSON.stringify({ ws: { slug: "team", secret: "s", api_key: "k" } }),
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const d = res.json();
+    // t=1050 只有 phase=needs_human 立即核对并提醒
+    assert.equal(d.after1050.sent, 1);
+    assert.deepEqual(d.after1050.mrChecks, [3]);
+    // t=1060 未满防抖，无新增通知也无重复核对
+    assert.equal(d.after1060.sent, 1);
+    assert.deepEqual(d.after1060.mrChecks, [3]);
+    // t=1095 满防抖：idStall(blocked) + idHasMr(delivered) + idFixErr(blocked) 新增 3 条
+    assert.equal(d.after1095.sent, 4);
+    assert.deepEqual(d.after1095.mrChecks, [3, 1, 2]);
+    // t=1110 再次轮询，绝对不重复发通知、也不重复查 GitLab
+    assert.equal(d.after1110.sent, 4);
+    assert.deepEqual(d.after1110.mrChecks, [3, 1, 2]);
+    // idHasMr 已自动按正常交付转 mr_open
+    assert.deepEqual(d.hasMrRow, { status: "mr_open", mr_iid: 99 });
+    // turn=2 再次阻塞后补发 1 条，指向子终端 t1c
+    assert.equal(d.finalSentCount, 5);
+    assert.ok(d.sentMsgs[4].content.includes("hc attach t1c"), d.sentMsgs[4].content);
+    assert.ok(d.sentMsgs[4].content.includes("blocked"), d.sentMsgs[4].content);
+    // idFixErr 提醒指向报错子终端 t4c 且带 MR 链接
+    const fixMsg = d.sentMsgs.find((m: any) => m.title.includes("fixerr-4"));
+    assert.ok(fixMsg && fixMsg.content.includes("hc attach t4c") && fixMsg.content.includes("!20"), JSON.stringify(fixMsg));
+  });
+});
+
+test("reconcileAndDispatchMrOpen：空闲主会话 blocked 且有待发评论时防抖提醒一次且不重复", () => {
+  withTempDir("herdr-orch-mropen-blk-", (root) => {
+    const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
+    const res = runIsolated(
+      `
+      import { initDb, dbRun, dbAll } from "./src/db.ts";
+      import { reconcileAndDispatchMrOpen } from "./src/orchestrator.ts";
+
+      initDb();
+      const ins = (ident) => {
+        const r = dbRun(
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, is_app, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", "ws", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", "标题 " + ident, 0, 1, 15, "https://git.example.com/g/demo/-/merge_requests/15", "mr_open", 100
+        );
+        return Number(r.lastInsertRowid);
+      };
+
+      const idWithNote = ins("note-blk");
+      const idNoNote = ins("idle-blk");
+      dbRun("INSERT INTO review_notes (binding_id, author, note, created_at) VALUES (?,?,?,?)", idWithNote, "alice", "@plane fix", 1000);
+
+      const sent = [];
+      const notifyDeps = {
+        env: { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test" },
+        events: new Set(["blocked"]),
+        kit: {
+          async pushMessage(factory, { channels }) {
+            for (const ch of channels) sent.push(await factory(ch));
+            return channels.map(ch => ({ channel: ch, status: "accepted" }));
+          },
+        },
+      };
+      const terminals = [
+        { address: "t1", name: "plane-note-blk", parent: null, state: "live", status: "blocked", turn: 3 },
+        { address: "t2", name: "plane-idle-blk", parent: null, state: "live", status: "blocked", turn: 1 },
+      ];
+
+      await reconcileAndDispatchMrOpen({ terminals, stallDelaySec: 30, now: 1050, notifyDeps });
+      await reconcileAndDispatchMrOpen({ terminals, stallDelaySec: 30, now: 1085, notifyDeps });
+      await reconcileAndDispatchMrOpen({ terminals, stallDelaySec: 30, now: 1100, notifyDeps });
+      await Bun.sleep(10);
+
+      console.log(JSON.stringify({
+        sent,
+        notifs: dbAll("SELECT binding_id, event, dedup_key FROM notifications"),
+      }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+        REVIEW_DEBOUNCE_SEC: "15",
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const d = res.json();
+    assert.equal(d.sent.length, 1);
+    assert.equal(d.sent[0].title, "任务需人工介入｜note-blk");
+    assert.ok(d.sent[0].content.includes("hc attach t1"), d.sent[0].content);
+    assert.equal(d.notifs.length, 1);
+    assert.equal(d.notifs[0].dedup_key, "blocked:1:mr_open:t1:blocked:3");
+  });
+});

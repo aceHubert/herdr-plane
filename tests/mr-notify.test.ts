@@ -108,6 +108,9 @@ test("mr-notify：内置模板在各事件与条件组合下都能完整渲染�
   assert.ok(d.out["fix_done:false"].content.includes("已按 3 条评论返修，推送提交 fedcba98"));
   assert.ok(d.out["merged:true"].content.includes("已自动关闭"));
   assert.ok(d.out["merged:false"].content.includes("未自动关闭"));
+  assert.equal(d.out["blocked:false"].title, "任务需人工介入｜demo-7");
+  assert.ok(d.out["blocked:false"].content.includes("hc attach plane-demo-7"));
+  assert.ok(d.out["blocked:false"].content.includes("[!12](https://git.example.com/g/demo/-/merge_requests/12)"));
   assert.equal(d.ctx.urls["work.url"], "https://plane.example.com/team-a/projects/p-1/issues/wi-1/");
   assert.equal(d.ctx.urls["mr.url"], "https://git.example.com/g/demo/-/merge_requests/12");
   assert.equal(d.ctx.raw["work.title"], "修复登录");
@@ -197,12 +200,12 @@ test("mr-notify：发送失败、抛错与模板错误分别记录，已安装�
   assert.ok(!d.stale.includes("boom secret"));
 });
 
-test("config：NOTIFY_EVENTS 默认四类，可显式指定并忽略未知名称", () => {
+test("config：NOTIFY_EVENTS 默认五类，可显式指定并忽略未知名称", () => {
   const d = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));
   `);
-  assert.deepEqual(d, ["delivered", "fix_done", "fix_needs_human", "failed"]);
+  assert.deepEqual(d, ["delivered", "fix_done", "fix_needs_human", "failed", "blocked"]);
   const e = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));

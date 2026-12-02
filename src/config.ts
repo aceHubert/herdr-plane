@@ -81,14 +81,15 @@ export const BOOT_GRACE_SEC = intEnv("BOOT_GRACE_SEC", 30);            // 启动
 export const REVIEW_TRIGGER_KEYWORD = env.REVIEW_TRIGGER_KEYWORD ?? "@plane";
 export const REVIEW_DEBOUNCE_SEC = intEnv("REVIEW_DEBOUNCE_SEC", 15);
 export const POLL_INTERVAL = intEnv("POLL_INTERVAL", 10);
+export const STALL_NOTIFY_DELAY_SEC = Math.max(0, intEnv("STALL_NOTIFY_DELAY_SEC", 30));
 export const LOG_RAW_PAYLOAD = (env.LOG_RAW_PAYLOAD ?? "1") === "1";  // 联调期记录原始 payload
 export const HC = env.HC_BIN ?? "hc";
 export const PATROL_INTERVAL_MS = Math.max(0, (Number(env.PATROL_INTERVAL_MIN) || 60)) * 60_000;
 
 // 通知（src/mr-notify.ts）：渠道凭据（FEISHU_WEBHOOK、EMAIL_* 等）由 src/notify.ts 直接读取环境变量，配置了即发送。
-export const NOTIFY_EVENT_NAMES = ["delivered", "fix_done", "fix_needs_human", "failed", "merged", "closed"] as const;
+export const NOTIFY_EVENT_NAMES = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "merged", "closed"] as const;
 export type NotifyEvent = typeof NOTIFY_EVENT_NAMES[number];
-export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "fix_done", "fix_needs_human", "failed"];
+export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked"];
 /** 启用的通知事件，逗号分隔；未设置时取默认值，未知名称忽略。 */
 export const NOTIFY_EVENTS = new Set<NotifyEvent>(
   env.NOTIFY_EVENTS === undefined

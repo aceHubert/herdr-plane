@@ -6,10 +6,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { NOTIFY_EVENTS, NOTIFY_TEMPLATE_DIR, PLANE_URL, WORKSPACES, type NotifyEvent } from "./config";
-import { dbAll, dbRun } from "./db";
+import { dbAll, dbGet, dbRun } from "./db";
 import { log } from "./log";
 import { NotificationKit, configuredChannels, type Channel, type NotifyMessage } from "./notify";
 import { bindingArtifactDir, readLoopState } from "./review_protocol";
+import blockedTpl from "../templates/notify/blocked.md" with { type: "text" };
 import closedTpl from "../templates/notify/closed.md" with { type: "text" };
 import deliveredTpl from "../templates/notify/delivered.md" with { type: "text" };
 import failedTpl from "../templates/notify/failed.md" with { type: "text" };
@@ -23,6 +24,7 @@ export const BUILTIN_TEMPLATES: Record<NotifyEvent, string> = {
   fix_done: fixDoneTpl,
   fix_needs_human: fixNeedsHumanTpl,
   failed: failedTpl,
+  blocked: blockedTpl,
   merged: mergedTpl,
   closed: closedTpl,
 };
@@ -115,6 +117,10 @@ export type NotifyDetail = {
   /** 事件内区分同一绑定多次发生的标识（MR IID、返修批次、启动时间等）。 */
   key: string | number;
   planeClosed?: boolean;
+  /** blocked 事件：卡住或需接入的终端地址、名称与简短中文原因。 */
+  terminalId?: string;
+  terminalName?: string;
+  blockedReason?: string;
 };
 
 export type BindingRow = Record<string, any>;
@@ -143,9 +149,17 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     "fix.noteCount": String(fix?.note_ids?.length ?? 0),
     "status": String(row.status ?? ""),
     "failReason": String(row.fail_reason || fix?.last_error || ""),
+    "terminal.id": String(detail.terminalId || row.hc_session || ""),
+    "terminal.name": String(detail.terminalName || row.hc_session || "-"),
+    "blocked.reason": String(detail.blockedReason || row.fail_reason || "终端暂停，等待人工介入"),
   };
-  const urls = { "work.url": safeUrl(workUrl), "mr.url": safeUrl(row.mr_url) };
-  const flags = { needsHuman: Number(row.needs_human ?? 0) === 1, planeClosed: Boolean(detail.planeClosed) };
+  const mrUrl = safeUrl(row.mr_url);
+  const urls = { "work.url": safeUrl(workUrl), "mr.url": mrUrl };
+  const flags = {
+    needsHuman: Number(row.needs_human ?? 0) === 1,
+    planeClosed: Boolean(detail.planeClosed),
+    hasMr: Boolean(row.mr_iid != null && String(row.mr_iid) !== "" && mrUrl),
+  };
   return { raw, urls, flags };
 }
 
@@ -236,6 +250,15 @@ export function notifyBinding(row: BindingRow | null | undefined, event: NotifyE
       else finish(channel, result.status, "code" in result ? result.code : "");
     }
   })();
+}
+
+export function hasNotified(bindingId: number, event: NotifyEvent, key: string | number): boolean {
+  const dedupKey = `${event}:${bindingId}:${key}`;
+  try {
+    return Boolean(dbGet("SELECT 1 AS ok FROM notifications WHERE dedup_key = ? LIMIT 1", dedupKey));
+  } catch {
+    return false;
+  }
 }
 
 /** 启动时提示上次进程中断遗留的 sending 记录：结果不明，不自动重发。 */
