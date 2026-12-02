@@ -59,6 +59,7 @@ exit 0
         initLoopState,
         readArchivedLog,
         readResumeContext,
+        writeLoopState,
       } from "./src/review_protocol.ts";
 
       const row = {
@@ -79,6 +80,11 @@ exit 0
       });
       st.worker_terminal_id = "t1";
       st.reviewer_terminal_id = "t_detached";
+      st.auto_review = {
+        status: "running", ready_at: 100, head_sha: "abc1234", round: 1,
+        reviewer_terminal_id: "t_mrv", reviewed_shas: [], history: [],
+      };
+      writeLoopState(dir, st);
 
       // 1. terminals=null 时失败且不强删
       const lsFail = cleanupBindingTerminals(row, null);
@@ -88,6 +94,7 @@ exit 0
         { address: "t1", name: "plane-demo-33", parent: null, state: "live", status: "idle" },
         { address: "t2", name: "child-1", parent: "t1", state: "finished", status: null },
         { address: "t_detached", name: "acc-demo-33", parent: "dead-parent", state: "finished", status: null },
+        { address: "t_mrv", name: "mrv-demo-33", parent: null, state: "live", status: "working" },
         { address: "t_other", name: "other-worker", parent: null, state: "live", status: "working" },
         { address: "t_keep", name: "keep-child", parent: "t1", state: "live", status: "idle" },
       ];
@@ -116,12 +123,13 @@ exit 0
     const d = res.json();
     assert.equal(d.lsFail.ok, false);
     assert.equal(d.lsFail.failed[0].step, "ls");
-    assert.ok(d.archivedCount >= 2);
+    assert.ok(d.archivedCount >= 3);
     assert.equal(d.hasT1Log, true);
     assert.equal(d.rmRes.ok, true);
     assert.ok(d.rmRes.removed.includes("t2"));
     assert.ok(d.rmRes.removed.includes("t1"));
     assert.ok(d.rmRes.removed.includes("t_detached"));
+    assert.ok(d.rmRes.removed.includes("t_mrv"));
     assert.equal(d.rmRes.removed.includes("t_keep"), false);
     assert.equal(d.rmRes.removed.includes("t_other"), false);
     assert.equal(d.snapMrIid, 5);

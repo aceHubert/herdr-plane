@@ -217,7 +217,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       const findDeliveredMrFn = async (params) => {
         mrChecks.push(params.bindingId);
         if (params.bindingId === idHasMr) {
-          return { status: "confirmed", mr: { projectId: 1, iid: 99, webUrl: "https://git.example.com/g/demo/-/merge_requests/99" } };
+          return { status: "confirmed", mr: { projectId: 1, iid: 99, webUrl: "https://git.example.com/g/demo/-/merge_requests/99", sha: "deadbeef1234" } };
         }
         return { status: "not_found" };
       };
@@ -331,6 +331,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
         finalSentCount: sent.length,
         sentMsgs: sent.map(s => ({ title: s.msg.title, content: s.msg.content })),
         hasMrRow: dbGet("SELECT status, mr_iid FROM work_bindings WHERE id = ?", idHasMr),
+        hasMrAutoReview: readLoopState(bindingArtifactDir(idHasMr))?.auto_review ?? null,
         notifRows: dbAll("SELECT binding_id, event, dedup_key, status FROM notifications ORDER BY id"),
       }));
       `,
@@ -357,8 +358,11 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
     // t=1110 再次轮询，绝对不重复发通知、也不重复查 GitLab
     assert.equal(d.after1110.sent, 4);
     assert.deepEqual(d.after1110.mrChecks, [3, 1, 2]);
-    // idHasMr 已自动按正常交付转 mr_open
+    // idHasMr 已自动按正常交付转 mr_open，并回填 mr.sha 初始化 auto_review 等待态
     assert.deepEqual(d.hasMrRow, { status: "mr_open", mr_iid: 99 });
+    assert.equal(d.hasMrAutoReview?.status, "waiting");
+    assert.equal(d.hasMrAutoReview?.head_sha, "deadbeef1234");
+    assert.equal(d.hasMrAutoReview?.ready_at, 1095);
     // turn=2 再次阻塞后补发 1 条，指向子终端 t1c
     assert.equal(d.finalSentCount, 5);
     assert.ok(d.sentMsgs[4].content.includes("hc attach t1c"), d.sentMsgs[4].content);

@@ -10,6 +10,7 @@ import { dbAll, dbGet, dbRun } from "./db";
 import { log } from "./log";
 import { NotificationKit, configuredChannels, type Channel, type NotifyMessage } from "./notify";
 import { bindingArtifactDir, readLoopState } from "./review_protocol";
+import autoMergeNeedsHumanTpl from "../templates/notify/auto_merge_needs_human.md" with { type: "text" };
 import blockedTpl from "../templates/notify/blocked.md" with { type: "text" };
 import closedTpl from "../templates/notify/closed.md" with { type: "text" };
 import deliveredTpl from "../templates/notify/delivered.md" with { type: "text" };
@@ -27,6 +28,7 @@ export const BUILTIN_TEMPLATES: Record<NotifyEvent, string> = {
   blocked: blockedTpl,
   merged: mergedTpl,
   closed: closedTpl,
+  auto_merge_needs_human: autoMergeNeedsHumanTpl,
 };
 
 /** 正文按 Markdown 渲染的渠道；其余渠道收到转换后的纯文本。 */
@@ -121,6 +123,10 @@ export type NotifyDetail = {
   terminalId?: string;
   terminalName?: string;
   blockedReason?: string;
+  /** auto_merge_needs_human 事件：独立审核轮次、原因与 SHA。 */
+  autoReviewRound?: number;
+  autoReviewReason?: string;
+  autoReviewSha?: string;
 };
 
 export type BindingRow = Record<string, any>;
@@ -132,6 +138,7 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
   const sha = (event === "fix_done" || event === "fix_needs_human")
     ? (fix?.commit_sha || state?.delivery?.sha || "")
     : (state?.delivery?.sha || "");
+  const autoReview = state?.auto_review ?? null;
   const slug = WORKSPACES.get(row.plane_workspace)?.slug || row.plane_workspace || "";
   const workUrl = PLANE_URL && slug && row.plane_project_id && row.work_item_id
     ? `${PLANE_URL}/${slug}/projects/${row.plane_project_id}/issues/${row.work_item_id}/` : "";
@@ -152,6 +159,10 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     "terminal.id": String(detail.terminalId || row.hc_session || ""),
     "terminal.name": String(detail.terminalName || row.hc_session || "-"),
     "blocked.reason": String(detail.blockedReason || row.fail_reason || "终端暂停，等待人工介入"),
+    "autoReview.round": String(detail.autoReviewRound ?? autoReview?.round ?? ""),
+    "autoReview.reason": String(detail.autoReviewReason || autoReview?.feedback || row.fail_reason || ""),
+    "autoReview.sha": String(detail.autoReviewSha || autoReview?.head_sha || ""),
+    "autoReview.status": String(autoReview?.status ?? ""),
   };
   const mrUrl = safeUrl(row.mr_url);
   const urls = { "work.url": safeUrl(workUrl), "mr.url": mrUrl };

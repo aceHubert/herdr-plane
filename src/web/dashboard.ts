@@ -8,9 +8,13 @@
  * 注意：本模块只读工单级数据与 Herdr/工单目录，不读写 SQLite 逐轮验收表。 */
 import dashboardHtml from "./dashboard.html" with { type: "text" };
 import {
+  AUTO_MERGE_ENABLED,
+  AUTO_MERGE_MAX_ROUNDS,
+  AUTO_MERGE_REVIEW_TIMEOUT_SEC,
   HC,
   MAX_APP_CONCURRENT,
   MAX_GENERAL_CONCURRENT,
+  MAX_MERGE_REVIEW_CONCURRENT,
   MAX_WORKING_SECONDS,
   POLL_INTERVAL,
   WORKSPACES,
@@ -19,10 +23,12 @@ import { dbAll, dbGet } from "../db";
 import {
   HC_SNAPSHOT,
   buildSessionTree,
+  buildSubtreeById,
   flattenSessionTree,
   hcLsAll,
   hcReadLog,
   makeAccName,
+  makeMergeReviewName,
   type HcTerminal,
 } from "../hc";
 import {
@@ -81,6 +87,18 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
   const pools = {
     app: { used: workingRows.filter(r => r.is_app && pooled(r)).length, max: MAX_APP_CONCURRENT },
     general: { used: workingRows.filter(r => !r.is_app && pooled(r)).length, max: MAX_GENERAL_CONCURRENT },
+    mergeReview: {
+      used: dbAll("SELECT id, ident FROM work_bindings WHERE status = 'mr_open'").filter((r: any) => {
+        const ar = readLoopState(bindingArtifactDir(r.id))?.auto_review;
+        if (ar?.status !== "running") return false;
+        const tree = buildSubtreeById(
+          terminals,
+          ar.reviewer_terminal_id || makeMergeReviewName(r.ident, r.id),
+        );
+        return tree?.state === "live";
+      }).length,
+      max: MAX_MERGE_REVIEW_CONCURRENT,
+    },
   };
 
   // 服务端分页：status=active 走活跃状态集合，具体状态键走等值过滤，越界页码回落到最后一页
@@ -111,21 +129,31 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     const loopState = readLoopState(dir);
     const artifacts = listBindingArtifacts(dir);
     const sessionTree = buildSessionTree(terminals, r.hc_session, loopState?.worker_terminal_id);
-    const nodes = flattenSessionTree(sessionTree);
-    const blockedTerminals = nodes
+    const autoReviewTree = buildSubtreeById(
+      terminals,
+      loopState?.auto_review?.reviewer_terminal_id || makeMergeReviewName(r.ident, r.id),
+    );
+    const blockedTerminals = [
+      ...flattenSessionTree(sessionTree),
+      ...flattenSessionTree(autoReviewTree),
+    ]
       .filter(n => n.state === "live" && n.status === "blocked")
       .map(n => n.address);
 
     const isWorking = r.status === "working";
     const rootLive = sessionTree ? sessionTree.state === "live" : null;
     const isBlocked = blockedTerminals.length > 0 || (isWorking && HC_SNAPSHOT.blocked.has(r.hc_session));
+    const autoReviewBlocked = flattenSessionTree(autoReviewTree).some(
+      n => n.state === "live" && n.status === "blocked",
+    );
 
     return {
       ...r,
       session_tree: sessionTree,
+      auto_review_tree: autoReviewTree,
       blocked_terminals: blockedTerminals,
       live: isWorking ? rootLive : (sessionTree ? sessionTree.state === "live" : null),
-      blocked: isBlocked,
+      blocked: isBlocked || autoReviewBlocked,
       loop_state: loopState
         ? {
             phase: loopState.phase,
@@ -139,6 +167,7 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
             delivery: loopState.delivery,
             idle_window: loopState.idle_window ?? null,
             mr_fix: loopState.mr_fix ?? null,
+            auto_review: loopState.auto_review ?? null,
             last_passed_sha: loopState.last_passed_sha || "",
             has_resume_context: Boolean(artifacts.resumeContext),
             last_error: loopState.last_error,
@@ -153,6 +182,9 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     serverNow: Date.now(),
     bootAt: BOOT_AT,
     hcBin: HC,
+    autoMergeEnabled: AUTO_MERGE_ENABLED,
+    autoMergeMaxRounds: AUTO_MERGE_MAX_ROUNDS,
+    autoMergeReviewTimeoutSec: AUTO_MERGE_REVIEW_TIMEOUT_SEC,
     maxRunSec: MAX_WORKING_SECONDS,
     maxWorkingSec: MAX_WORKING_SECONDS,
     pollIntervalSec: POLL_INTERVAL,
@@ -236,7 +268,10 @@ export function apiLogHandler(req: Request): Response {
   const target = terminalParam
     || (targetParam === "acc"
       ? (loopState?.reviewer_terminal_id || makeAccName(row.ident, row.id))
-      : (loopState?.worker_terminal_id || row.hc_session));
+      : targetParam === "auto"
+        ? (loopState?.auto_review?.reviewer_terminal_id || makeMergeReviewName(row.ident, row.id))
+        : (loopState?.worker_terminal_id || row.hc_session));
+  const explicitTarget = Boolean(terminalParam || targetParam === "acc" || targetParam === "auto");
 
   const r = hcReadLog(target, 200);
   if (r.code === 0 && r.text) {
@@ -246,7 +281,8 @@ export function apiLogHandler(req: Request): Response {
     });
   }
 
-  const archived = readArchivedLog(dir, target) ?? readArchivedLog(dir, row.hc_session);
+  const archived = readArchivedLog(dir, target)
+    ?? (explicitTarget ? null : readArchivedLog(dir, row.hc_session));
   if (archived) {
     return Response.json({
       id: row.id, ident: row.ident, session: target, status: row.status,

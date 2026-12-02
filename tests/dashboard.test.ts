@@ -108,7 +108,7 @@ test("statusSnapshot、apiLogHandler 与 apiReportsHandler：分页、过滤、�
     const d = res.json();
     assert.equal(d.activeTotal, 2);
     assert.equal(d.activePage, 2);
-    assert.deepEqual(d.pools, { app: { used: 1, max: 2 }, general: { used: 1, max: 4 } });
+    assert.deepEqual(d.pools, { app: { used: 1, max: 2 }, general: { used: 1, max: 4 }, mergeReview: { used: 0, max: 1 } });
     assert.deepEqual(d.counts, { working: 2, merged: 1 });
     assert.equal(d.appBinding.blocked, true);
     assert.deepEqual(d.appBinding.blocked_terminals, ["t1"]);

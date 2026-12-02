@@ -200,12 +200,12 @@ test("mr-notify：发送失败、抛错与模板错误分别记录，已安装�
   assert.ok(!d.stale.includes("boom secret"));
 });
 
-test("config：NOTIFY_EVENTS 默认五类，可显式指定并忽略未知名称", () => {
+test("config：NOTIFY_EVENTS 默认六类，可显式指定并忽略未知名称", () => {
   const d = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));
   `);
-  assert.deepEqual(d, ["delivered", "fix_done", "fix_needs_human", "failed", "blocked"]);
+  assert.deepEqual(d, ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"]);
   const e = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));

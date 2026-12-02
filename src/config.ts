@@ -62,12 +62,19 @@ export function matchWebhookFilter(projectId: string): boolean {
 
 export const GITLAB_URL = (env.GITLAB_URL ?? "").replace(/\/+$/, "");
 export const GITLAB_TOKEN = env.GITLAB_TOKEN ?? "";            // PAT：clone URL 搜索用
+export const GITLAB_MERGE_TOKEN = env.GITLAB_MERGE_TOKEN ?? ""; // 独立审核/合并 PAT；为空时回退 GITLAB_TOKEN
 export const GITLAB_WEBHOOK_TOKEN = env.GITLAB_WEBHOOK_TOKEN ?? "";
 export const GITLAB_GROUP = env.GITLAB_GROUP ?? "";             // 可选：固定群组则免搜索直接拼 SSH 地址
 
 export const DEFAULT_TEMPLATE = env.DEFAULT_TEMPLATE ?? "plane-worker";
 export const APP_TEMPLATE = env.APP_TEMPLATE ?? "app-worker";
 export const REVIEW_TEMPLATE = env.REVIEW_TEMPLATE ?? "review-worker";
+export const MERGE_REVIEW_TEMPLATE = env.MERGE_REVIEW_TEMPLATE ?? "merge-reviewer";
+
+export const DEFAULT_TEMPLATE_COMMAND = (env.DEFAULT_TEMPLATE_COMMAND ?? "").trim();
+export const APP_TEMPLATE_COMMAND = (env.APP_TEMPLATE_COMMAND ?? "").trim();
+export const REVIEW_TEMPLATE_COMMAND = (env.REVIEW_TEMPLATE_COMMAND ?? "").trim();
+export const MERGE_REVIEW_TEMPLATE_COMMAND = (env.MERGE_REVIEW_TEMPLATE_COMMAND ?? "").trim();
 
 export const MAX_APP_CONCURRENT = intEnv("MAX_APP_CONCURRENT", 1);
 export const MAX_GENERAL_CONCURRENT = intEnv("MAX_GENERAL_CONCURRENT", 3);
@@ -82,14 +89,23 @@ export const REVIEW_TRIGGER_KEYWORD = env.REVIEW_TRIGGER_KEYWORD ?? "@plane";
 export const REVIEW_DEBOUNCE_SEC = intEnv("REVIEW_DEBOUNCE_SEC", 15);
 export const POLL_INTERVAL = intEnv("POLL_INTERVAL", 10);
 export const STALL_NOTIFY_DELAY_SEC = Math.max(0, intEnv("STALL_NOTIFY_DELAY_SEC", 30));
+
+// 独立合并审核（auto-merge-review）：纯全局开关，默认关闭；逐轮状态只写 state.json。
+export const AUTO_MERGE_ENABLED = (env.AUTO_MERGE_ENABLED ?? "0") === "1";
+export const AUTO_MERGE_DELAY_SEC = Math.max(0, intEnv("AUTO_MERGE_DELAY_SEC", 300));
+export const AUTO_MERGE_MAX_ROUNDS = Math.max(1, intEnv("AUTO_MERGE_MAX_ROUNDS", 2));
+export const AUTO_MERGE_REVIEW_TIMEOUT_SEC = Math.max(0, intEnv("AUTO_MERGE_REVIEW_TIMEOUT_SEC", 900));
+export const AUTO_MERGE_CI_GRACE_SEC = Math.max(0, intEnv("AUTO_MERGE_CI_GRACE_SEC", 15));
+export const MAX_MERGE_REVIEW_CONCURRENT = Math.max(1, intEnv("MAX_MERGE_REVIEW_CONCURRENT", 1));
+export const AUTO_MERGE_DELETE_SOURCE_BRANCH = (env.AUTO_MERGE_DELETE_SOURCE_BRANCH ?? "1") !== "0";
 export const LOG_RAW_PAYLOAD = (env.LOG_RAW_PAYLOAD ?? "1") === "1";  // 联调期记录原始 payload
 export const HC = env.HC_BIN ?? "hc";
 export const PATROL_INTERVAL_MS = Math.max(0, (Number(env.PATROL_INTERVAL_MIN) || 60)) * 60_000;
 
 // 通知（src/mr-notify.ts）：渠道凭据（FEISHU_WEBHOOK、EMAIL_* 等）由 src/notify.ts 直接读取环境变量，配置了即发送。
-export const NOTIFY_EVENT_NAMES = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "merged", "closed"] as const;
+export const NOTIFY_EVENT_NAMES = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "merged", "closed", "auto_merge_needs_human"] as const;
 export type NotifyEvent = typeof NOTIFY_EVENT_NAMES[number];
-export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked"];
+export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"];
 /** 启用的通知事件，逗号分隔；未设置时取默认值，未知名称忽略。 */
 export const NOTIFY_EVENTS = new Set<NotifyEvent>(
   env.NOTIFY_EVENTS === undefined

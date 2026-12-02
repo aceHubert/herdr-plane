@@ -1,11 +1,28 @@
 /** GitLab：主分支探测 / 项目 ID 解析 / MR 交付核对 + PAT 搜 clone URL + MR / Note Webhook 事件处理。 */
 import { ACTIVE_STATUSES, dbGet, dbRun } from "./db";
 import { cleanupBindingTerminals, cleanupBindingWorkspace, saveBindingResumeSnapshot } from "./cleanup";
-import { BINDING_RE, GITLAB_GROUP, GITLAB_TOKEN, GITLAB_URL, REVIEW_TRIGGER_KEYWORD, WORKER_IDLE_TIMEOUT_SECONDS } from "./config";
+import {
+  AUTO_MERGE_DELETE_SOURCE_BRANCH,
+  BINDING_RE,
+  GITLAB_GROUP,
+  GITLAB_MERGE_TOKEN,
+  GITLAB_TOKEN,
+  GITLAB_URL,
+  REVIEW_TRIGGER_KEYWORD,
+  WORKER_IDLE_TIMEOUT_SECONDS,
+} from "./config";
 import { log } from "./log";
 import { notifyBinding } from "./mr-notify";
 import { closePlaneWorkItem } from "./plane";
-import { bindingArtifactDir, ensureLoopStateForBinding, markIdleRecycled, openIdleWindow, readLoopState } from "./review_protocol";
+import {
+  bindingArtifactDir,
+  ensureAutoReviewReady,
+  ensureLoopStateForBinding,
+  markAutoReviewAborted,
+  markIdleRecycled,
+  openIdleWindow,
+  readLoopState,
+} from "./review_protocol";
 import { sh } from "./sh";
 import { wakeNow } from "./wake";
 
@@ -338,6 +355,290 @@ export async function findGitlabCloneUrl(repoName: string): Promise<string | nul
   return null;
 }
 
+/** 独立审核/合并 Token：优先 GITLAB_MERGE_TOKEN，缺省回退 GITLAB_TOKEN。 */
+export function resolveMergeGitlabToken(): string {
+  return GITLAB_MERGE_TOKEN || GITLAB_TOKEN;
+}
+
+export type MergeRequestReviewSnapshot = {
+  iid: number;
+  projectId: number;
+  state: string;
+  sha: string;
+  draft: boolean;
+  workInProgress: boolean;
+  hasConflicts: boolean;
+  sourceBranch: string;
+  targetBranch: string;
+  webUrl: string;
+  mergeStatus: string;
+  detailedMergeStatus: string;
+  headPipeline: { status: string } | null;
+};
+
+export type MergeReviewCiGate = "none" | "pass" | "wait" | "fail";
+
+const CI_RUNNING_STATUSES = new Set([
+  "created",
+  "waiting_for_resource",
+  "preparing",
+  "pending",
+  "running",
+  "scheduled",
+]);
+
+/** 统一 CI 门禁：success/无 CI/可合并 skipped/manual 放行，运行态等待，失败或需 CI 拦截。 */
+export function evaluateMergeReviewCiGate(
+  mr: Pick<MergeRequestReviewSnapshot, "headPipeline" | "mergeStatus" | "detailedMergeStatus">,
+): MergeReviewCiGate {
+  if (!mr.headPipeline) return "none";
+  const status = mr.headPipeline.status;
+  if (status === "success") return "pass";
+  if (CI_RUNNING_STATUSES.has(status)) return "wait";
+  if (status === "failed" || status === "canceled") return "fail";
+  if (status === "skipped" || status === "manual") {
+    if (mr.detailedMergeStatus === "mergeable") return "pass";
+    if (!mr.detailedMergeStatus && mr.mergeStatus === "can_be_merged") return "pass";
+    return "fail";
+  }
+  return "wait";
+}
+
+export type MergeRequestReviewResult =
+  | { ok: true; mr: MergeRequestReviewSnapshot }
+  | { ok: false; status: number; error: string };
+
+function mergeTokenReady(): { ok: true; token: string } | { ok: false; status: number; error: string } {
+  const token = resolveMergeGitlabToken();
+  if (!GITLAB_URL || !token) {
+    return { ok: false, status: 0, error: "GITLAB_URL 或 GITLAB_MERGE_TOKEN/GITLAB_TOKEN 未配置" };
+  }
+  return { ok: true, token };
+}
+
+/** 查询独立审核所需的 MR 实时详情（含 head_pipeline，保留 null 以区分无 CI）。 */
+export async function getMergeRequestReviewState(params: {
+  projectId: number;
+  mrIid: number;
+}): Promise<MergeRequestReviewResult> {
+  const ready = mergeTokenReady();
+  if (!ready.ok) return ready;
+  try {
+    const res = await fetch(
+      `${GITLAB_URL}/api/v4/projects/${params.projectId}/merge_requests/${params.mrIid}`,
+      {
+        headers: { "PRIVATE-TOKEN": ready.token },
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    const text = await res.text();
+    if (!res.ok) return { ok: false, status: res.status, error: text.slice(0, 300) };
+    const data = text ? JSON.parse(text) : {};
+    const pipeline = data?.head_pipeline;
+    return {
+      ok: true,
+      mr: {
+        iid: Number(data?.iid ?? params.mrIid),
+        projectId: Number(data?.project_id ?? params.projectId),
+        state: String(data?.state ?? ""),
+        sha: String(data?.sha ?? data?.diff_refs?.head_sha ?? ""),
+        draft: Boolean(data?.draft ?? data?.work_in_progress),
+        workInProgress: Boolean(data?.work_in_progress),
+        hasConflicts: Boolean(data?.has_conflicts),
+        sourceBranch: String(data?.source_branch ?? ""),
+        targetBranch: String(data?.target_branch ?? ""),
+        webUrl: String(data?.web_url ?? ""),
+        mergeStatus: String(data?.merge_status ?? ""),
+        detailedMergeStatus: String(data?.detailed_merge_status ?? ""),
+        headPipeline: pipeline && typeof pipeline === "object"
+          ? { status: String(pipeline.status ?? "") }
+          : null,
+      },
+    };
+  } catch (e) {
+    return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export type MergeRequestHumanNote = {
+  author: string;
+  body: string;
+  createdAt: number;
+};
+
+export type MergeRequestHumanActivityResult =
+  | {
+      ok: true;
+      hasHumanNote: boolean;
+      hasUnresolvedDiscussion: boolean;
+      humanNotes: MergeRequestHumanNote[];
+      unresolvedDiscussionCount: number;
+    }
+  | { ok: false; status: number; error: string };
+
+function isAgentOrSystemNote(note: any): boolean {
+  if (!note || note.system) return true;
+  return String(note.body ?? "").trim().startsWith("[Agent]");
+}
+
+async function fetchGitlabPages(
+  path: string,
+  token: string,
+): Promise<{ ok: true; items: any[] } | { ok: false; status: number; error: string }> {
+  const items: any[] = [];
+  let page = 1;
+  while (page > 0 && page <= 20) {
+    const join = path.includes("?") ? "&" : "?";
+    try {
+      const res = await fetch(`${GITLAB_URL}/api/v4${path}${join}page=${page}`, {
+        headers: { "PRIVATE-TOKEN": token },
+        signal: AbortSignal.timeout(8000),
+      });
+      const text = await res.text();
+      if (!res.ok) return { ok: false, status: res.status, error: text.slice(0, 300) };
+      const data = text ? JSON.parse(text) : [];
+      if (!Array.isArray(data)) return { ok: false, status: res.status, error: "GitLab 列表响应格式错误" };
+      items.push(...data);
+      const next = res.headers.get("x-next-page");
+      if (next) {
+        page = Number(next) || 0;
+      } else if (data.length >= 100) {
+        page++;
+      } else {
+        break;
+      }
+    } catch (e) {
+      return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+  return { ok: true, items };
+}
+
+/** 探测真实人类评论（不要求 @plane）与未解决讨论；[Agent] 与 system note 一律忽略。 */
+export async function getMergeRequestHumanActivity(params: {
+  projectId: number;
+  mrIid: number;
+  since?: number;
+}): Promise<MergeRequestHumanActivityResult> {
+  const ready = mergeTokenReady();
+  if (!ready.ok) return ready;
+  const base = `/projects/${params.projectId}/merge_requests/${params.mrIid}`;
+  const [notesRes, discussionsRes] = await Promise.all([
+    fetchGitlabPages(`${base}/notes?sort=asc&order_by=created_at&per_page=100`, ready.token),
+    fetchGitlabPages(`${base}/discussions?per_page=100`, ready.token),
+  ]);
+  if (!notesRes.ok) return notesRes;
+  if (!discussionsRes.ok) return discussionsRes;
+
+  const since = params.since ?? 0;
+  const humanNotes: MergeRequestHumanNote[] = [];
+  for (const note of notesRes.items) {
+    if (isAgentOrSystemNote(note)) continue;
+    const createdAt = Date.parse(String(note?.created_at ?? "")) / 1000;
+    if (since > 0 && (!Number.isFinite(createdAt) || createdAt < since)) continue;
+    humanNotes.push({
+      author: String(note?.author?.username ?? note?.author?.name ?? ""),
+      body: String(note?.body ?? ""),
+      createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+    });
+  }
+
+  let unresolvedDiscussionCount = 0;
+  for (const discussion of discussionsRes.items) {
+    const notes = Array.isArray(discussion?.notes) ? discussion.notes : [];
+    const hasHuman = notes.some((note: any) => !isAgentOrSystemNote(note));
+    if (!hasHuman) continue;
+    const unresolved = notes.some((note: any) =>
+      !isAgentOrSystemNote(note) && note?.resolvable === true && note?.resolved !== true);
+    if (unresolved) unresolvedDiscussionCount++;
+  }
+
+  return {
+    ok: true,
+    hasHumanNote: humanNotes.length > 0,
+    hasUnresolvedDiscussion: unresolvedDiscussionCount > 0,
+    humanNotes,
+    unresolvedDiscussionCount,
+  };
+}
+
+export type MergeReviewNoteResult =
+  | { ok: true; noteId: number }
+  | { ok: false; status: number; error: string };
+
+/** 发表带审计前缀的独立审核评论。 */
+export async function createMergeReviewNote(params: {
+  projectId: number;
+  mrIid: number;
+  body: string;
+}): Promise<MergeReviewNoteResult> {
+  const ready = mergeTokenReady();
+  if (!ready.ok) return ready;
+  try {
+    const res = await fetch(
+      `${GITLAB_URL}/api/v4/projects/${params.projectId}/merge_requests/${params.mrIid}/notes`,
+      {
+        method: "POST",
+        headers: {
+          "PRIVATE-TOKEN": ready.token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ body: params.body }),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    const text = await res.text();
+    if (!res.ok) return { ok: false, status: res.status, error: text.slice(0, 300) };
+    const data = text ? JSON.parse(text) : {};
+    return { ok: true, noteId: Number(data?.id ?? 0) };
+  } catch (e) {
+    return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+export type MergeRequestMergeResult =
+  | { ok: true; state: string; merged: boolean; mergeCommitSha: string }
+  | { ok: false; status: number; error: string };
+
+/** 带 head sha 的原子合并；sha 不一致时 GitLab 会拒绝，避免合并审核期间的新推送。 */
+export async function mergeMergeRequest(params: {
+  projectId: number;
+  mrIid: number;
+  sha: string;
+  shouldRemoveSourceBranch?: boolean;
+}): Promise<MergeRequestMergeResult> {
+  const ready = mergeTokenReady();
+  if (!ready.ok) return ready;
+  try {
+    const res = await fetch(
+      `${GITLAB_URL}/api/v4/projects/${params.projectId}/merge_requests/${params.mrIid}/merge`,
+      {
+        method: "PUT",
+        headers: {
+          "PRIVATE-TOKEN": ready.token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sha: params.sha,
+          should_remove_source_branch: params.shouldRemoveSourceBranch ?? AUTO_MERGE_DELETE_SOURCE_BRANCH,
+        }),
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+    const text = await res.text();
+    if (!res.ok) return { ok: false, status: res.status, error: text.slice(0, 300) };
+    const data = text ? JSON.parse(text) : {};
+    return {
+      ok: true,
+      state: String(data?.state ?? ""),
+      merged: data?.state === "merged" || Boolean(data?.merged_at),
+      mergeCommitSha: String(data?.merge_commit_sha ?? data?.squash_commit_sha ?? ""),
+    };
+  } catch (e) {
+    return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 export async function handleGitlabMrEvent(body: any): Promise<void> {
   const attrs = body?.object_attributes ?? {};
   const action = attrs.action;
@@ -407,6 +708,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
       notifyBinding(fresh, "delivered", { key: fresh.mr_iid });
       ensureLoopStateForBinding(dir, fresh);
       const now = Date.now() / 1000;
+      ensureAutoReviewReady(dir, { sha: mrHeadSha || loopState?.delivery?.sha || "", now });
       if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
         saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now });
         const rmRes = cleanupBindingTerminals(fresh);
@@ -442,6 +744,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
     if (!row) return;
     const dir = bindingArtifactDir(row.id);
     const now = Date.now() / 1000;
+    markAutoReviewAborted(dir, { reason: "mr_closed", now });
     saveBindingResumeSnapshot(row, { reason: "mr_closed", recycledAt: null });
     dbRun("UPDATE work_bindings SET status = 'closed' WHERE id = ?", row.id);
     dbRun("UPDATE review_notes SET handled = 1 WHERE binding_id = ?", row.id);
@@ -464,6 +767,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
     if (!row) return;
     const dir = bindingArtifactDir(row.id);
     const now = Date.now() / 1000;
+    markAutoReviewAborted(dir, { reason: "mr_merged", now });
     saveBindingResumeSnapshot(row, { reason: "mr_merged", recycledAt: null });
     const rmRes = cleanupBindingTerminals(row);
     cleanupBindingWorkspace(row, false);

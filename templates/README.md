@@ -2,14 +2,23 @@
 
 本目录包含两类模板：
 
-- `herdr/`：Herdr Agent 角色模板（`plane-worker.md`、`app-worker.md`、`review-worker.md`）。执行 `bun run install-local`（即 `./install.sh`）时会复制到 `~/.config/herdr-core/templates/`。
-- `notify/`：多渠道消息通知模板（`delivered.md`、`fix_done.md`、`fix_needs_human.md`、`failed.md`、`blocked.md`、`merged.md`、`closed.md`）。守护进程原地读取，修改后即时生效，无需重装。
+- `herdr/`：Herdr Agent 角色模板（`plane-worker.md`、`app-worker.md`、`review-worker.md`、`merge-reviewer.md`）。模板头部只保留占位符，执行 `bun run install-local`（即 `./install.sh`）或 `bun run templates` 时，会按 `.env` / `.env.local` 中的 `*_TEMPLATE_COMMAND` 渲染后安装到 `~/.config/herdr-core/templates/`；任一项未配置将报错中止。
+- `notify/`：多渠道消息通知模板（`delivered.md`、`fix_done.md`、`fix_needs_human.md`、`failed.md`、`blocked.md`、`merged.md`、`closed.md`、`auto_merge_needs_human.md`）。守护进程原地读取，修改后即时生效，无需重装。
 
 ---
 
 ## 切换 Herdr Agent `command`
 
-三个角色模板的正文与具体 Agent CLI 解耦，切换模型或 Agent 只需修改对应文件 frontmatter 中的 `command:` 一行，然后执行 `bun run install-local` 同步即可。
+四个角色模板的正文与具体 Agent CLI 完全解耦，**无需修改仓库内的 `templates/herdr/*.md`（不会产生 Git 变更）**。在 `.env`（或 `.env.local`）中配置以下 4 个环境变量（示例见仓库根目录 `.env.example`），然后执行 `bun run templates`（或 `bun run install-local`）同步即可：
+
+- `DEFAULT_TEMPLATE_COMMAND` → 渲染 `plane-worker.md`（或自定义 `DEFAULT_TEMPLATE`）
+- `APP_TEMPLATE_COMMAND` → 渲染 `app-worker.md`（或自定义 `APP_TEMPLATE`）
+- `REVIEW_TEMPLATE_COMMAND` → 渲染 `review-worker.md`（或自定义 `REVIEW_TEMPLATE`）
+- `MERGE_REVIEW_TEMPLATE_COMMAND` → 渲染 `merge-reviewer.md`（或自定义 `MERGE_REVIEW_TEMPLATE`）
+
+优先级与守护进程一致：`已有进程环境变量 > .env.local > .env`。缺失任意一项时安装脚本会直接报错中止。
+
+其中 `merge-reviewer.md` 是独立合并审核模板，建议使用独立模型；它不复用 `review-worker` 的会话或报告，写操作仅通过 `herdr-ctl mr`。
 
 ### 通用约束
 
@@ -24,9 +33,7 @@
 
 以下参数均按本机已安装 CLI 实测整理，模型名与推理强度可按各自账号可用列表替换。
 
-### 1. Antigravity（`agy`）
-
-当前 `plane-worker.md` / `app-worker.md` 默认配置：
+### 1. Antigravity（`agy`）：
 
 ```yaml
 command: agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high
@@ -38,8 +45,6 @@ command: agy --dangerously-skip-permissions --model gemini-4-neon-high --effort 
 - `--effort <low|medium|high|xhigh|max>`：推理强度。
 
 ### 2. Codex（`codex`）
-
-当前 `review-worker.md` 默认配置：
 
 ```yaml
 command: codex --no-daemon --sandbox danger-full-access --ask-for-approval never -m gpt-6.2-sol -c model_reasoning_effort="high"
@@ -122,7 +127,7 @@ command: codebuddy --dangerously-skip-permissions
 ### 7. Kiro CLI（`kiro-cli`）
 
 ```yaml
-command: kiro-cli chat --trust-all-tools --trust-workspace --model <model> --effort high
+command: kiro-cli chat --trust-all-tools --trust-workspace --model claude-opus-5.5 --effort high
 ```
 
 精简写法：
@@ -132,7 +137,13 @@ command: kiro-cli chat --trust-all-tools --trust-workspace
 ```
 
 常用参数：
-- `--trust-all-tools`（短参 `-a`）：自动放行工具调用。
+- `--trust-all-tools`（短参 `-a`）：自动放行工具调用，执行命令、文件操作和 MCP 工具都不再请求确认。Kiro CLI V3 交互式启动时带上该参数，会先弹出默认选中 `No, exit` 的警告框；`hc run --bg` 无人值守派发时无人应答，会话会一直停在这一步。**后台使用前，先在本机执行一次**：
+
+  ```bash
+  kiro-cli settings chat.disableTrustAllConfirmation true
+  ```
+
+  该命令向全局设置 `~/.kiro/settings/cli.json` 写入 `"chat.disableTrustAllConfirmation": true`，此后启动不再弹出警告框，等同在警告框里选「Yes, and don't ask again」。它对本机所有 Kiro 会话生效（含手动启动），执行一次即可；撤销用 `kiro-cli settings chat.disableTrustAllConfirmation -d`。
 - `--trust-workspace`：跳过当前会话的工作区信任弹窗。
 - `--model <model>`：指定模型（用 `kiro-cli chat --list-models` 查看）。
 - `--effort <low|medium|high|xhigh|max>`：推理强度。

@@ -79,6 +79,9 @@
   @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 
   .tree { display: flex; flex-direction: column; gap: 4px; min-width: 260px; }
+  .tree-section { display: flex; flex-direction: column; gap: 4px; }
+  .tree-section + .tree-section { border-top: 1px dashed var(--border); margin-top: 2px; padding-top: 6px; }
+  .tree-section-label { color: var(--accent); font-size: 11px; font-weight: 600; }
   .tree-node { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
   .tree-branch { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .tree-status {
@@ -265,7 +268,13 @@ function renderStats() {
 function renderPools() {
   const one = (name, p) =>
     `<span class="pool${p.used >= p.max ? " full" : ""}">${name} <b>${p.used}</b>/${p.max}</span>`;
-  $("pools").innerHTML = one("App 池", snap.pools.app) + one("普通池", snap.pools.general);
+  const base = one("App 池", snap.pools.app) + one("普通池", snap.pools.general);
+  if (!snap.autoMergeEnabled) {
+    $("pools").innerHTML = base;
+    return;
+  }
+  const merge = snap.pools.mergeReview || { used: 0, max: 0 };
+  $("pools").innerHTML = base + one("审核池", merge);
 }
 
 function renderNodeStatus(n) {
@@ -307,6 +316,21 @@ function renderTreeNode(bindingId, node, prefix, isLast) {
   return row + childrenHtml;
 }
 
+function autoReviewSectionHtml(r) {
+  const ar = r.loop_state && r.loop_state.auto_review;
+  const liveTree = r.auto_review_tree && r.auto_review_tree.state === "live" ? r.auto_review_tree : null;
+  const running = ar && ar.status === "running";
+  if (!liveTree && (!snap.autoMergeEnabled || !running)) return "";
+  const round = ar ? ar.round : 0;
+  const maxRounds = snap.autoMergeMaxRounds || round;
+  const shaText = ar && ar.head_sha ? ` · ${esc(ar.head_sha.slice(0, 8))}` : "";
+  const statusHtml = `<span class="muted">审核中 · R${round}/${maxRounds}${shaText}</span>`;
+  const treeHtml = r.auto_review_tree ? renderTreeNode(r.id, r.auto_review_tree, "", true) : "";
+  return `<div class="tree-section">` +
+    `<div class="tree-node"><span class="tree-section-label">[合并审核]</span>${statusHtml}</div>` +
+    `${treeHtml}</div>`;
+}
+
 function sessionTreeCellHtml(r) {
   const ls = r.loop_state;
   const phaseMap = {
@@ -323,16 +347,18 @@ function sessionTreeCellHtml(r) {
   const idleTag = (r.status === "mr_open" && iw && !iw.recycled_at && r.session_tree && r.session_tree.state === "live")
     ? `<span class="muted" data-idle-deadline="${iw.deadline_at}">空闲保留中</span>`
     : "";
-  if (r.session_tree) {
-    const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
-      ? `<div class="wt-hint mono">worktree: ${esc(r.worktree_path)}</div>`
-      : "";
-    return `<div class="tree">${renderTreeNode(r.id, r.session_tree, "", true)}${phaseTag}${idleTag}${wtTip}</div>`;
-  }
+  const autoSection = autoReviewSectionHtml(r);
   const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0;
   const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
     ? `<div class="wt-hint mono">worktree: ${esc(r.worktree_path)}</div>`
     : "";
+  if (r.session_tree || autoSection) {
+    const mainTree = r.session_tree
+      ? renderTreeNode(r.id, r.session_tree, "", true)
+      : `<span class="muted">${r.status === "queued" ? "尚未启动" : "开发终端已回收"}</span>`;
+    const upper = `<div class="tree-section">${mainTree}${phaseTag}${idleTag}${wtTip}</div>`;
+    return `<div class="tree">${upper}${autoSection}</div>`;
+  }
   if (hasArtifacts || phaseTag) {
     return `<div class="tree"><span class="muted">${r.status === "queued" ? "尚未启动" : "终端已回收"}</span>${phaseTag}${wtTip}</div>`;
   }
@@ -340,11 +366,21 @@ function sessionTreeCellHtml(r) {
 }
 
 function rowHtml(r) {
-  const st = STATUS[r.status] || { label: r.status, color: "var(--muted)" };
+  const ar = r.loop_state && r.loop_state.auto_review;
+  const autoRunning = Boolean(snap.autoMergeEnabled && r.status === "mr_open" && ar && ar.status === "running");
+  const st = autoRunning
+    ? { label: "MR 审核中", color: "var(--working)" }
+    : (STATUS[r.status] || { label: r.status, color: "var(--muted)" });
   const isWorking = r.status === "working";
   const started = r.working_started_at || r.started_at;
   let timeHtml;
-  if (isWorking && started) {
+  if (autoRunning) {
+    const reviewStarted = ar.started_at || ar.ready_at || 0;
+    const timeout = snap.autoMergeReviewTimeoutSec || 0;
+    timeHtml = `<div class="run-cell" title="独立审核超时 ${timeout}s">` +
+      `<span class="mono" data-review-elapsed="${reviewStarted}" data-review-timeout="${timeout}"></span>` +
+      `<span class="runbar"><i data-review-bar></i></span></div>`;
+  } else if (isWorking && started) {
     timeHtml = `<div class="run-cell"><span class="mono" data-elapsed="${started}"></span>` +
                `<span class="runbar"><i></i></span></div>`;
   } else {
@@ -379,7 +415,7 @@ function rowHtml(r) {
     <td>${esc(r.repo_name)}</td>
     <td class="muted">${esc(r.ws || "—")}</td>
     <td class="nowrap">${platform}</td>
-    <td><span class="badge${isWorking ? " active-pulse" : ""}" style="--c:${st.color}">${st.label}</span></td>
+    <td><span class="badge${isWorking || autoRunning ? " active-pulse" : ""}" style="--c:${st.color}">${st.label}</span></td>
     <td>${sessionTreeCellHtml(r)}</td>
     <td class="mono">${mrCell}</td>
     <td><span class="notes">${notes.join("") || '<span class="muted">—</span>'}</span></td>
@@ -470,6 +506,18 @@ function updateTimes() {
   for (const el of document.querySelectorAll("[data-idle-deadline]")) {
     const left = Math.max(0, Math.floor(Number(el.dataset.idleDeadline) - nowS()));
     el.textContent = left > 0 ? `空闲保留 ${fmtDur(left)}` : "空闲窗口已到期（待回收）";
+  }
+  for (const el of document.querySelectorAll("[data-review-elapsed]")) {
+    const started = Number(el.dataset.reviewElapsed);
+    const timeout = Number(el.dataset.reviewTimeout || 0);
+    const elapsed = Math.max(0, nowS() - started);
+    el.textContent = fmtDur(elapsed);
+    const bar = el.closest(".run-cell")?.querySelector("[data-review-bar]");
+    if (bar) {
+      const pct = timeout > 0 ? Math.min(100, (elapsed / timeout) * 100) : 0;
+      bar.style.width = pct.toFixed(1) + "%";
+      bar.classList.toggle("warn", pct > 80);
+    }
   }
   $("updated").innerHTML = lastMsgAt ? `更新于 <span class="numw">${Math.floor((Date.now() - lastMsgAt) / 1000)}</span> 秒前` : "";
 }
@@ -579,6 +627,23 @@ async function refreshLog(initial = false) {
   }
 }
 
+function findTreeNode(node, target) {
+  if (!node || !target) return null;
+  if (node.address === target || node.name === target) return node;
+  for (const child of node.children || []) {
+    const hit = findTreeNode(child, target);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function viewedTerminalIsLive(binding) {
+  if (!modalTerminal) return false;
+  const node = findTreeNode(binding.session_tree, modalTerminal)
+    || findTreeNode(binding.auto_review_tree, modalTerminal);
+  return node?.state === "live";
+}
+
 function openLog(id, terminal = "") {
   const r = (snap && snap.bindings.find((b) => b.id === id)) || { id };
   modalMode = "log";
@@ -591,7 +656,9 @@ function openLog(id, terminal = "") {
   clearInterval(modalTimer);
   modalTimer = setInterval(() => {
     const cur = snap && snap.bindings.find((b) => b.id === id);
-    if (cur && cur.status === "working") refreshLog(false);
+    if (cur && (cur.status === "working" || cur.loop_state?.auto_review?.status === "running" || viewedTerminalIsLive(cur))) {
+      refreshLog(false);
+    }
   }, 5000);
 }
 

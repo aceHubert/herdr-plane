@@ -7,10 +7,15 @@ import { ensureSafeProcessEnv, withTempDir, writeExecutableScript } from "./_hel
 ensureSafeProcessEnv();
 const hc = await import("../src/hc.ts");
 
-test("makeAccName 与 extractHcStatus：命名合规清洗、超长回退与状态提取", () => {
+test("makeAccName / makeMergeReviewName 与 extractHcStatus：命名合规清洗、超长回退与状态提取", () => {
   assert.equal(hc.makeAccName("Demo_1", 9), "acc-demo_1");
   assert.equal(hc.makeAccName("A/B C!!", 9), "acc-a-b-c");
   assert.equal(hc.makeAccName("x".repeat(40), 77), "acc-b77");
+  assert.equal(hc.makeMergeReviewName("Demo_1", 9), "mrv-demo_1");
+  assert.equal(hc.makeMergeReviewName("A/B C!!", 9), "mrv-a-b-c");
+  assert.equal(hc.makeMergeReviewName("x".repeat(40), 77), "mrv-b77");
+  assert.equal(hc.makeMergeReviewName("T123", 5), "mrv-t123");
+  assert.ok(hc.makeMergeReviewName("x".repeat(40), 77).length <= 32);
 
   assert.equal(hc.extractHcStatus("idle"), "idle");
   assert.equal(hc.extractHcStatus({ app: "codex", state: "blocked" }), "blocked");
@@ -98,21 +103,21 @@ exit 1
     // 严格后序移除：叶子失败时跳过祖先，且 excludeIds 保护节点不动
     const root = {
       address: "t_root", name: "plane-x", parent: null, state: "live",
-      status: null, reason: null, exit_code: null, signal: null, agent: null, template: null,
+      status: null, reason: null, exit_code: null, signal: null, agent: null, template: null, turn: null,
       children: [
         {
           address: "t_ok", name: "c1", parent: "t_root", state: "finished",
-          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null,
+          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null, turn: null,
           children: [],
         },
         {
           address: "t_rm_fail", name: "c2", parent: "t_root", state: "finished",
-          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null,
+          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null, turn: null,
           children: [],
         },
         {
           address: "t_keep", name: "protected", parent: "t_root", state: "live",
-          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null,
+          status: null, reason: null, exit_code: null, signal: null, agent: null, template: null, turn: null,
           children: [],
         },
       ],

@@ -1,7 +1,7 @@
 /** 兜底巡检（webhook 掉线补漏 + 超时对账兜底 + finished 孤儿终端回收）：
  * 1. 扫描所有 workspace 中通过 PLANE_WEBHOOK_FILTER 的项目：带 agent-ready 且从未有过绑定（任何状态）的工单补入队。
  * 2. 兜底判定超时 working 绑定：先核对 GitLab MR，确认未交付再归档日志并停进程保留现场。
- * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc- 的非受保护孤儿终端，按 address hc rm。
+ * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc-/mrv- 的非受保护孤儿终端，按 address hc rm。
  *    （活跃绑定以及 failed/timeout 且 needs_human=1 的排障终端受保护不被自动删记录。） */
 import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, saveBindingResumeSnapshot } from "./cleanup";
 import {
@@ -22,6 +22,7 @@ import {
   hcKill,
   hcLsAll,
   makeAccName,
+  makeMergeReviewName,
   removeSubtreePostOrder,
   type HcTerminal,
 } from "./hc";
@@ -29,6 +30,7 @@ import { log } from "./log";
 import { normalizeLabelNames, planeListAll, planeStateGroupMap, wsApiCfg } from "./plane";
 import {
   bindingArtifactDir,
+  ensureAutoReviewReady,
   ensureLoopStateForBinding,
   failMrFixBatch,
   markIdleRecycled,
@@ -58,6 +60,11 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
         archiveBindingSessionLogs(r, terminals);
         dbRun("UPDATE work_bindings SET status = 'mr_open', fail_reason = '' WHERE id = ?", r.id);
         const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
+        ensureAutoReviewReady(dir, {
+          sha: state.mr_fix.commit_sha || state.delivery?.sha || "",
+          now,
+          reset: true,
+        });
         const tree = terminals ? buildSessionTree(terminals, r.hc_session, state.worker_terminal_id) : null;
         if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
           saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now, terminals });
@@ -131,6 +138,10 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
       );
       const dir = bindingArtifactDir(r.id);
       ensureLoopStateForBinding(dir, r);
+      ensureAutoReviewReady(dir, {
+        sha: state?.mr_fix?.commit_sha || state?.delivery?.sha || mrCheck.mr.sha || "",
+        now,
+      });
       const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
       if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
         saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now, terminals });
@@ -184,11 +195,20 @@ function collectProtectedBindingTerminalIds(terminals: HcTerminal[]): Set<string
   for (const r of protectedRows) {
     if (r.hc_session) protectedKeys.add(r.hc_session);
     protectedKeys.add(makeAccName(r.ident, r.id));
+    protectedKeys.add(makeMergeReviewName(r.ident, r.id));
     const state = readLoopState(bindingArtifactDir(r.id));
     if (state?.worker_terminal_id) protectedKeys.add(state.worker_terminal_id);
     if (state?.reviewer_terminal_id) protectedKeys.add(state.reviewer_terminal_id);
     if (state?.mr_fix?.reviewer_terminal_id) protectedKeys.add(state.mr_fix.reviewer_terminal_id);
-    for (const rootRef of [r.hc_session, state?.worker_terminal_id, state?.reviewer_terminal_id, state?.mr_fix?.reviewer_terminal_id]) {
+    if (state?.auto_review?.reviewer_terminal_id) protectedKeys.add(state.auto_review.reviewer_terminal_id);
+    for (const rootRef of [
+      r.hc_session,
+      state?.worker_terminal_id,
+      state?.reviewer_terminal_id,
+      state?.mr_fix?.reviewer_terminal_id,
+      state?.auto_review?.reviewer_terminal_id,
+      makeMergeReviewName(r.ident, r.id),
+    ]) {
       if (!rootRef) continue;
       const sub = buildSubtreeById(terminals, rootRef);
       for (const n of flattenSessionTree(sub)) {
@@ -226,7 +246,8 @@ export function reapUnrecycledTerminalBindings(
     const state = readLoopState(dir);
     if (state?.idle_window?.recycled_at) continue;
 
-    if (!state && !presentIds.has(r.hc_session) && !presentIds.has(makeAccName(r.ident, r.id))) {
+    if (!state && !presentIds.has(r.hc_session) && !presentIds.has(makeAccName(r.ident, r.id))
+      && !presentIds.has(makeMergeReviewName(r.ident, r.id))) {
       continue;
     }
 
@@ -276,6 +297,7 @@ export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): nu
   for (const b of finishedBindings) {
     if (b.hc_session) bySession.set(b.hc_session, b);
     bySession.set(makeAccName(b.ident, b.id), b);
+    bySession.set(makeMergeReviewName(b.ident, b.id), b);
   }
 
   let removed = 0;
@@ -283,7 +305,7 @@ export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): nu
   for (const t of terminals) {
     if (t.state !== "finished" || handled.has(t.address)) continue; // live 终端一律不碰
     const name = t.name ?? "";
-    if (!name || (!name.startsWith("plane-") && !name.startsWith("acc-"))) continue;
+    if (!name || (!name.startsWith("plane-") && !name.startsWith("acc-") && !name.startsWith("mrv-"))) continue;
     if (protectedKeys.has(t.address) || protectedKeys.has(name)) continue;
 
     const owner = bySession.get(name);

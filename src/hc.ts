@@ -69,6 +69,16 @@ export function makeAccName(ident: string, bindingId: number): string {
   return `acc-b${bindingId}`;
 }
 
+/** 生成合法的独立合并审核顶级终端名 mrv-<ident>；超长或非法时回退 mrv-b<bindingId>。 */
+export function makeMergeReviewName(ident: string, bindingId: number): string {
+  let name = `mrv-${ident}`.toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (name.length >= 1 && name.length <= 32 && !/^t\d+$/.test(name)) return name;
+  return `mrv-b${bindingId}`;
+}
+
 /** 从 status 字段（字符串或 { app, state } 对象）提取可读状态。 */
 export function extractHcStatus(raw: unknown): string | null {
   if (typeof raw === "string") return raw;
@@ -88,7 +98,7 @@ export function hcLsNames(): Set<string> | null {
       const data = JSON.parse(r.stdout);
       return new Set((data.terminals ?? []).map((t: any) => t.name).filter(Boolean));
     } catch {
-      return new Set(r.stdout.split("\n").filter(l => l.includes("plane-") || l.includes("acc-")).map(l => l.trim()));
+      return new Set(r.stdout.split("\n").filter(l => l.includes("plane-") || l.includes("acc-") || l.includes("mrv-")).map(l => l.trim()));
     }
   } catch (e) {
     log(`[warn] hc ls 失败: ${e}`);

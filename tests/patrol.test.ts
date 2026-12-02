@@ -99,6 +99,7 @@ exit 0
         { address: "t_other_prefix", name: "shell-misc", parent: null, state: "finished" },
         { address: "t_orphan", name: "plane-orphan-9", parent: null, state: "finished" },
         { address: "t_orphan_acc", name: "acc-orphan-9", parent: null, state: "finished" },
+        { address: "t_orphan_mrv", name: "mrv-orphan-9", parent: null, state: "finished" },
       ];
       const removed = reapOrphanTerminals(terminals);
       console.log(JSON.stringify({ removed }));
@@ -110,10 +111,11 @@ exit 0
       },
     );
     assert.equal(res.exitCode, 0, res.stderr);
-    assert.equal(res.json().removed, 2);
+    assert.equal(res.json().removed, 3);
     const logContent = fs.readFileSync(callsLog, "utf8");
     assert.match(logContent, /rm t_orphan/);
     assert.match(logContent, /rm t_orphan_acc/);
+    assert.match(logContent, /rm t_orphan_mrv/);
     assert.doesNotMatch(logContent, /t_live_parent|t_live_child|t_human|t_other_prefix/);
   });
 });

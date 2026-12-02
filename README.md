@@ -4,16 +4,10 @@ Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）�
 开发 → 提交 GitLab MR → MR 合并后自动清理 worktree 并关闭 Plane 单；
 MR 收到 `@plane` 评论时自动唤醒原 worktree 继续修改。
 
-> 🛠 **运维/卸载手册**：[`../plane-herdr-变更与卸载手册.md`](../plane-herdr-变更与卸载手册.md)
-> ——记录了三台机器（Mac / lejian_test_server / vps-relay）+ GitLab + Plane 应用层的全部改动点、
-> 密钥索引、已知坑和一键卸载顺序。
-
 **运行时为 Bun**（本机 1.4.5，经 nvm 的 npm 安装）：Webhook 服务用 `Bun.serve` 原生路由，
 队列用 `bun:sqlite`，零 npm 依赖、零 node_modules。
 
 ## 流转图
-
-> 物理拓扑（实际部署）见[运维/卸载手册](../plane-herdr-变更与卸载手册.md)。
 
 ### 1. 事件链路（打标签到 Agent 跑起来）
 
@@ -110,6 +104,52 @@ flowchart LR
 
 > 注意：追加子项本身**不触发任何 webhook**（改的是子项、父项标签未变）——已关单后追加必须走手动重触发。
 
+### 4. 独立审核与自动合并流转（可选，`AUTO_MERGE_ENABLED=1`）
+
+> 默认关闭（`AUTO_MERGE_ENABLED=0`），开启后由独立模型的 `merge-reviewer` 接管人工长期未处理的 MR。完整设计见执行计划 [`docs/exec-plans/completed/auto-merge-review-agent.md`](docs/exec-plans/completed/auto-merge-review-agent.md)。
+
+```mermaid
+flowchart TD
+    O["MR 进入 mr_open<br/>（首次交付或返修重推）"] --> SW{"AUTO_MERGE_ENABLED=1<br/>且 needs_human=0？"}
+    SW -->|"否"| MAN["保持现状：等待人工处理"]
+    SW -->|"是"| WAIT["统一延时窗口（默认 5 分钟）<br/>与 GitLab CI 并行计时"]
+
+    WAIT -->|"期间人工 @plane 评论"| FIX_H["立即走原返修流程<br/>（本轮延时作废）"]
+    WAIT -->|"期间人工 Merge / Close"| END_H["立即收口：清理终端与 worktree<br/>（合并后自动关 Plane 单）"]
+
+    WAIT -->|"满延时且无待处理评论"| GATE{"拉起前 GitLab 门禁<br/>非 Draft / 无冲突 / 无人类新发言<br/>CI 成功（或无 CI 过宽限）"}
+    GATE -->|"已 merged / closed"| END_H
+    GATE -->|"CI 运行中 / 宽限期内"| WAIT
+    GATE -->|"Draft / 人工已评论或有未解决讨论"| PAUSE["让位人工：暂停自动审合"]
+    GATE -->|"合并冲突 / CI 失败"| NH["标 needs_human=1<br/>发通知交人工介入"]
+
+    GATE -->|"全部通过（同仓串行）"| MRV["独立拉起 merge-reviewer<br/>（顶级终端 mrv-xxx · 独立模型 · 零信任）<br/>不复用 review-worker 报告，合并者视角独立重验"]
+
+    MRV -.->|"运行中途人工 Merge / Close<br/>（Webhook 实时 + 轮询兜底）"| KILL["立即归档日志并 hc kill 审核 Agent<br/>走既有 merged / closed 收口"]
+
+    MRV --> DEC{"merge-reviewer 裁决<br/>（herdr-ctl mr · GITLAB_MERGE_TOKEN）"}
+    DEC -->|"通过并合并"| MERGE["二次校验无新人工评论且 SHA 一致<br/>发审核摘要评论 + 原子合并 MR"]
+    MERGE --> DONE["触发既有 merged 收口<br/>回收终端与 worktree → 自动关 Plane 单"]
+
+    DEC -->|"打回修改"| CHK{"已达最大审核轮次上限？"}
+    CHK -->|"未达上限"| REWORK["发打回评论留痕<br/>注入返修意见唤醒 plane-worker"]
+    REWORK -->|"改完重推回到 mr_open"| O
+    CHK -->|"已达上限"| NH
+
+    DEC -->|"高风险 / 超时 / 异常"| NH
+
+    style O fill:#e1f5ff
+    style MRV fill:#ede7f6
+    style DONE fill:#e8f5e9
+    style NH fill:#fff3e0
+    style KILL fill:#ffebee
+```
+
+核心约束：
+- **完全零信任与独立模型**：`merge-reviewer` 以独立顶级终端（`mrv-`）运行，不继承 `plane-worker` 会话树，也不读取 `review-worker` 本地报告。
+- **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
+- **独立 Token 隔离**：审核与合并动作统一通过 `herdr-ctl mr` 读取 `GITLAB_MERGE_TOKEN`（未配置时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
+
 ## HTTP 路由（Bun.serve 原生 routes）
 
 | 方法 | 路径 | 说明 |
@@ -153,7 +193,7 @@ flowchart LR
 |---|---|
 | `src/`（入口 `src/main.ts`，`bun build` 打包） | `~/bin/herdr_mac_daemon.js` 单文件 bundle（改码后重跑 `./install.sh` 即生效） |
 | `bin/herdr-ctl.ts` | `~/bin/herdr-ctl`（shebang `env bun`，无扩展名直接执行） |
-| `templates/herdr/*.md`（`plane-worker`、`app-worker`、`review-worker`） | `~/.config/herdr-core/templates/` 下同名文件 |
+| `templates/herdr/*.md`（`plane-worker`、`app-worker`、`review-worker`、`merge-reviewer`） | `~/.config/herdr-core/templates/` 下同名文件 |
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
 | `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent 通过 `HERDR_ENV_FILE` 指向它 |
 | `scripts/gen-launchd.ts` 生成 | `~/Library/LaunchAgents/com.herdr.mac-daemon.plist`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
@@ -260,16 +300,20 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 ## 三、Agent 启动配置
 
-三个 Herdr 模板的头部各有一个可编辑的 `command`。调度器按模板名派发，Herdr 用该模板的命令启动交互式 Agent。模型和启动参数也可以按角色设置。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
+四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
-例如，使用 Codex 开发、Claude 验收时，在安装前修改这三处：
+- `DEFAULT_TEMPLATE_COMMAND`：开发主模板（`DEFAULT_TEMPLATE`，默认 `plane-worker`）启动命令
+- `APP_TEMPLATE_COMMAND`：App 开发模板（`APP_TEMPLATE`，默认 `app-worker`）启动命令
+- `REVIEW_TEMPLATE_COMMAND`：本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令
+- `MERGE_REVIEW_TEMPLATE_COMMAND`：独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令
 
-- `templates/herdr/plane-worker.md` 和 `templates/herdr/app-worker.md` 使用 `command: codex --no-daemon --profile lj`。
-- `templates/herdr/review-worker.md` 使用 `command: claude`。
+仓库模板本身不写死默认命令，安装时缺失任意一项会直接报错；推荐示例见 [`.env.example`](.env.example)。
 
-模板中的 Codex 命令通过 `--profile lj` 使用 `~/.codex/lj.config.toml` 定义的模型服务，需在 Herdr 会话的登录 shell 环境中提供 `LJ_API_KEY`（如在 `~/.bash_profile` 中 `export`）。
+模板中的 Codex 命令若通过 `--profile lj` 使用 `~/.codex/lj.config.toml` 定义的模型服务，需在 Herdr 会话的登录 shell 环境中提供 `LJ_API_KEY`（如在 `~/.bash_profile` 中 `export`）。
 
-`./install.sh` 会安装仓库中的模板，并备份已有同名模板。改完仓库模板后重装，新启动的会话会采用更新后的命令。也可用 `DEFAULT_TEMPLATE`、`APP_TEMPLATE`、`REVIEW_TEMPLATE` 选择各自的 Herdr 模板。运行 `hc templates` 查看已安装的模板。
+使用 `kiro-cli` 且 `command` 带 `--trust-all-tools` 时，Kiro CLI 交互式启动会先弹出默认选中 `No, exit` 的警告框，`hc run --bg` 派发时无人应答，会话会一直停在这一步。先在本机执行一次 `kiro-cli settings chat.disableTrustAllConfirmation true`（写入 `~/.kiro/settings/cli.json`，对本机所有 Kiro 会话生效），此后启动不再弹出。各 CLI 的免确认参数见 [`templates/README.md`](templates/README.md)。
+
+`./install.sh` 与 `bun run templates` 会按 `已有环境变量 > .env.local > .env` 渲染模板并安装到 `~/.config/herdr-core/templates/`（内容变化时自动备份旧文件）。修改 `.env` 中的 `*_TEMPLATE_COMMAND` 后运行 `bun run templates` 即可同步，新启动的会话会采用更新后的命令。运行 `hc templates` 查看已安装的模板。
 
 ## 四、Plane 后台配置
 
@@ -345,9 +389,18 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `PATROL_INTERVAL_MIN` | 60 | 兜底巡检间隔（分钟），负数关闭，`0` 使用默认值 |
 | `POLL_INTERVAL` | 10 | 空闲时槽位巡检间隔（秒） |
 | `GITLAB_GROUP` | 空 | 所有仓库同一群组时填写，免去 API 搜索 |
+| `AUTO_MERGE_ENABLED` | 0 | 纯全局独立审核/自动合并开关；`1` 启用，默认关闭 |
+| `GITLAB_MERGE_TOKEN` | 空 | 独立审核/合并 PAT；留空回退 `GITLAB_TOKEN` |
+| `MERGE_REVIEW_TEMPLATE` | merge-reviewer | 独立合并审核 Herdr 模板（独立模型） |
+| `AUTO_MERGE_DELAY_SEC` | 300 | 每次进入 `mr_open` 的统一人工处理延时，与 CI 并行计时 |
+| `AUTO_MERGE_MAX_ROUNDS` | 2 | 独立审核轮次上限（含首次），超限转人工 |
+| `AUTO_MERGE_REVIEW_TIMEOUT_SEC` | 900 | 单次独立审核超时 |
+| `AUTO_MERGE_CI_GRACE_SEC` | 15 | `head_pipeline` 为空时的创建宽限，超过视为无 CI |
+| `MAX_MERGE_REVIEW_CONCURRENT` | 1 | 全局独立审核并发上限，且同仓库串行 |
+| `AUTO_MERGE_DELETE_SOURCE_BRANCH` | 1 | `herdr-ctl mr merge` 是否删除远端源分支 |
 | `LOG_RAW_PAYLOAD` | 1 | 联调期记录原始 payload，稳定后改 0 |
 | `FEISHU_WEBHOOK`、`DINGDING_WEBHOOK`、`WEIXIN_WEBHOOK`、`TELEGRAM_*`、`EMAIL_*`、`PUSHPLUS_TOKEN`、`SERVERPUSHKEY` | 空 | 通知渠道凭据；配置了哪个就向哪个发送工单与 MR 状态通知，可多选，见 [通知说明](docs/notify.md) |
-| `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed` | 启用的通知事件，另可选 `merged`、`closed` |
+| `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed,blocked,auto_merge_needs_human` | 启用的通知事件，另可选 `merged`、`closed` |
 | `EXTRA_PATH` | 空 | 生成 plist 时追加到 `PATH` 最前面的目录，冒号分隔 |
 | `PORT` | 8901 | 本地监听端口（改端口需同步 Plane/GitLab 后台的 Webhook 地址） |
 

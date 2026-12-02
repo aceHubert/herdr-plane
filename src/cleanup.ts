@@ -9,6 +9,7 @@ import {
   hcReadLog,
   isStrictDescendant,
   makeAccName,
+  makeMergeReviewName,
   removeSubtreePostOrder,
   type HcTerminal,
   type RemoveSubtreeResult,
@@ -123,12 +124,20 @@ export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | n
     state?.worker_terminal_id,
     state?.reviewer_terminal_id,
     state?.mr_fix?.reviewer_terminal_id,
+    state?.auto_review?.reviewer_terminal_id,
     makeAccName(row.ident, row.id),
+    makeMergeReviewName(row.ident, row.id),
   ]);
   for (const n of extraSubtreeNodes) {
     if (!targets.has(n.address)) targets.set(n.address, nodeToMeta(n));
   }
-  for (const extra of [row.hc_session, state?.worker_terminal_id, state?.reviewer_terminal_id, state?.mr_fix?.reviewer_terminal_id]) {
+  for (const extra of [
+    row.hc_session,
+    state?.worker_terminal_id,
+    state?.reviewer_terminal_id,
+    state?.mr_fix?.reviewer_terminal_id,
+    state?.auto_review?.reviewer_terminal_id,
+  ]) {
     if (!extra) continue;
     const hit = list.find(t => t.address === extra || t.name === extra);
     const key = hit?.address ?? extra;
@@ -243,7 +252,7 @@ export function saveBindingResumeSnapshot(
 export function cleanupBindingTerminals(
   row: any,
   terminals?: HcTerminal[] | null,
-  opts?: { excludeIds?: Set<string> },
+  opts?: { excludeIds?: Set<string>; includeAutoReview?: boolean },
 ): RemoveSubtreeResult {
   const list = terminals ?? hcLsAll();
   if (!list) {
@@ -257,9 +266,11 @@ export function cleanupBindingTerminals(
     };
   }
   const excludeIds = opts?.excludeIds;
+  const includeAutoReview = opts?.includeAutoReview !== false;
   const dir = bindingArtifactDir(row.id);
   const state = readLoopState(dir);
   const accName = makeAccName(row.ident, row.id);
+  const mergeReviewName = makeMergeReviewName(row.ident, row.id);
   const rawMainTree = buildSessionTree(list, row.hc_session, state?.worker_terminal_id);
   const mainTree = rawMainTree && (
     excludeIds?.has(rawMainTree.address) || (rawMainTree.name && excludeIds?.has(rawMainTree.name))
@@ -279,6 +290,9 @@ export function cleanupBindingTerminals(
     [
       state?.reviewer_terminal_id,
       state?.mr_fix?.reviewer_terminal_id,
+      ...(includeAutoReview
+        ? [state?.auto_review?.reviewer_terminal_id, mergeReviewName]
+        : []),
       accName,
       row.hc_session,
       state?.worker_terminal_id,
@@ -312,6 +326,56 @@ export function cleanupBindingTerminals(
     if (!res.ok) {
       log(`[warn] binding=${row.id} 终端子树 ${sub.address} 清理未完全成功（已保留祖先记录）`);
     }
+  }
+  return {
+    ok: failed.length === 0 && skippedAncestors.length === 0,
+    removed,
+    failed,
+    skippedAncestors,
+  };
+}
+
+/** 仅归档并回收独立合并审核顶级终端及其子树，不影响开发/验收主会话。 */
+export function cleanupAutoReviewTerminals(
+  row: any,
+  terminals?: HcTerminal[] | null,
+): RemoveSubtreeResult {
+  const list = terminals ?? hcLsAll();
+  if (!list) {
+    const target = makeMergeReviewName(row.ident, row.id);
+    return {
+      ok: false,
+      removed: [],
+      failed: [{ address: target, step: "ls" }],
+      skippedAncestors: [],
+    };
+  }
+  const dir = bindingArtifactDir(row.id);
+  const state = readLoopState(dir);
+  const roots = [
+    state?.auto_review?.reviewer_terminal_id,
+    makeMergeReviewName(row.ident, row.id),
+  ];
+  const subtrees = collectOuterSubtrees(list, roots);
+  const archivedAddrs = new Set<string>();
+  for (const sub of subtrees) {
+    for (const n of flattenSessionTree(sub)) {
+      if (archivedAddrs.has(n.address)) continue;
+      archivedAddrs.add(n.address);
+      const r = hcReadLog(n.address, 400);
+      if (r.text || r.code === 0) {
+        archiveTerminalLog(dir, n.address, r.text, nodeToMeta(n));
+      }
+    }
+  }
+  const removed: string[] = [];
+  const failed: RemoveSubtreeResult["failed"] = [];
+  const skippedAncestors: string[] = [];
+  for (const sub of subtrees) {
+    const res = removeSubtreePostOrder(sub, HC);
+    removed.push(...res.removed);
+    failed.push(...res.failed);
+    skippedAncestors.push(...res.skippedAncestors);
   }
   return {
     ok: failed.length === 0 && skippedAncestors.length === 0,

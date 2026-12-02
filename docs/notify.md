@@ -47,8 +47,9 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 | `blocked` | 任务仍在执行但整棵会话树已无 Agent 处于 `working`（如等待确认、异常暂停、静默挂起或验收异常耗尽）且 MR 尚未创建/返修未完成；或 `mr_open` 有待发评论但主终端阻塞 | 是 |
 | `merged` | MR 合并，附带工单是否已自动关闭 | 否 |
 | `closed` | MR 关闭未合并 | 否 |
+| `auto_merge_needs_human` | 独立合并审核超限、CI 失败/取消、MR 冲突、审核超时/异常退出或 Agent 主动升级人工 | 是 |
 
-`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用前五项。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。
+`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。
 
 **渠道与正文**：渠道凭据见下文「渠道与配置」。飞书和 Server 酱收到 Markdown 正文；钉钉、企业微信、Telegram、PushPlus 和邮件收到纯文本，模板中的链接写成「文字 地址」，粗体和行内代码标记去掉。邮件发往 `EMAIL_TO`（逗号分隔），未设置时邮件记为 `failed / INVALID_MESSAGE`。某个渠道凭据不全（例如只配了 `TELEGRAM_BOT_TOKEN`）时该渠道记为 `failed / CONFIG_MISSING`，不影响其他渠道。
 
@@ -81,6 +82,8 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 | `status` / `failReason` | 绑定状态 / 失败原因 |
 | `terminal.id` / `terminal.name` | `blocked` 事件中卡住或需接入的终端地址（如 `t7`）与终端名 |
 | `blocked.reason` | `blocked` 事件的简短中文原因说明 |
+| `autoReview.round` / `autoReview.status` | 独立合并审核轮次 / 状态 |
+| `autoReview.reason` / `autoReview.sha` | 独立合并审核转人工原因 / 待审 SHA |
 
 | 条件 | 含义 |
 | --- | --- |

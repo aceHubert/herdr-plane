@@ -65,6 +65,35 @@ export type ReviewHistoryEntry = {
   handled_at: number;
 };
 
+export type AutoReviewVerdict = "merged" | "changes_requested" | "needs_human";
+export type AutoReviewStatus = "waiting" | "running" | AutoReviewVerdict | "aborted";
+
+export type AutoReviewHistoryEntry = {
+  round: number;
+  sha: string;
+  verdict: AutoReviewVerdict | "aborted";
+  summary: string;
+  reviewer_terminal_id: string;
+  started_at?: number | null;
+  finished_at: number;
+};
+
+/** 独立合并审核状态：只落在工单目录 state.json，不写 SQLite。 */
+export type AutoReviewState = {
+  status: AutoReviewStatus;
+  ready_at: number;
+  head_sha: string;
+  round: number;
+  reviewer_terminal_id: string;
+  reviewed_shas: string[];
+  started_at?: number | null;
+  finished_at?: number | null;
+  feedback?: string;
+  abort_reason?: string;
+  repair_injected_at?: number | null;
+  history: AutoReviewHistoryEntry[];
+};
+
 export type IdleWindowState = {
   started_at: number;
   deadline_at: number;
@@ -160,6 +189,7 @@ export type ReviewLoopState = {
   last_passed_report_path?: string;
   idle_window?: IdleWindowState | null;
   mr_fix?: MrFixBatchState | null;
+  auto_review?: AutoReviewState | null;
   batch_history?: BatchSummaryEntry[];
   resume_context?: ResumeContext | null;
   last_error: string;
@@ -285,6 +315,7 @@ export function initLoopState(
     last_passed_report_path: "",
     idle_window: null,
     mr_fix: null,
+    auto_review: null,
     batch_history: [],
     resume_context: null,
     last_error: "",
@@ -330,6 +361,162 @@ export function ensureLoopStateForBinding(
   if (row.hc_session) st.worker_terminal_id = row.hc_session;
   writeLoopState(dir, st);
   return st;
+}
+
+/**
+ * 确保 auto_review 处于等待态：同一 mr_open  episode / SHA 只保留首次 ready_at，
+ * 守护进程重启或重复 Webhook 不会重置统一延时；新 SHA 或终态后的新一轮返修才重新计时。
+ */
+export function ensureAutoReviewReady(
+  dir: string,
+  params: { sha?: string | null; now?: number; reset?: boolean },
+): AutoReviewState {
+  const state = requireState(dir);
+  const now = params.now ?? (Date.now() / 1000);
+  const sha = (params.sha ?? "").trim();
+  const prev = state.auto_review ?? null;
+  const terminal = prev?.status === "merged" || prev?.status === "changes_requested"
+    || prev?.status === "needs_human" || prev?.status === "aborted";
+  const shaChanged = Boolean(prev && sha && prev.head_sha && prev.head_sha !== sha);
+  const startNew = !prev || shaChanged || Boolean(params.reset && terminal);
+
+  if (!startNew && prev) {
+    if (sha && !prev.head_sha) {
+      prev.head_sha = sha;
+      writeLoopState(dir, state);
+    }
+    return prev;
+  }
+
+  const next: AutoReviewState = {
+    status: "waiting",
+    ready_at: now,
+    head_sha: sha || prev?.head_sha || "",
+    round: prev?.round ?? 0,
+    reviewer_terminal_id: "",
+    reviewed_shas: [...(prev?.reviewed_shas ?? [])],
+    started_at: null,
+    finished_at: null,
+    feedback: "",
+    abort_reason: "",
+    repair_injected_at: null,
+    history: [...(prev?.history ?? [])],
+  };
+  state.auto_review = next;
+  writeLoopState(dir, state);
+  return next;
+}
+
+/** 登记独立审核派发：轮次 +1、持久化终端 ID，重启后可继续监督。 */
+export function recordAutoReviewDispatch(
+  dir: string,
+  params: { sha: string; round: number; reviewerTerminalId: string; now?: number },
+): AutoReviewState {
+  const state = requireState(dir);
+  const now = params.now ?? (Date.now() / 1000);
+  const prev = state.auto_review ?? ensureAutoReviewReady(dir, { sha: params.sha, now });
+  const next: AutoReviewState = {
+    ...prev,
+    status: "running",
+    head_sha: params.sha.trim() || prev.head_sha,
+    round: Math.max(prev.round, params.round),
+    reviewer_terminal_id: params.reviewerTerminalId.trim(),
+    started_at: now,
+    finished_at: null,
+    feedback: "",
+    abort_reason: "",
+    repair_injected_at: null,
+  };
+  state.auto_review = next;
+  writeLoopState(dir, state);
+  return next;
+}
+
+/** 写入独立审核裁决并追加历史；保留 reviewer_terminal_id 供后续清理重试。 */
+export function recordAutoReviewVerdict(
+  dir: string,
+  params: {
+    sha: string;
+    verdict: AutoReviewVerdict;
+    summary: string;
+    feedback?: string;
+    reviewerTerminalId?: string;
+    now?: number;
+  },
+): AutoReviewState {
+  const state = requireState(dir);
+  const now = params.now ?? (Date.now() / 1000);
+  const prev = state.auto_review ?? ensureAutoReviewReady(dir, { sha: params.sha, now });
+  const sha = params.sha.trim() || prev.head_sha;
+  const entry: AutoReviewHistoryEntry = {
+    round: prev.round,
+    sha,
+    verdict: params.verdict,
+    summary: params.summary.trim(),
+    reviewer_terminal_id: (params.reviewerTerminalId ?? prev.reviewer_terminal_id).trim(),
+    started_at: prev.started_at ?? null,
+    finished_at: now,
+  };
+  const next: AutoReviewState = {
+    ...prev,
+    status: params.verdict,
+    head_sha: sha,
+    reviewer_terminal_id: entry.reviewer_terminal_id,
+    reviewed_shas: sha && !prev.reviewed_shas.includes(sha)
+      ? [...prev.reviewed_shas, sha]
+      : [...prev.reviewed_shas],
+    finished_at: now,
+    feedback: (params.feedback ?? params.summary).trim(),
+    history: [...prev.history, entry],
+  };
+  state.auto_review = next;
+  writeLoopState(dir, state);
+  return next;
+}
+
+/** 人工 merged/closed 或人类评论抢占时中止自动审核；已成功 merged 的裁决不被覆盖。 */
+export function markAutoReviewAborted(
+  dir: string,
+  params: { reason: string; now?: number },
+): AutoReviewState | null {
+  const state = readLoopState(dir);
+  const prev = state?.auto_review;
+  if (!state || !prev) return prev ?? null;
+  if (prev.status === "merged" || prev.status === "aborted") return prev;
+  const now = params.now ?? (Date.now() / 1000);
+  const wasRunning = prev.status === "running";
+  const next: AutoReviewState = {
+    ...prev,
+    status: "aborted",
+    abort_reason: params.reason.trim() || "aborted",
+    finished_at: now,
+    history: wasRunning
+      ? [...prev.history, {
+          round: prev.round,
+          sha: prev.head_sha,
+          verdict: "aborted",
+          summary: params.reason.trim() || "aborted",
+          reviewer_terminal_id: prev.reviewer_terminal_id,
+          started_at: prev.started_at ?? null,
+          finished_at: now,
+        }]
+      : [...prev.history],
+  };
+  state.auto_review = next;
+  writeLoopState(dir, state);
+  return next;
+}
+
+/** 打回意见已注入 review_notes，避免调度循环重复插入。 */
+export function markAutoReviewRepairInjected(
+  dir: string,
+  params: { now?: number },
+): AutoReviewState | null {
+  const state = readLoopState(dir);
+  if (!state?.auto_review) return null;
+  state.auto_review.repair_injected_at = params.now ?? (Date.now() / 1000);
+  writeLoopState(dir, state);
+  return state.auto_review;
 }
 
 /** 开启或延续主会话空闲窗口（preserveExisting=true 时保留已有未回收的 deadline_at）。 */

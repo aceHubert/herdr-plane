@@ -20,11 +20,17 @@ console.log(JSON.stringify({
   TARGET_LABEL: cfg.TARGET_LABEL,
   GITLAB_URL: cfg.GITLAB_URL,
   GITLAB_TOKEN: cfg.GITLAB_TOKEN,
+  GITLAB_MERGE_TOKEN: cfg.GITLAB_MERGE_TOKEN,
   GITLAB_WEBHOOK_TOKEN: cfg.GITLAB_WEBHOOK_TOKEN,
   GITLAB_GROUP: cfg.GITLAB_GROUP,
   DEFAULT_TEMPLATE: cfg.DEFAULT_TEMPLATE,
   APP_TEMPLATE: cfg.APP_TEMPLATE,
   REVIEW_TEMPLATE: cfg.REVIEW_TEMPLATE,
+  MERGE_REVIEW_TEMPLATE: cfg.MERGE_REVIEW_TEMPLATE,
+  DEFAULT_TEMPLATE_COMMAND: cfg.DEFAULT_TEMPLATE_COMMAND,
+  APP_TEMPLATE_COMMAND: cfg.APP_TEMPLATE_COMMAND,
+  REVIEW_TEMPLATE_COMMAND: cfg.REVIEW_TEMPLATE_COMMAND,
+  MERGE_REVIEW_TEMPLATE_COMMAND: cfg.MERGE_REVIEW_TEMPLATE_COMMAND,
   MAX_APP_CONCURRENT: cfg.MAX_APP_CONCURRENT,
   MAX_GENERAL_CONCURRENT: cfg.MAX_GENERAL_CONCURRENT,
   MAX_WORKING_SECONDS: cfg.MAX_WORKING_SECONDS,
@@ -37,6 +43,13 @@ console.log(JSON.stringify({
   REVIEW_TRIGGER_KEYWORD: cfg.REVIEW_TRIGGER_KEYWORD,
   REVIEW_DEBOUNCE_SEC: cfg.REVIEW_DEBOUNCE_SEC,
   POLL_INTERVAL: cfg.POLL_INTERVAL,
+  AUTO_MERGE_ENABLED: cfg.AUTO_MERGE_ENABLED,
+  AUTO_MERGE_DELAY_SEC: cfg.AUTO_MERGE_DELAY_SEC,
+  AUTO_MERGE_MAX_ROUNDS: cfg.AUTO_MERGE_MAX_ROUNDS,
+  AUTO_MERGE_REVIEW_TIMEOUT_SEC: cfg.AUTO_MERGE_REVIEW_TIMEOUT_SEC,
+  AUTO_MERGE_CI_GRACE_SEC: cfg.AUTO_MERGE_CI_GRACE_SEC,
+  MAX_MERGE_REVIEW_CONCURRENT: cfg.MAX_MERGE_REVIEW_CONCURRENT,
+  AUTO_MERGE_DELETE_SOURCE_BRANCH: cfg.AUTO_MERGE_DELETE_SOURCE_BRANCH,
   LOG_RAW_PAYLOAD: cfg.LOG_RAW_PAYLOAD,
   HC: cfg.HC,
   PATROL_INTERVAL_MS: cfg.PATROL_INTERVAL_MS,
@@ -65,6 +78,7 @@ test("config：空环境下的所有默认值与路径展开规则", () => {
     assert.equal(cfg.DEFAULT_TEMPLATE, "plane-worker");
     assert.equal(cfg.APP_TEMPLATE, "app-worker");
     assert.equal(cfg.REVIEW_TEMPLATE, "review-worker");
+    assert.equal(cfg.MERGE_REVIEW_TEMPLATE, "merge-reviewer");
     assert.equal(cfg.MAX_APP_CONCURRENT, 1);
     assert.equal(cfg.MAX_GENERAL_CONCURRENT, 3);
     assert.equal(cfg.MAX_WORKING_SECONDS, 3600);
@@ -77,6 +91,14 @@ test("config：空环境下的所有默认值与路径展开规则", () => {
     assert.equal(cfg.REVIEW_TRIGGER_KEYWORD, "@plane");
     assert.equal(cfg.REVIEW_DEBOUNCE_SEC, 15);
     assert.equal(cfg.POLL_INTERVAL, 10);
+    assert.equal(cfg.AUTO_MERGE_ENABLED, false);
+    assert.equal(cfg.GITLAB_MERGE_TOKEN, "");
+    assert.equal(cfg.AUTO_MERGE_DELAY_SEC, 300);
+    assert.equal(cfg.AUTO_MERGE_MAX_ROUNDS, 2);
+    assert.equal(cfg.AUTO_MERGE_REVIEW_TIMEOUT_SEC, 900);
+    assert.equal(cfg.AUTO_MERGE_CI_GRACE_SEC, 15);
+    assert.equal(cfg.MAX_MERGE_REVIEW_CONCURRENT, 1);
+    assert.equal(cfg.AUTO_MERGE_DELETE_SOURCE_BRANCH, true);
     assert.equal(cfg.LOG_RAW_PAYLOAD, true);
     assert.equal(cfg.HC, "hc");
     assert.equal(cfg.PATROL_INTERVAL_MS, 60 * 60_000);
@@ -96,6 +118,15 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
       SEARCH_MAX_DEPTH: "5",
       PLANE_URL: "https://plane.example.invalid///",
       GITLAB_URL: "https://gitlab.example.invalid/",
+      GITLAB_TOKEN: "glpat-base",
+      GITLAB_MERGE_TOKEN: "glpat-merge",
+      AUTO_MERGE_ENABLED: "1",
+      AUTO_MERGE_DELAY_SEC: "0",
+      AUTO_MERGE_MAX_ROUNDS: "4",
+      AUTO_MERGE_REVIEW_TIMEOUT_SEC: "60",
+      AUTO_MERGE_CI_GRACE_SEC: "5",
+      MAX_MERGE_REVIEW_CONCURRENT: "2",
+      AUTO_MERGE_DELETE_SOURCE_BRANCH: "0",
       MAX_WORKING_SECONDS: "1800",
       WORKER_IDLE_TIMEOUT_SECONDS: "-50",
       LOG_RAW_PAYLOAD: "0",
@@ -118,6 +149,14 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
     assert.equal(cfg.SEARCH_MAX_DEPTH, 5);
     assert.equal(cfg.PLANE_URL, "https://plane.example.invalid");
     assert.equal(cfg.GITLAB_URL, "https://gitlab.example.invalid");
+    assert.equal(cfg.GITLAB_MERGE_TOKEN, "glpat-merge");
+    assert.equal(cfg.AUTO_MERGE_ENABLED, true);
+    assert.equal(cfg.AUTO_MERGE_DELAY_SEC, 0);
+    assert.equal(cfg.AUTO_MERGE_MAX_ROUNDS, 4);
+    assert.equal(cfg.AUTO_MERGE_REVIEW_TIMEOUT_SEC, 60);
+    assert.equal(cfg.AUTO_MERGE_CI_GRACE_SEC, 5);
+    assert.equal(cfg.MAX_MERGE_REVIEW_CONCURRENT, 2);
+    assert.equal(cfg.AUTO_MERGE_DELETE_SOURCE_BRANCH, false);
     assert.equal(cfg.MAX_WORKING_SECONDS, 1800);
     assert.equal(cfg.MAX_RUN_SECONDS, 1800);
     assert.equal(cfg.WORKER_IDLE_TIMEOUT_SECONDS, 0);

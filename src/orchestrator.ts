@@ -5,14 +5,21 @@
  *  注意：本模块仅管理工单级状态，不读写逐轮验收状态。 */
 import fs from "node:fs";
 import {
+  AUTO_MERGE_CI_GRACE_SEC,
+  AUTO_MERGE_DELAY_SEC,
+  AUTO_MERGE_ENABLED,
+  AUTO_MERGE_MAX_ROUNDS,
+  AUTO_MERGE_REVIEW_TIMEOUT_SEC,
   BOOT_GRACE_SEC,
   HC,
   MAX_APP_CONCURRENT,
   MAX_GENERAL_CONCURRENT,
+  MAX_MERGE_REVIEW_CONCURRENT,
   MAX_REVIEW_ERRORS,
   MAX_REVIEW_ROUNDS,
   MAX_REVIEW_SECONDS,
   MAX_WORKING_SECONDS,
+  MERGE_REVIEW_TEMPLATE,
   POLL_INTERVAL,
   REVIEW_DEBOUNCE_SEC,
   REVIEW_TEMPLATE,
@@ -22,17 +29,26 @@ import {
 import { dbAll, dbGet, dbRun } from "./db";
 import {
   archiveBindingSessionLogs,
+  cleanupAutoReviewTerminals,
   cleanupBindingTerminals,
   cleanupTempSimulators,
   cleanupTmpArtifacts,
   saveBindingResumeSnapshot,
 } from "./cleanup";
 import { unfinishedUpstream } from "./dependencies";
-import { detectTrunk, findDeliveredMr } from "./gitlab";
+import {
+  detectTrunk,
+  evaluateMergeReviewCiGate,
+  findDeliveredMr,
+  getMergeRequestHumanActivity,
+  getMergeRequestReviewState,
+  handleGitlabMrEvent,
+} from "./gitlab";
 import { reapUnrecycledTerminalBindings } from "./patrol";
 import {
   HC_SNAPSHOT,
   buildSessionTree,
+  buildSubtreeById,
   flattenSessionTree,
   hcKill,
   hcKillAndRm,
@@ -40,6 +56,7 @@ import {
   hcLsNames,
   hcRunBg,
   hcSend,
+  makeMergeReviewName,
   type HcTerminal,
   type SessionTreeNode,
 } from "./hc";
@@ -50,21 +67,27 @@ import {
   abortPreparedMrFixBatch,
   activateMrFixBatch,
   bindingArtifactDir,
+  ensureAutoReviewReady,
   ensureLoopStateForBinding,
   failMrFixBatch,
   initLoopState,
+  markAutoReviewAborted,
+  markAutoReviewRepairInjected,
   markIdleRecycled,
   openIdleWindow,
   prepareMrFixBatch,
   readLoopState,
   readResumeContext,
+  recordAutoReviewDispatch,
+  recordAutoReviewVerdict,
+  type AutoReviewState,
   type MrFixBatchState,
   type ResumeContext,
   type ReviewLoopState,
 } from "./review_protocol";
 import { sh } from "./sh";
 import { trustDirForAgents } from "./trust";
-import { sleepWake } from "./wake";
+import { sleepWake, wakeNow } from "./wake";
 
 export type ReconcileOpts = {
   terminals?: HcTerminal[] | null;
@@ -77,11 +100,25 @@ export type ReconcileOpts = {
   stallDelaySec?: number;
   findDeliveredMrFn?: typeof findDeliveredMr;
   notifyDeps?: NotifierDeps;
+  autoMergeEnabled?: boolean;
+  autoMergeDelaySec?: number;
+  autoMergeMaxRounds?: number;
+  autoMergeReviewTimeoutSec?: number;
+  autoMergeCiGraceSec?: number;
+  maxMergeReviewConcurrent?: number;
+  mergeReviewTemplate?: string;
+  autoReviewPollIntervalSec?: number;
+  getMergeRequestReviewStateFn?: typeof getMergeRequestReviewState;
+  getMergeRequestHumanActivityFn?: typeof getMergeRequestHumanActivity;
+  handleGitlabMrEventFn?: typeof handleGitlabMrEvent;
 };
 
 const STALL_SINCE = new Map<number, number>();
 const STALL_HANDLED_KEY = new Map<number, string>();
 const MR_OPEN_BLOCKED_SINCE = new Map<number, number>();
+const AUTO_REVIEW_POLL_AT = new Map<number, number>();
+const AUTO_REVIEW_STALL_NOTIFIED = new Map<number, string>();
+const AUTO_REVIEW_DONE_SINCE = new Map<number, number>();
 
 type WorkingStallInfo = {
   target: SessionTreeNode;
@@ -388,7 +425,7 @@ function enterIdleOrRecycle(
   });
   if (idleTimeoutSec <= 0) {
     saveBindingResumeSnapshot(row, { reason: reasonIfImmediate, recycledAt: now, terminals });
-    const rmRes = cleanupBindingTerminals(row, terminals);
+    const rmRes = cleanupBindingTerminals(row, terminals, { includeAutoReview: false });
     if (rmRes.ok) {
       markIdleRecycled(dir, { reason: reasonIfImmediate, now });
       log(`[idle-recycle] binding=${row.id} ${row.ident} 空闲时限=0，已归档并回收整棵会话树`);
@@ -412,7 +449,7 @@ function confirmDeliveredMr(params: {
   row: any;
   dir: string;
   state: ReviewLoopState | null;
-  mr: { projectId: number; iid: number; webUrl: string };
+  mr: { projectId: number; iid: number; webUrl: string; sha?: string };
   live: boolean;
   tree: SessionTreeNode | null;
   terminals: HcTerminal[];
@@ -430,11 +467,22 @@ function confirmDeliveredMr(params: {
   );
   clearStallTracking(row.id);
   const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id);
+  ensureLoopStateForBinding(dir, fresh, {
+    reviewTemplate: REVIEW_TEMPLATE,
+    maxRounds: MAX_REVIEW_ROUNDS,
+    maxErrors: MAX_REVIEW_ERRORS,
+    reviewTimeoutSec: MAX_REVIEW_SECONDS,
+  });
+  ensureAutoReviewReady(dir, {
+    sha: state?.mr_fix?.commit_sha || state?.delivery?.sha || mr.sha || "",
+    now,
+    reset: Boolean(state?.mr_fix?.status === "completed"),
+  });
   if (live && tree) {
     enterIdleOrRecycle(fresh, terminals, tree.address, idleTimeoutSec, now, "immediate_recycle");
   } else {
     saveBindingResumeSnapshot(fresh, { reason: "delivered_exited", recycledAt: now, terminals });
-    const rmRes = cleanupBindingTerminals(fresh, terminals);
+    const rmRes = cleanupBindingTerminals(fresh, terminals, { includeAutoReview: false });
     if (rmRes.ok) markIdleRecycled(dir, { reason: "delivered_exited", now });
   }
   if (row.is_app) cleanupTempSimulators(row.ident);
@@ -486,11 +534,16 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
       if (state?.mr_fix?.status === "completed") {
         dbRun("UPDATE work_bindings SET status = 'mr_open', fail_reason = '' WHERE id = ?", r.id);
         const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
+        ensureAutoReviewReady(dir, {
+          sha: state.mr_fix.commit_sha || state.delivery?.sha || "",
+          now,
+          reset: true,
+        });
         if (live && tree) {
           enterIdleOrRecycle(fresh, terminals, tree.address, idleTimeoutSec, now, "immediate_recycle");
         } else {
           saveBindingResumeSnapshot(fresh, { reason: "fix_completed_exited", recycledAt: now, terminals });
-          const rmRes = cleanupBindingTerminals(fresh, terminals);
+          const rmRes = cleanupBindingTerminals(fresh, terminals, { includeAutoReview: false });
           if (rmRes.ok) markIdleRecycled(dir, { reason: "fix_completed_exited", now });
         }
         if (r.is_app) cleanupTempSimulators(r.ident);
@@ -808,7 +861,7 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
       if (idleTimeoutSec === 0 || deadlineAt <= now) {
         const reason = idleTimeoutSec === 0 ? "immediate_recycle" : "idle_timeout";
         saveBindingResumeSnapshot(r, { reason, recycledAt: now, terminals });
-        const rmRes = cleanupBindingTerminals(r, terminals);
+        const rmRes = cleanupBindingTerminals(r, terminals, { includeAutoReview: false });
         if (rmRes.ok) {
           markIdleRecycled(dir, { reason, now });
           log(`[idle-recycle] binding=${r.id} ${r.ident} 已归档并回收空闲会话树 ${tree.address}（reason=${reason}, pending_notes=${notes.length}）`);
@@ -824,7 +877,7 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
     const preserveTroubleshoot = Boolean(r.needs_human && state.mr_fix?.status === "needs_human");
     if ((tree || state.worker_terminal_id) && (!preserveTroubleshoot || (notesReady && poolAvailable))) {
       saveBindingResumeSnapshot(r, { reason: tree?.reason || "worker_exited", recycledAt: now, terminals });
-      const rmRes = cleanupBindingTerminals(r, terminals);
+      const rmRes = cleanupBindingTerminals(r, terminals, { includeAutoReview: false });
       if (rmRes.ok) {
         markIdleRecycled(dir, { reason: tree?.reason || "worker_exited", now });
       } else {
@@ -893,11 +946,695 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
   return progressed;
 }
 
+function autoReviewTerminal(
+  terminals: HcTerminal[],
+  ar: AutoReviewState | null | undefined,
+  ident: string,
+  bindingId: number,
+) {
+  const byId = ar?.reviewer_terminal_id
+    ? buildSubtreeById(terminals, ar.reviewer_terminal_id)
+    : null;
+  return byId ?? buildSubtreeById(terminals, makeMergeReviewName(ident, bindingId));
+}
+
+function pendingReviewNoteCount(bindingId: number): number {
+  return Number(
+    (dbGet("SELECT COUNT(*) AS c FROM review_notes WHERE binding_id = ? AND handled = 0", bindingId) as any)?.c ?? 0,
+  );
+}
+
+function synthesizedMrEvent(row: any, action: "merge" | "close") {
+  return {
+    project: { id: row.gitlab_project_id, path: row.repo_name },
+    object_attributes: {
+      action,
+      iid: row.mr_iid,
+      source_branch: row.branch,
+      url: row.mr_url,
+      description: `Plane-Binding: ${row.id}`,
+    },
+  };
+}
+
+/** 轮询兜底发现人工 merged/closed：先按注入/实时终端列表立即回收 mrv-，再复用 Webhook 收口。 */
+async function handleRemoteTerminalMr(params: {
+  row: any;
+  dir: string;
+  state: "merged" | "closed";
+  now: number;
+  terminals: HcTerminal[];
+  handleMrEvent: typeof handleGitlabMrEvent;
+}): Promise<void> {
+  const { row, dir, state, now, terminals, handleMrEvent } = params;
+  markAutoReviewAborted(dir, { reason: state === "merged" ? "mr_merged" : "mr_closed", now });
+  cleanupAutoReviewTerminals(row, terminals);
+  await handleMrEvent(synthesizedMrEvent(row, state === "merged" ? "merge" : "close"));
+}
+
+/** 统一转人工：写 state.json 裁决、DB needs_human、回收 mrv- 并发 auto_merge_needs_human。 */
+function escalateAutoReview(params: {
+  row: any;
+  dir: string;
+  reason: string;
+  summary: string;
+  now: number;
+  terminals: HcTerminal[];
+  opts: ReconcileOpts;
+  recordVerdict?: boolean;
+}): boolean {
+  const { row, dir, reason, summary, now, terminals, opts } = params;
+  const state = readLoopState(dir);
+  const ar = state?.auto_review ?? null;
+  const sha = ar?.head_sha || state?.delivery?.sha || "";
+  if (params.recordVerdict !== false && ar?.status !== "needs_human") {
+    recordAutoReviewVerdict(dir, {
+      sha,
+      verdict: "needs_human",
+      summary,
+      feedback: summary,
+      reviewerTerminalId: ar?.reviewer_terminal_id ?? "",
+      now,
+    });
+  }
+  dbRun(
+    "UPDATE work_bindings SET needs_human = 1, fail_reason = ? WHERE id = ?",
+    reason, row.id,
+  );
+  cleanupAutoReviewTerminals(row, terminals);
+  const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id);
+  notifyBinding(fresh, "auto_merge_needs_human", {
+    key: `${ar?.round ?? 0}:${reason}`,
+    autoReviewRound: ar?.round ?? 0,
+    autoReviewReason: summary,
+    autoReviewSha: sha,
+  }, opts.notifyDeps);
+  log(`[auto-review-human] binding=${row.id} ${row.ident} ${reason}: ${summary}`);
+  return true;
+}
+
+/** 处理 CLI 已写入的终态：打回注入返修、超限转人工、needs_human/merged/aborted 收尾。 */
+async function handleTerminalAutoReview(params: {
+  row: any;
+  dir: string;
+  now: number;
+  terminals: HcTerminal[];
+  opts: ReconcileOpts;
+  maxRounds: number;
+  handleMrEvent: typeof handleGitlabMrEvent;
+}): Promise<boolean> {
+  const { row, dir, now, terminals, opts, maxRounds, handleMrEvent } = params;
+  const state = readLoopState(dir);
+  const ar = state?.auto_review;
+  if (!ar) return false;
+
+  if (ar.status === "needs_human") {
+    if (Number(row.needs_human ?? 0) === 1) return false;
+    const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+    if (root?.state === "live") {
+      cleanupAutoReviewTerminals(row, terminals);
+      return true;
+    }
+    return escalateAutoReview({
+      row,
+      dir,
+      reason: "auto_review_needs_human",
+      summary: ar.feedback || "独立合并审核要求人工介入",
+      now,
+      terminals,
+      opts,
+      recordVerdict: false,
+    });
+  }
+
+  if (ar.status === "changes_requested") {
+    if (ar.repair_injected_at) return false;
+    cleanupAutoReviewTerminals(row, terminals);
+    if (ar.round >= maxRounds) {
+      return escalateAutoReview({
+        row,
+        dir,
+        reason: "auto_review_max_rounds",
+        summary: ar.feedback || `独立审核打回已达 ${maxRounds} 轮上限`,
+        now,
+        terminals,
+        opts,
+      });
+    }
+    const note = `[Agent][Merge-Review] 独立审核打回返修 (R${ar.round})：\n${ar.feedback || "请根据合并审核意见修复"}`;
+    const existing = dbGet(
+      "SELECT id FROM review_notes WHERE binding_id = ? AND author = ? AND note = ? AND handled = 0 LIMIT 1",
+      row.id, "merge-reviewer", note,
+    );
+    if (!existing) {
+      dbRun(
+        "INSERT INTO review_notes (binding_id, author, file_loc, note, note_url, created_at) VALUES (?,?,?,?,?,?)",
+        row.id, "merge-reviewer", "", note, row.mr_url ?? "", now,
+      );
+    }
+    markAutoReviewRepairInjected(dir, { now });
+    wakeNow();
+    log(`[auto-review-fix] binding=${row.id} ${row.ident} R${ar.round} 打回意见已注入返修队列`);
+    return true;
+  }
+
+  if (ar.status === "merged" || ar.status === "aborted") {
+    if (ar.status === "merged" && row.status === "mr_open") {
+      // herdr-ctl mr merge 已成功但 Webhook 丢失：立即补收口，不等 patrol。
+      await handleRemoteTerminalMr({ row, dir, state: "merged", now, terminals, handleMrEvent });
+      log(`[auto-review-finalize] binding=${row.id} 审核已合并但 Webhook 未达，已触发补收口`);
+      return true;
+    }
+    const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+    if (root?.state === "live") {
+      cleanupAutoReviewTerminals(row, terminals);
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 运行期监督：Webhook 丢包时轮询人工 merged/closed、新推送、人类评论，处理超时与异常退出。 */
+async function superviseRunningAutoReview(params: {
+  row: any;
+  dir: string;
+  now: number;
+  terminals: HcTerminal[];
+  opts: ReconcileOpts;
+  getMr: typeof getMergeRequestReviewState;
+  getHuman: typeof getMergeRequestHumanActivity;
+  handleMrEvent: typeof handleGitlabMrEvent;
+}): Promise<boolean> {
+  const { row, dir, now, terminals, opts, getMr, getHuman, handleMrEvent } = params;
+  const state = readLoopState(dir);
+  const ar = state?.auto_review;
+  if (!ar || ar.status !== "running") return false;
+
+  if (pendingReviewNoteCount(row.id) > 0) {
+    markAutoReviewAborted(dir, { reason: "pending_review_notes", now });
+    cleanupAutoReviewTerminals(row, terminals);
+    log(`[auto-review-yield] binding=${row.id} 检测到待处理人工评论，已中止独立审核`);
+    return true;
+  }
+
+  const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+  const elapsed = now - (ar.started_at ?? now);
+  const rootMissing = !root || root.state !== "live";
+
+  // 刚派发时 hc 快照可能尚未出现 mrv- 终端，给启动宽限，避免误判异常退出。
+  if (rootMissing && elapsed < BOOT_GRACE_SEC) return false;
+
+  // done 可能是收尾瞬时状态：先看是否已写终态；否则按停摆防抖提醒，不直接 kill。
+  if (!rootMissing && root.status === "done") {
+    const latest = readLoopState(dir);
+    if (latest?.auto_review && latest.auto_review.status !== "running") {
+      AUTO_REVIEW_DONE_SINCE.delete(row.id);
+      return handleTerminalAutoReview({
+        row,
+        dir,
+        now,
+        terminals,
+        opts,
+        maxRounds: opts.autoMergeMaxRounds ?? AUTO_MERGE_MAX_ROUNDS,
+        handleMrEvent,
+      });
+    }
+    const since = AUTO_REVIEW_DONE_SINCE.get(row.id) ?? now;
+    AUTO_REVIEW_DONE_SINCE.set(row.id, since);
+    const timeoutSec = opts.autoMergeReviewTimeoutSec ?? AUTO_MERGE_REVIEW_TIMEOUT_SEC;
+    if (elapsed >= timeoutSec) {
+      AUTO_REVIEW_DONE_SINCE.delete(row.id);
+      return escalateAutoReview({
+        row,
+        dir,
+        reason: "auto_review_timeout",
+        summary: `独立合并审核超过 ${timeoutSec}s 未完成，已回收并转人工`,
+        now,
+        terminals,
+        opts,
+      });
+    }
+    const stallDelaySec = opts.stallDelaySec ?? STALL_NOTIFY_DELAY_SEC;
+    if (now - since >= stallDelaySec) {
+      const stallKey = `auto-review-done:${ar.round}:${root.address}:${root.turn ?? 0}`;
+      if (AUTO_REVIEW_STALL_NOTIFIED.get(row.id) !== stallKey && !hasNotified(row.id, "blocked", stallKey)) {
+        AUTO_REVIEW_STALL_NOTIFIED.set(row.id, stallKey);
+        notifyBinding(row, "blocked", {
+          key: stallKey,
+          terminalId: root.address,
+          terminalName: root.name ?? makeMergeReviewName(row.ident, row.id),
+          blockedReason: "独立合并审核终端已停止但未写回裁决，需人工确认",
+        }, opts.notifyDeps);
+        log(`[auto-review-stall] binding=${row.id} ${root.address} done 未写裁决，已防抖提醒`);
+      }
+    }
+    return false;
+  }
+  AUTO_REVIEW_DONE_SINCE.delete(row.id);
+
+  const timeoutSec = opts.autoMergeReviewTimeoutSec ?? AUTO_MERGE_REVIEW_TIMEOUT_SEC;
+  if (elapsed >= timeoutSec) {
+    return escalateAutoReview({
+      row,
+      dir,
+      reason: "auto_review_timeout",
+      summary: `独立合并审核超过 ${timeoutSec}s 未完成，已回收并转人工`,
+      now,
+      terminals,
+      opts,
+    });
+  }
+
+  if (rootMissing) {
+    const latest = readLoopState(dir);
+    if (latest?.auto_review && latest.auto_review.status !== "running") {
+      return handleTerminalAutoReview({
+        row,
+        dir,
+        now,
+        terminals,
+        opts,
+        maxRounds: opts.autoMergeMaxRounds ?? AUTO_MERGE_MAX_ROUNDS,
+        handleMrEvent,
+      });
+    }
+    return escalateAutoReview({
+      row,
+      dir,
+      reason: "auto_review_exited",
+      summary: "独立合并审核终端异常退出，转人工处理",
+      now,
+      terminals,
+      opts,
+    });
+  }
+
+  if (root.status === "blocked" || root.status === "error") {
+    const stallKey = `auto-review:${ar.round}:${root.address}:${root.status}:${root.turn ?? 0}`;
+    if (AUTO_REVIEW_STALL_NOTIFIED.get(row.id) !== stallKey && !hasNotified(row.id, "blocked", stallKey)) {
+      AUTO_REVIEW_STALL_NOTIFIED.set(row.id, stallKey);
+      notifyBinding(row, "blocked", {
+        key: stallKey,
+        terminalId: root.address,
+        terminalName: root.name ?? makeMergeReviewName(row.ident, row.id),
+        blockedReason: `独立合并审核终端 ${root.status}，需要人工接入`,
+      }, opts.notifyDeps);
+      log(`[auto-review-stall] binding=${row.id} ${root.address} ${root.status}`);
+    }
+  }
+
+  const pollInterval = opts.autoReviewPollIntervalSec ?? 20;
+  const lastPoll = AUTO_REVIEW_POLL_AT.get(row.id) ?? 0;
+  if (now - lastPoll < pollInterval) return false;
+  AUTO_REVIEW_POLL_AT.set(row.id, now);
+
+  const live = await getMr({ projectId: Number(row.gitlab_project_id), mrIid: Number(row.mr_iid) });
+  if (!live.ok) {
+    log(`[auto-review-poll] binding=${row.id} GitLab 暂不可查（${live.error}），保留审核现场`);
+    return false;
+  }
+  if (live.mr.state === "merged" || live.mr.state === "closed") {
+    await handleRemoteTerminalMr({ row, dir, state: live.mr.state, now, terminals, handleMrEvent });
+    AUTO_REVIEW_POLL_AT.delete(row.id);
+    log(`[auto-review-kill] binding=${row.id} 轮询发现 MR 已 ${live.mr.state}，已触发收口并回收 mrv-`);
+    return true;
+  }
+  if (live.mr.sha && ar.head_sha && live.mr.sha !== ar.head_sha) {
+    markAutoReviewAborted(dir, { reason: "head_sha_changed", now });
+    cleanupAutoReviewTerminals(row, terminals);
+    ensureAutoReviewReady(dir, { sha: live.mr.sha, now, reset: true });
+    AUTO_REVIEW_POLL_AT.delete(row.id);
+    log(`[auto-review-restart] binding=${row.id} MR head 已变化，中止旧审核并重新计时`);
+    return true;
+  }
+
+  const human = await getHuman({
+    projectId: Number(row.gitlab_project_id),
+    mrIid: Number(row.mr_iid),
+    since: ar.ready_at,
+  });
+  if (!human.ok) {
+    log(`[auto-review-poll] binding=${row.id} 人类活动暂不可查（${human.error}），保留审核现场`);
+    return false;
+  }
+  if (human.hasHumanNote || human.hasUnresolvedDiscussion) {
+    markAutoReviewAborted(dir, {
+      reason: human.hasUnresolvedDiscussion ? "human_discussion" : "human_activity",
+      now,
+    });
+    cleanupAutoReviewTerminals(row, terminals);
+    AUTO_REVIEW_POLL_AT.delete(row.id);
+    log(`[auto-review-yield] binding=${row.id} 检测到人类评论/未解决讨论，已让位并回收 mrv-`);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 独立合并审核调度：统一延时 + CI 并行门禁、同仓串行派发顶级 mrv-、运行期监督与打回返修。
+ * 仅处理 mr_open 绑定；AUTO_MERGE_ENABLED=0 时不发起任何 GitLab 轮询。
+ */
+export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | ReconcileOpts): Promise<boolean> {
+  const opts = resolveOpts(arg);
+  const enabled = opts.autoMergeEnabled ?? AUTO_MERGE_ENABLED;
+  const terminals = opts.terminals === undefined ? hcLsAll() : opts.terminals;
+  if (!terminals) return false;
+
+  const now = opts.now ?? (Date.now() / 1000);
+  const delaySec = opts.autoMergeDelaySec ?? AUTO_MERGE_DELAY_SEC;
+  const maxRounds = opts.autoMergeMaxRounds ?? AUTO_MERGE_MAX_ROUNDS;
+  const ciGraceSec = opts.autoMergeCiGraceSec ?? AUTO_MERGE_CI_GRACE_SEC;
+  const maxConcurrent = opts.maxMergeReviewConcurrent ?? MAX_MERGE_REVIEW_CONCURRENT;
+  const template = opts.mergeReviewTemplate ?? MERGE_REVIEW_TEMPLATE;
+  const getMr = opts.getMergeRequestReviewStateFn ?? getMergeRequestReviewState;
+  const getHuman = opts.getMergeRequestHumanActivityFn ?? getMergeRequestHumanActivity;
+  const handleMrEvent = opts.handleGitlabMrEventFn ?? handleGitlabMrEvent;
+  const pollInterval = opts.autoReviewPollIntervalSec ?? 20;
+
+  const allRows = dbAll("SELECT * FROM work_bindings ORDER BY id ASC");
+  const rows = allRows.filter((row: any) => {
+    const ar = readLoopState(bindingArtifactDir(row.id))?.auto_review ?? null;
+    const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+    const hasLiveMrv = root?.state === "live";
+    if (enabled) {
+      return row.status === "mr_open" || ar?.status === "running" || hasLiveMrv;
+    }
+    // 关闭开关后不新派发、不轮询 waiting；仍监督运行中/残留 mrv- 与待收口终态。
+    return ar?.status === "running" || hasLiveMrv
+      || (row.status === "mr_open" && ar != null && ar.status !== "waiting");
+  });
+
+  let activeCount = 0;
+  const activeRepos = new Set<string>();
+  for (const row of rows) {
+    if (Number(row.needs_human ?? 0) !== 0) continue;
+    const ar = readLoopState(bindingArtifactDir(row.id))?.auto_review;
+    if (ar?.status !== "running") continue;
+    const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+    if (root?.state === "live") {
+      activeCount++;
+      activeRepos.add(row.repo_name);
+    }
+  }
+
+  let progressed = false;
+  for (const row of rows) {
+    const dir = bindingArtifactDir(row.id);
+
+    if (!enabled) {
+      const existing = readLoopState(dir);
+      const ar = existing?.auto_review ?? null;
+      if (ar?.status === "running") {
+        if (await superviseRunningAutoReview({ row, dir, now, terminals, opts, getMr, getHuman, handleMrEvent })) {
+          progressed = true;
+        }
+        continue;
+      }
+      const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+      if (ar && ar.status !== "waiting") {
+        if (root?.state === "live") {
+          cleanupAutoReviewTerminals(row, terminals);
+          progressed = true;
+        }
+        if (ar.status === "changes_requested") {
+          // 关闭后不注入新返修，只回收残留审核终端。
+          continue;
+        }
+        if (await handleTerminalAutoReview({ row, dir, now, terminals, opts, maxRounds, handleMrEvent })) {
+          progressed = true;
+        }
+        continue;
+      }
+      if (root?.state === "live") {
+        cleanupAutoReviewTerminals(row, terminals);
+        progressed = true;
+      }
+      continue;
+    }
+
+    const state = ensureLoopStateForBinding(dir, row, {
+      reviewTemplate: REVIEW_TEMPLATE,
+      maxRounds: MAX_REVIEW_ROUNDS,
+      maxErrors: MAX_REVIEW_ERRORS,
+      reviewTimeoutSec: MAX_REVIEW_SECONDS,
+    });
+    let ar = state.auto_review ?? null;
+
+    if (ar?.status === "running") {
+      if (await superviseRunningAutoReview({ row, dir, now, terminals, opts, getMr, getHuman, handleMrEvent })) {
+        progressed = true;
+      }
+      continue;
+    }
+    if (ar && ar.status !== "waiting") {
+      if (await handleTerminalAutoReview({ row, dir, now, terminals, opts, maxRounds, handleMrEvent })) {
+        progressed = true;
+      }
+      continue;
+    }
+    if (row.status !== "mr_open") {
+      const root = autoReviewTerminal(terminals, ar, row.ident, row.id);
+      if (root?.state === "live") {
+        cleanupAutoReviewTerminals(row, terminals);
+        progressed = true;
+      }
+      continue;
+    }
+    if (Number(row.needs_human ?? 0) !== 0) {
+      if (ar?.status === "waiting") {
+        markAutoReviewAborted(dir, { reason: "binding_needs_human", now });
+        progressed = true;
+      }
+      continue;
+    }
+    if (pendingReviewNoteCount(row.id) > 0) continue;
+
+    ar = ensureAutoReviewReady(dir, {
+      sha: state.mr_fix?.commit_sha || state.delivery?.sha || "",
+      now,
+    });
+    if (ar.round >= maxRounds) {
+      if (escalateAutoReview({
+        row,
+        dir,
+        reason: "auto_review_max_rounds",
+        summary: ar.feedback || `独立审核已达 ${maxRounds} 轮上限`,
+        now,
+        terminals,
+        opts,
+      })) progressed = true;
+      continue;
+    }
+
+    // 延时等待期也按节流探测人工 merged/closed、新推送与人类评论，确保尽快让位。
+    if (now - ar.ready_at < delaySec) {
+      const lastPoll = AUTO_REVIEW_POLL_AT.get(row.id) ?? 0;
+      if (now - lastPoll >= pollInterval) {
+        AUTO_REVIEW_POLL_AT.set(row.id, now);
+        const live = await getMr({ projectId: Number(row.gitlab_project_id), mrIid: Number(row.mr_iid) });
+        if (live.ok) {
+          if (live.mr.state === "merged" || live.mr.state === "closed") {
+            await handleRemoteTerminalMr({ row, dir, state: live.mr.state, now, terminals, handleMrEvent });
+            progressed = true;
+            continue;
+          }
+          if (live.mr.sha && ar.head_sha && live.mr.sha !== ar.head_sha) {
+            ar = ensureAutoReviewReady(dir, { sha: live.mr.sha, now });
+            progressed = true;
+            continue;
+          }
+          const human = await getHuman({
+            projectId: Number(row.gitlab_project_id),
+            mrIid: Number(row.mr_iid),
+            since: ar.ready_at,
+          });
+          if (human.ok && (human.hasHumanNote || human.hasUnresolvedDiscussion)) {
+            markAutoReviewAborted(dir, {
+              reason: human.hasUnresolvedDiscussion ? "human_discussion" : "human_activity",
+              now,
+            });
+            cleanupAutoReviewTerminals(row, terminals);
+            progressed = true;
+            continue;
+          }
+          if (live.mr.hasConflicts) {
+            if (escalateAutoReview({
+              row,
+              dir,
+              reason: "mr_conflict",
+              summary: "MR 存在合并冲突，自动合并已转人工处理",
+              now,
+              terminals,
+              opts,
+            })) progressed = true;
+            continue;
+          }
+          const waitingCi = evaluateMergeReviewCiGate(live.mr);
+          if (waitingCi === "fail") {
+            if (escalateAutoReview({
+              row,
+              dir,
+              reason: "ci_failed",
+              summary: `MR CI 状态为 ${live.mr.headPipeline?.status ?? "unknown"}，自动合并已转人工处理`,
+              now,
+              terminals,
+              opts,
+            })) progressed = true;
+            continue;
+          }
+        }
+      }
+      continue;
+    }
+
+    const live = await getMr({ projectId: Number(row.gitlab_project_id), mrIid: Number(row.mr_iid) });
+    if (!live.ok) {
+      log(`[auto-review-gate] binding=${row.id} GitLab 暂不可查（${live.error}），下轮重试`);
+      continue;
+    }
+    if (live.mr.state === "merged" || live.mr.state === "closed") {
+      await handleRemoteTerminalMr({ row, dir, state: live.mr.state, now, terminals, handleMrEvent });
+      progressed = true;
+      continue;
+    }
+    if (live.mr.state !== "opened") continue;
+    if (live.mr.sha && ar.head_sha !== live.mr.sha) {
+      ensureAutoReviewReady(dir, { sha: live.mr.sha, now });
+      progressed = true;
+      continue;
+    }
+    if (live.mr.draft || live.mr.workInProgress) continue;
+    if (live.mr.hasConflicts) {
+      if (escalateAutoReview({
+        row,
+        dir,
+        reason: "mr_conflict",
+        summary: "MR 存在合并冲突，自动合并已转人工处理",
+        now,
+        terminals,
+        opts,
+      })) progressed = true;
+      continue;
+    }
+
+    const human = await getHuman({
+      projectId: Number(row.gitlab_project_id),
+      mrIid: Number(row.mr_iid),
+      since: ar.ready_at,
+    });
+    if (!human.ok) {
+      log(`[auto-review-gate] binding=${row.id} 人类活动暂不可查（${human.error}），下轮重试`);
+      continue;
+    }
+    if (human.hasHumanNote || human.hasUnresolvedDiscussion) {
+      markAutoReviewAborted(dir, {
+        reason: human.hasUnresolvedDiscussion ? "human_discussion" : "human_activity",
+        now,
+      });
+      cleanupAutoReviewTerminals(row, terminals);
+      progressed = true;
+      continue;
+    }
+
+    const ciGate = evaluateMergeReviewCiGate(live.mr);
+    if (ciGate === "fail") {
+      if (escalateAutoReview({
+        row,
+        dir,
+        reason: "ci_failed",
+        summary: `MR CI 状态为 ${live.mr.headPipeline?.status ?? "unknown"}，自动合并已转人工处理`,
+        now,
+        terminals,
+        opts,
+      })) progressed = true;
+      continue;
+    }
+    if (ciGate === "wait") continue;
+    if (ciGate === "none" && now - ar.ready_at < ciGraceSec) continue;
+
+    if (live.mr.sha && ar.reviewed_shas.includes(live.mr.sha)) {
+      const lastVerdict = ar.history.at(-1)?.verdict;
+      // 打回返修可能未改变 head SHA（如仅补充说明/重推同一提交），仍须按轮次复审。
+      if (lastVerdict !== "changes_requested") continue;
+    }
+    if (activeCount >= maxConcurrent || activeRepos.has(row.repo_name)) continue;
+    if (!fs.existsSync(row.worktree_path)) {
+      if (escalateAutoReview({
+        row,
+        dir,
+        reason: "auto_review_worktree_missing",
+        summary: `独立审核 worktree 不存在: ${row.worktree_path}`,
+        now,
+        terminals,
+        opts,
+      })) progressed = true;
+      continue;
+    }
+
+    const reviewName = makeMergeReviewName(row.ident, row.id);
+    const existing = buildSubtreeById(terminals, reviewName);
+    if (existing?.state === "live") {
+      recordAutoReviewDispatch(dir, {
+        sha: live.mr.sha,
+        round: ar.round + 1,
+        reviewerTerminalId: existing.address,
+        now,
+      });
+      activeCount++;
+      activeRepos.add(row.repo_name);
+      progressed = true;
+      continue;
+    }
+
+    const round = ar.round + 1;
+    const commentFile = `${dir}/merge-review-r${round}.md`;
+    const prompt =
+      `你是完全零信任的独立合并审核 Agent（合并者视角），不得读取或复用 review-worker 的报告、会话或结论。\n`
+      + `Work Item: ${row.ident} (Binding ID: ${row.id})\n`
+      + `GitLab Project ID: ${live.mr.projectId}，MR: !${live.mr.iid} ${live.mr.webUrl || row.mr_url || ""}\n`
+      + `分支: ${row.branch} -> ${row.trunk}，待审 head_sha: ${live.mr.sha}\n`
+      + `worktree: ${row.worktree_path}\n\n`
+      + `要求：\n`
+      + `1. 只读核对 git rev-parse HEAD === ${live.mr.sha} 且 git status --porcelain 为空；独立审查完整差异、配置、测试与安全风险。\n`
+      + `2. 不要修改代码、不要读取 review-worker 报告、不要直接调用 GitLab 写接口；所有写操作只能通过 herdr-ctl mr。\n`
+      + `3. 通过并合并：herdr-ctl mr merge --binding ${row.id} --sha ${live.mr.sha} --summary "<审核摘要>"\n`
+      + `4. 打回修改：先把意见写入 ${commentFile}，再执行 herdr-ctl mr request-changes --binding ${row.id} --sha ${live.mr.sha} --comment-file ${commentFile}\n`
+      + `5. 无法自动决策或高风险：herdr-ctl mr escalate --binding ${row.id} --sha ${live.mr.sha} --reason "<原因>"\n`
+      + `完成后结束当前对话轮次。`;
+    trustDirForAgents(row.worktree_path);
+    const spawned = hcRunBg({ name: reviewName, cwd: row.worktree_path, template, prompt });
+    if (!spawned.ok || spawned.firstMessageSent === false) {
+      if (spawned.address) hcKillAndRm(spawned.address);
+      hcKillAndRm(reviewName);
+      if (escalateAutoReview({
+        row,
+        dir,
+        reason: "auto_review_spawn_failed",
+        summary: `独立审核终端拉起失败: ${spawned.stderr || "first_message_not_sent"}`,
+        now,
+        terminals,
+        opts,
+      })) progressed = true;
+      continue;
+    }
+
+    const reviewerId = spawned.address || reviewName;
+    recordAutoReviewDispatch(dir, { sha: live.mr.sha, round, reviewerTerminalId: reviewerId, now });
+    activeCount++;
+    activeRepos.add(row.repo_name);
+    progressed = true;
+    log(`[auto-review-spawn] binding=${row.id} ${row.ident} R${round} 顶级终端 ${reviewerId} (${reviewName}) sha=${live.mr.sha}`);
+  }
+
+  return progressed;
+}
+
 export async function workerLoop(): Promise<void> {
   while (true) {
     let progressed = false;
     try {
       if (await reconcileWorkingBindings()) progressed = true;
+      if (await reconcileAutoMergeReview()) progressed = true;
       if (await reconcileAndDispatchMrOpen()) progressed = true;
       if (!progressed) progressed = await dispatchWorking();
     } catch (e) {
