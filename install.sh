@@ -56,6 +56,6 @@ cat <<'NEXT'
   2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
   3. sudo pmset -c sleep 0                       # 插电不休眠（防止漏 Webhook、中断模拟器）
   4. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist
-  5. tailscale funnel --bg http://127.0.0.1:8901/webhooks
-  6. 确认各 Agent 会话能完成所需的 Plane / GitLab 操作，并在 Plane、GitLab 后台绑定 Webhook
+  5. 确认 Plane / GitLab 服务器能访问本机 daemon 的地址，并在 Plane、GitLab 后台绑定 Webhook（详见 README「一、安装」）
+  6. 确认各 Agent 会话能完成所需的 Plane / GitLab 操作
 NEXT

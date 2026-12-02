@@ -4,6 +4,67 @@ import fs from "node:fs";
 import path from "node:path";
 import { runIsolated, withTempDir, writeExecutableScript } from "./_helpers.ts";
 
+test("patrolOnce：只扫描通过 PLANE_WEBHOOK_FILTER 的项目，未通过的不拉工单也不入队", () => {
+  withTempDir("herdr-patrol-filter-", (root) => {
+    const mockHc = writeExecutableScript(
+      root,
+      "mock-hc",
+      "#!/bin/sh\nif [ \"$1\" = ls ]; then echo '{\"terminals\":[]}'; fi\nexit 0\n",
+    );
+
+    const res = runIsolated(
+      `
+      import { initDb, dbAll } from "./src/db.ts";
+      import { patrolOnce } from "./src/patrol.ts";
+
+      initDb();
+      // 按 URL 路由 /projects/、/projects/<id>/states/、/issues/、/labels/
+      const requests = [];
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        requests.push(u);
+        const json = (body) => new Response(JSON.stringify(body), { status: 200 });
+        const parts = u.split("/");
+        const i = parts.indexOf("projects");
+        const pid = parts[i + 1], kind = parts[i + 2];
+        if (pid.startsWith("?")) {
+          return json({ results: [{ id: "proj-in" }, { id: "proj-out" }], next_page_results: false });
+        }
+        if (kind === "states") return json([{ id: "s1", group: "started" }]);
+        if (kind === "labels") return json({ results: [] });
+        return json({
+          results: [{
+            id: "wi-" + pid,
+            sequence_id: pid === "proj-in" ? 31 : 32,
+            state: "s1",
+            name: "巡检筛选",
+            labels: [{ name: "agent-ready" }, { name: "repo:grp/demo-app" }],
+          }],
+          next_page_results: false,
+        });
+      };
+
+      await patrolOnce();
+      const rows = dbAll("SELECT work_item_id FROM work_bindings ORDER BY id ASC");
+      const touched = requests.filter(u => u.includes("proj-out"));
+      console.log(JSON.stringify({ rows, touched }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        LOG_RAW_PAYLOAD: "0",
+        HC_BIN: mockHc,
+        PLANE_URL: "http://plane.test",
+        PLANE_WEBHOOK_FILTER: '{"projects":["proj-in"]}',
+        PLANE_WORKSPACES: JSON.stringify({ "team-a": { secret: "secret-a", api_key: "key-a" } }),
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    // proj-in 的工单补入队；proj-out 除了项目列表外没有任何请求（未拉状态、工单、标签）
+    assert.deepEqual(res.json(), { rows: [{ work_item_id: "wi-proj-in" }], touched: [] });
+  });
+});
+
 test("reapOrphanTerminals：保护活跃/排障/活父后代终端与非前缀终端，仅清理无主 finished 孤儿", () => {
   withTempDir("herdr-patrol-orphan-", (root) => {
     const callsLog = path.join(root, "hc.log");

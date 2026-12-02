@@ -79,6 +79,11 @@ export function runIsolated(
     if (v === undefined) delete env[k];
     else env[k] = v;
   }
+  // QUEUE_DB=":memory:" 时 config 的默认 ARTIFACTS_ROOT 会退化成相对路径 artifacts/，
+  // 而子进程以仓库根为 cwd，测试就会写进仓库目录；未显式指定时一律放到临时 HOME 下。
+  if (env.QUEUE_DB === ":memory:" && !("ARTIFACTS_ROOT" in envOverrides)) {
+    env.ARTIFACTS_ROOT = path.join(env.HOME ?? os.tmpdir(), "artifacts");
+  }
   try {
     const proc = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
       cwd: REPO_ROOT,

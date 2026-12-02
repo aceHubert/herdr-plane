@@ -2,7 +2,7 @@
 /**
  * main.ts — herdr_mac_daemon（Plane + GitLab + herdr-core 调度守护进程 · Bun 版）· 入口。
  *
- * 链路：Plane/GitLab Webhook --> 本进程(0.0.0.0:8901，经 Tailscale 直连/Funnel 暴露)
+ * 链路：Plane/GitLab Webhook --> 本进程(HOST:PORT，POST /webhooks/*)
  *      --> SQLite work_bindings 队列 --> 调度循环按并发池拉起 hc 终端执行 Agent
  *      --> MR 合并/关闭/评论/超时事件驱动清理与关单。
  *

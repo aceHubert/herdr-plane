@@ -178,6 +178,53 @@ test("config：PLANE_WORKSPACES JSON 解析与旧版单 workspace 回退优先�
   });
 });
 
+test("config：PLANE_WEBHOOK_FILTER 解析（留空、projects、非法 JSON、未知维度、类型错误）与 matchWebhookFilter", () => {
+  withTempDir("herdr-cfg-filter-", (home) => {
+    const script = `
+      import { PLANE_WEBHOOK_FILTER, matchWebhookFilter } from "./src/config.ts";
+      console.log(JSON.stringify({
+        filter: PLANE_WEBHOOK_FILTER,
+        checks: {
+          inList: matchWebhookFilter("proj-1"),
+          outList: matchWebhookFilter("proj-2"),
+          emptyId: matchWebhookFilter(""),
+        },
+      }));
+    `;
+    const run = (PLANE_WEBHOOK_FILTER?: string) => runIsolated(script, { HOME: home, PLANE_WEBHOOK_FILTER });
+
+    // 留空：不限制，任何 project（含空 id）都通过
+    const off = run();
+    assert.equal(off.exitCode, 0, off.stderr);
+    assert.deepEqual(off.json(), {
+      filter: { projects: [] },
+      checks: { inList: true, outList: true, emptyId: true },
+    });
+
+    // 配置 projects：去空白、丢空项；名单内通过，名单外与空 project id 不通过
+    const on = run('{"projects":[" proj-1 ",""]}');
+    assert.equal(on.exitCode, 0, on.stderr);
+    assert.deepEqual(on.json(), {
+      filter: { projects: ["proj-1"] },
+      checks: { inList: true, outList: false, emptyId: false },
+    });
+
+    // 配置错误在导入时抛错，避免筛选被静默忽略后处理了全部项目
+    const bad: [string, RegExp][] = [
+      ["{not-json", /SyntaxError|JSON/i],
+      ["[1,2]", /必须是 JSON 对象/],
+      ['{"labels":["agent-ready"]}', /不支持的筛选维度.*labels/],
+      ['{"projects":"proj-1"}', /projects 必须是字符串数组/],
+      ['{"projects":[1]}', /projects 必须是字符串数组/],
+    ];
+    for (const [value, pattern] of bad) {
+      const res = run(value);
+      assert.notEqual(res.exitCode, 0, `应拒绝：${value}`);
+      assert.match(res.stderr, pattern);
+    }
+  });
+});
+
 test("config：PLANE_WORKSPACES 为非法 JSON 时导入即抛出 SyntaxError", () => {
   withTempDir("herdr-cfg-badjson-", (home) => {
     const res = runIsolated(EXPORT_CONFIG_SCRIPT, {

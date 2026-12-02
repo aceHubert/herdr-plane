@@ -20,7 +20,7 @@ MR 收到 `@plane` 评论时自动唤醒原 worktree 继续修改。
 ```mermaid
 flowchart TD
     T["Plane 工单打上 agent-ready 标签<br/>（单条可用 repo:frontend/test-pr 覆盖仓库）"]
-    T -->|"① 投递 X-Plane-Signature"| W["Mac daemon :8901<br/>tailnet 100.97.233.86 → Bun.serve"]
+    T -->|"① 投递 X-Plane-Signature"| W["Mac daemon :8901<br/>POST /webhooks/plane → Bun.serve"]
     W --> P["② 解析<br/>labels UUID/对象 → 名称<br/>action 兼容 created/updated<br/>仓库：repo: 标签 &gt; 项目 description 首个 repo: 声明 &gt; 项目名"]
     P --> C{"本地已有仓库？<br/>① WORKSPACE_ROOT 平铺<br/>② SEARCH_ROOTS 递归搜索"}
     C -->|"都没有"| CL["GitLab API 搜 clone URL<br/>git clone → WORKSPACE_ROOT"]
@@ -115,7 +115,7 @@ flowchart LR
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | Web 控制台（只读实时面板，见下节） |
-| GET | `/healthz` | 健康检查（隧道链路验证：服务器 `curl 127.0.0.1:9110/healthz`） |
+| GET | `/healthz` | 健康检查（`curl http://127.0.0.1:8901/healthz` 返回 `ok`） |
 | GET | `/api/status` | 状态快照 JSON（绑定、计数、并发池；curl 排障可直接用） |
 | GET | `/api/events` | SSE：状态有变化时推送快照（15s 心跳；前端断流自动降级轮询） |
 | GET | `/api/log/:id` | 该绑定 hc 会话最近 200 行日志（去 ANSI 转义） |
@@ -125,7 +125,7 @@ flowchart LR
 
 ## Web 控制台（只读实时面板）
 
-守护进程同端口内置控制台：浏览器打开 `http://127.0.0.1:8901/`（tailnet 内用 Mac 的 100.x 地址）。
+守护进程同端口内置控制台：浏览器打开 `http://127.0.0.1:8901/`（其他机器用 Mac 的内网 IP）。
 
 - **实时刷新**：`/api/events` SSE 推送，内容有变化才推一帧（运行时长/倒计时由前端本地走秒）；
   SSE 断流 10s 后自动降级为 3s 轮询 `/api/status`，右上角指示灯区分 实时/轮询/离线。
@@ -137,9 +137,9 @@ flowchart LR
   运行中的任务每 5s 自动刷新并滚到底部。
 - **一键接管**：running 且会话存活的行有「复制 attach」按钮，点击复制
   `hc attach <会话>`（`blocked` 需人工的行同样用此命令进入处理），粘贴到终端即可接管；
-  经 tailnet 100.x 明文 http 访问时自动回退 `execCommand` 复制。
-- **只读无鉴权**：不含任何密钥，但会展示仓库/工单信息与 Agent 终端输出——仅限本机 / tailnet
-  私网访问，勿公网暴露；retry / clean 等写操作请用 `herdr-ctl`。
+  浏览器处于非安全上下文（明文 http 的非本机地址）时自动回退 `execCommand` 复制。
+- **只读无鉴权**：不含任何密钥，但会展示仓库/工单信息与 Agent 终端输出——仅限本机 / 内网
+  访问，勿公网暴露；retry / clean 等写操作请用 `herdr-ctl`。
 - 页面 `src/web/dashboard.html` 经 Bun text import 打进 bundle（部署仍是单文件），改动后重跑
   `./install.sh` 再 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon` 生效。
 
@@ -157,7 +157,6 @@ flowchart LR
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
 | `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent 通过 `HERDR_ENV_FILE` 指向它 |
 | `scripts/gen-launchd.ts` 生成 | `~/Library/LaunchAgents/com.herdr.mac-daemon.plist`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
-| `launchd/com.herdr.plane-tunnel.plist.disabled` | 需要服务器桥接链路时改名为 `.plist` 并 bootstrap（Plane webhook 直连 tailnet 时不需要） |
 
 `src/` 模块划分（依赖单向无环：基础设施 → 外部系统访问层 → 调度域 → HTTP 层 → `src/main.ts` 入口；`bin/` 只放 herdr-ctl CLI）：
 
@@ -182,7 +181,7 @@ src/notify.ts        多渠道消息发送                     src/mr-notify.ts 
 
 - **Bun**：本机已装（`bun 1.4.5`，位于 nvm node bin 下）。若换机/丢失：
   `curl -fsSL https://bun.sh/install | bash` 或 `npm i -g bun`
-- 已安装 hc（herdr-core）≥ 0.1.22、所选 Agent CLI 和 tailscale。
+- 已安装 hc（herdr-core）≥ 0.1.22 和所选 Agent CLI。
 
 ## 一、安装
 
@@ -195,8 +194,8 @@ launchctl bootout gui/$(id -u)/com.herdr.mac-daemon 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist   # plist 有改动时需重新 bootstrap
 ```
 
-> 本机 `.env` 的 `HOST=0.0.0.0` 不可删：Plane webhook 直连 `http://100.97.233.86:8901`（tailnet IP），
-> 只绑回环会拒收（症状：Plane webhook_logs 投递 500）。改端口需同步隧道 plist、Funnel 与 Plane/GitLab 后台的 Webhook 地址。
+> Webhook 来自其他机器，`.env` 的 `HOST` 不能保持默认的 `127.0.0.1`，改为 `0.0.0.0` 或 Mac 的内网 IP，
+> 否则拒收（症状：Plane webhook_logs 投递失败）。改端口需同步 Plane/GitLab 后台的 Webhook 地址。
 
 然后手动完成：
 
@@ -205,12 +204,9 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.pli
 3. **启动**：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist`
    验证：`launchctl print gui/$(id -u)/com.herdr.mac-daemon | grep state` 为 running，
    `tail -f ~/Library/Logs/herdr-mac-daemon.log` 出现 `[ready]`。
-4. **暴露 Webhook 入口**：
-   ```bash
-   launchctl load -w ~/Library/LaunchAgents/com.herdr.plane-tunnel.plist
-   # 验证：服务器上 curl http://127.0.0.1:9110/healthz 应返回 ok（经 nginx :8910 同理）
-   curl https://<你的Mac节点域名>.ts.net/webhooks/healthz   # 返回 ok 即链路通
-   ```
+4. **Webhook 入口**：Plane 与 GitLab 的服务器都要能访问 daemon 的 `HOST:PORT`，后台填写的地址形如
+   `http://<Mac 地址>:8901/webhooks/...`（下文记作 `<daemon 入口>`）。Mac 不在公网时如何让它可达
+   属于部署环境问题，不在本文范围。
 
 ## 二、Workspace 配置（单/多）
 
@@ -235,10 +231,32 @@ PLANE_WORKSPACES='{"team-a":{"secret":"plane_wh_a","api_key":"plane_api_a","id":
 
 - `PLANE_URL` 全局共用（所有 workspace 必须在同一 Plane 实例上）。
 - 每个 workspace 在 Plane 后台各建一条 Webhook（各自的 Secret key 填进对应项）。
-- Payload URL 两种填法都行：
-  - **推荐**：`https://<Mac节点>.ts.net/webhooks/plane/workspaces/<slug或uuid>`（精确匹配密钥）
-  - 或全部填裸 `https://<Mac节点>.ts.net/webhooks/plane`（daemon 按密钥自动识别归属）
+- Payload URL 两种填法都行（`<daemon 入口>` 即「一、安装」第 4 步的地址）：
+  - **推荐**：`<daemon 入口>/webhooks/plane/workspaces/<slug或uuid>`（精确匹配密钥）
+  - 或全部填裸 `<daemon 入口>/webhooks/plane`（daemon 按密钥自动识别归属）
 - 绑定表会记录每条 Work Item 的 workspace，关单时自动用对应 workspace 的 API Key。
+
+### Webhook 筛选（可选）
+
+社区版 Plane 的 Webhook 只能建在 workspace 级且没有筛选，workspace 内所有项目的事件都会投递。
+`PLANE_WEBHOOK_FILTER` 把云版 Webhook 的 Filters 搬到 daemon 本地：JSON 对象，维度之间 AND、维度内多值 OR，
+不写的维度不限制。配置后 Webhook 收到未通过筛选的工单直接忽略（不再查询标签），兜底巡检也只扫通过筛选的项目。
+
+```bash
+# 只处理这两个项目的工单（值为项目 UUID）
+PLANE_WEBHOOK_FILTER='{"projects":["<项目UUID>","<项目UUID>"]}'
+```
+
+目前支持 `projects` 一个维度，写其他维度 daemon 启动时会报错。`TARGET_LABEL` 仍是派单的触发条件，筛选只在其基础上
+进一步收窄。
+
+项目 UUID 即项目页地址 `/projects/<uuid>/` 中间那段，也可以用 API 列出：
+
+```bash
+curl -s -H "X-API-Key: $PLANE_API_KEY" \
+  "$PLANE_URL/api/v1/workspaces/$PLANE_WORKSPACE/projects/?per_page=100" \
+  | python3 -c 'import json,sys; [print(p["id"], p["name"]) for p in json.load(sys.stdin)["results"]]'
+```
 
 ## 三、Agent 启动配置
 
@@ -258,10 +276,13 @@ PLANE_WORKSPACES='{"team-a":{"secret":"plane_wh_a","api_key":"plane_api_a","id":
 1. **API Token**：每个 workspace 的 Workspace Settings → API tokens 各生成一个，
    填入 `PLANE_WORKSPACES` 对应项（或单 workspace 的 `PLANE_API_KEY`）。
 2. **Webhook**：每个 workspace 的 Workspace Settings → Webhooks → Add webhook：
-   - URL：`https://<Mac节点>.ts.net/webhooks/plane/workspaces/<slug或uuid>`
+   - URL：`<daemon 入口>/webhooks/plane/workspaces/<slug或uuid>`
      （多 workspace 必须用带 key 的路径或各配裸路径；单 workspace 两种都行）
+   - daemon 地址是私网 IP 时，Plane 的 SSRF 防护会拦截投递，需按 IP 放行
+     （见 `server-deploy/plane-override.env.example`）
    - Events 勾选 **Work items**（创建与更新）
-   - 建议顺手加内置过滤 **Label = agent-ready**，减少无效推送
+   - 社区版没有按项目或标签的筛选，workspace 内所有工单事件都会投递；只处理部分项目时配置
+     `PLANE_WEBHOOK_FILTER`（见「二、Workspace 配置」）
    - Secret key（`plane_wh_...`）填回 `.env` 并 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon`
 3. **命名约定**：仓库解析优先级为 `repo:xxx` 标签（单条覆盖）→ 项目 description 中首个
    `repo:group/name` 声明（项目级默认，推荐写在这里，新单只打 agent-ready）→ Plane Project 名。
@@ -275,7 +296,7 @@ PLANE_WORKSPACES='{"team-a":{"secret":"plane_wh_a","api_key":"plane_api_a","id":
    且私钥已入 Keychain（`ssh-add --apple-use-keychain ~/.ssh/id_ed25519`）——
    launchd 后台 clone 无人点确认。
 3. **Webhook**：群组（推荐）或各仓库 Settings → Webhooks：
-   - URL：`https://<Mac节点>.ts.net/webhooks/gitlab`
+   - URL：`<daemon 入口>/webhooks/gitlab`
    - Secret token：`openssl rand -hex 20` 生成，填入 `.env` 的 `GITLAB_WEBHOOK_TOKEN`
    - Trigger 勾选 **Merge request events** 与 **Comments**
    - 若私有化 GitLab 需回调内网地址，管理员在 Admin → Settings → Network →
@@ -328,7 +349,7 @@ PLANE_WORKSPACES='{"team-a":{"secret":"plane_wh_a","api_key":"plane_api_a","id":
 | `FEISHU_WEBHOOK`、`DINGDING_WEBHOOK`、`WEIXIN_WEBHOOK`、`TELEGRAM_*`、`EMAIL_*`、`PUSHPLUS_TOKEN`、`SERVERPUSHKEY` | 空 | 通知渠道凭据；配置了哪个就向哪个发送工单与 MR 状态通知，可多选，见 [通知说明](docs/notify.md) |
 | `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed` | 启用的通知事件，另可选 `merged`、`closed` |
 | `EXTRA_PATH` | 空 | 生成 plist 时追加到 `PATH` 最前面的目录，冒号分隔 |
-| `PORT` | 8901 | 本地监听端口（改端口需同步隧道 plist 的 -R 转发目标与 Plane/GitLab 后台的 Webhook 地址） |
+| `PORT` | 8901 | 本地监听端口（改端口需同步 Plane/GitLab 后台的 Webhook 地址） |
 
 ## 八、已知限制与后续增强
 

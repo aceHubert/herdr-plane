@@ -1,10 +1,17 @@
 /** 兜底巡检（webhook 掉线补漏 + 超时对账兜底 + finished 孤儿终端回收）：
- * 1. 扫描所有 workspace：带 agent-ready 且从未有过绑定（任何状态）的工单补入队。
+ * 1. 扫描所有 workspace 中通过 PLANE_WEBHOOK_FILTER 的项目：带 agent-ready 且从未有过绑定（任何状态）的工单补入队。
  * 2. 兜底判定超时 working 绑定：先核对 GitLab MR，确认未交付再归档日志并停进程保留现场。
  * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc- 的非受保护孤儿终端，按 address hc rm。
  *    （活跃绑定以及 failed/timeout 且 needs_human=1 的排障终端受保护不被自动删记录。） */
 import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, saveBindingResumeSnapshot } from "./cleanup";
-import { HC, MAX_WORKING_SECONDS, TARGET_LABEL, WORKER_IDLE_TIMEOUT_SECONDS, WORKSPACES } from "./config";
+import {
+  HC,
+  MAX_WORKING_SECONDS,
+  TARGET_LABEL,
+  WORKER_IDLE_TIMEOUT_SECONDS,
+  WORKSPACES,
+  matchWebhookFilter,
+} from "./config";
 import { ACTIVE_STATUSES, dbAll, dbGet, dbRun } from "./db";
 import { enqueueWorkBinding } from "./enqueue";
 import { findDeliveredMr } from "./gitlab";
@@ -311,9 +318,10 @@ export async function patrolOnce(): Promise<void> {
       if (!cfg) continue;
       const projects = await planeListAll(cfg, `/api/v1/workspaces/${cfg.slug}/projects/`);
       for (const pj of projects) {
-        const projectId = pj?.id;
-        if (!projectId) continue;
-        const stateGroups = await planeStateGroupMap(wsKey, projectId);
+          const projectId = pj?.id;
+          if (!projectId) continue;
+          if (!matchWebhookFilter(projectId)) continue; // 未通过筛选的项目不拉状态与工单列表
+          const stateGroups = await planeStateGroupMap(wsKey, projectId);
         const items = await planeListAll(cfg, `/api/v1/workspaces/${cfg.slug}/projects/${projectId}/issues/`);
         for (const it of items) {
           if (!it?.id) continue;

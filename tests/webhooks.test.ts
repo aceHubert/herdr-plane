@@ -115,6 +115,78 @@ test("handlePlane：HMAC-SHA256 验签（全局遍历、slug/UUID 路径精确�
   ]);
 });
 
+test("handlePlane：PLANE_WEBHOOK_FILTER——未通过筛选的工单不入队且不查询标签，通过的跨 workspace 正常入队", () => {
+  const res = runIsolated(
+    `
+    import { createHmac } from "node:crypto";
+    import { initDb, dbAll } from "./src/db.ts";
+    import { handlePlane } from "./src/webhooks.ts";
+
+    initDb();
+    const requests = [];
+    globalThis.fetch = async (url) => {
+      requests.push(String(url));
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    };
+    const sign = (secret, body) => createHmac("sha256", secret).update(body).digest("hex");
+    const send = async (secret, key, project, id, seq) => {
+      const body = JSON.stringify({
+        event: "workitem.created",
+        data: {
+          id,
+          sequence_id: seq,
+          project,
+          name: "筛选测试",
+          state: { group: "unstarted" },
+          labels: [{ name: "agent-ready" }, { name: "repo:grp/demo-app" }],
+        },
+      });
+      const req = new Request("http://127.0.0.1/webhooks/plane", {
+        method: "POST",
+        headers: { "x-plane-signature": sign(secret, body) },
+        body,
+      });
+      return (await handlePlane(req, key)).status;
+    };
+
+    const statuses = {
+      inList: await send("secret-a", "team-a", "proj-1", "wi-a", 21),
+      outList: await send("secret-a", "team-a", "proj-2", "wi-out", 22),
+      noProject: await send("secret-a", "team-a", "", "wi-none", 23),
+      otherWsInList: await send("secret-b", "team-b", "proj-1", "wi-b", 24),
+    };
+
+    // 等待微任务执行完毕
+    await new Promise(r => setTimeout(r, 30));
+    const rows = dbAll("SELECT work_item_id, plane_workspace FROM work_bindings ORDER BY id ASC");
+    const labelQueries = requests
+      .filter(u => u.includes("/labels/"))
+      .map(u => u.slice(u.indexOf("/projects/") + "/projects/".length, u.indexOf("/labels/")));
+    console.log(JSON.stringify({ statuses, rows, labelQueries: [...new Set(labelQueries)] }));
+    `,
+    {
+      QUEUE_DB: ":memory:",
+      LOG_RAW_PAYLOAD: "0",
+      PLANE_URL: "http://plane.test",
+      PLANE_WEBHOOK_FILTER: '{"projects":["proj-1"]}',
+      PLANE_WORKSPACES: JSON.stringify({
+        "team-a": { secret: "secret-a", api_key: "key-a" },
+        "team-b": { secret: "secret-b", api_key: "key-b" },
+      }),
+    },
+  );
+  assert.equal(res.exitCode, 0, res.stderr);
+  const d = res.json();
+  assert.deepEqual(d.statuses, { inList: 200, outList: 200, noProject: 200, otherWsInList: 200 });
+  // 筛选对所有 workspace 生效：两个 workspace 的 proj-1 工单都入队，proj-2 与无 project 的被丢弃
+  assert.deepEqual(d.rows, [
+    { work_item_id: "wi-a", plane_workspace: "team-a" },
+    { work_item_id: "wi-b", plane_workspace: "team-b" },
+  ]);
+  // 未通过筛选的工单没有触发标签查询
+  assert.deepEqual(d.labelQueries, ["proj-1"]);
+});
+
 test("handleGitlab：x-gitlab-token 常数时间验签（正确、错误、缺失与未配置拒绝）", () => {
   const mkScript = `
     import { handleGitlab } from "./src/webhooks.ts";

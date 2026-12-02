@@ -7,6 +7,8 @@ __pycache__/
 *.log
 node_modules/
 .DS_Store
+# 工单 artifacts 目录（生产在 ~/.local/share/herdr-queue/ 下，仓库内只可能是测试遗留）
+artifacts/
 
 # bun run build 产物
 dist/

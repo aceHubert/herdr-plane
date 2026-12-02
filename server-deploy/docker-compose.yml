@@ -121,8 +121,6 @@ services:
       APP_PROTOCOL: http
       # [local patch] 让 WEB_URL/APP_DOMAIN/CORS 带上 :8900（见挂载的 start.sh），登录跳转不再去 80
       WEB_PORT: "8900"
-      # [local patch] webhook 走 SSH 隧道（127.0.0.1:9100），放行回环投递（绕过 SSRF 私网拦截）
-      WEBHOOK_ALLOWED_IPS: "127.0.0.1/32"
       DATABASE_URL: postgresql://plane:${POSTGRES_PASSWORD}@db:5432/plane
       REDIS_URL: redis://redis:6379
       AMQP_URL: amqp://plane:${RABBITMQ_PASSWORD}@rabbitmq:5672

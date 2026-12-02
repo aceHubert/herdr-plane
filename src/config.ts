@@ -28,6 +28,38 @@ export const SEARCH_MAX_DEPTH = intEnv("SEARCH_MAX_DEPTH", 3);
 export const PLANE_URL = (env.PLANE_URL ?? "").replace(/\/+$/, "");
 export const TARGET_LABEL = env.TARGET_LABEL ?? "agent-ready";
 
+/**
+ * Plane Webhook 本地筛选（对标云版 Webhook 的 Filters；社区版只能 workspace 级全量投递）：
+ * JSON 对象，维度之间 AND、维度内多值 OR，不写的维度不限制。配置后 Webhook 与兜底巡检都只处理通过筛选的工单。
+ * 目前支持 projects（项目 UUID 数组）；写了不支持的维度会在启动时抛错，避免误以为已生效。
+ */
+export type WebhookFilter = { projects: string[] };
+
+function loadWebhookFilter(): WebhookFilter {
+  const raw = (env.PLANE_WEBHOOK_FILTER ?? "").trim();
+  if (!raw) return { projects: [] };
+  const obj = JSON.parse(raw);
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    throw new Error('PLANE_WEBHOOK_FILTER 必须是 JSON 对象，例如 {"projects":["<项目UUID>"]}');
+  }
+  const unknown = Object.keys(obj).filter(k => k !== "projects");
+  if (unknown.length) {
+    throw new Error(`PLANE_WEBHOOK_FILTER 不支持的筛选维度：${unknown.join(", ")}（目前支持 projects）`);
+  }
+  const projects = obj.projects ?? [];
+  if (!Array.isArray(projects) || projects.some((s: unknown) => typeof s !== "string")) {
+    throw new Error("PLANE_WEBHOOK_FILTER 的 projects 必须是字符串数组");
+  }
+  return { projects: projects.map((s: string) => s.trim()).filter(Boolean) };
+}
+export const PLANE_WEBHOOK_FILTER = loadWebhookFilter();
+
+/** 工单所属项目是否通过筛选的 projects 维度（空 project id 不通过）；未配置该维度则全部通过。 */
+export function matchWebhookFilter(projectId: string): boolean {
+  const projects = PLANE_WEBHOOK_FILTER.projects;
+  return !projects.length || projects.includes(projectId);
+}
+
 export const GITLAB_URL = (env.GITLAB_URL ?? "").replace(/\/+$/, "");
 export const GITLAB_TOKEN = env.GITLAB_TOKEN ?? "";            // PAT：clone URL 搜索用
 export const GITLAB_WEBHOOK_TOKEN = env.GITLAB_WEBHOOK_TOKEN ?? "";

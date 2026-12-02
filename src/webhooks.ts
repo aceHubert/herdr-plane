@@ -1,8 +1,15 @@
 /** Webhook HTTP 层（Bun.serve 原生路由的 Handler）：
- * Plane 验签（HMAC-SHA256，多 workspace 逐一尝试或按路径精确匹配）→ processPlane；
+ * Plane 验签（HMAC-SHA256，多 workspace 逐一尝试或按路径精确匹配）→ processPlane（本地筛选 + 标签触发）；
  * GitLab 验 token → MR / Note 事件处理。均先回 200 再在微任务中处理（Plane/GitLab 要求快速响应）。 */
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { GITLAB_WEBHOOK_TOKEN, LOG_RAW_PAYLOAD, TARGET_LABEL, WORKSPACES, type WsCfg } from "./config";
+import {
+  GITLAB_WEBHOOK_TOKEN,
+  LOG_RAW_PAYLOAD,
+  TARGET_LABEL,
+  WORKSPACES,
+  matchWebhookFilter,
+  type WsCfg,
+} from "./config";
 import { enqueueWorkBinding } from "./enqueue";
 import { handleGitlabMrEvent, handleGitlabNoteEvent } from "./gitlab";
 import { log } from "./log";
@@ -70,6 +77,11 @@ async function processPlane(body: any, wsKey: string): Promise<void> {
   if (data?.state?.group === "completed") return;
 
   const projectId = data.project ?? data.project_id ?? "";
+  // 本地筛选：未通过的工单直接丢弃，不再查询标签（省一次 Plane API 调用）
+  if (!matchWebhookFilter(projectId)) {
+    if (LOG_RAW_PAYLOAD) log(`[plane-skip] ws=${wsKey} project=${projectId || "(空)"} 未通过 PLANE_WEBHOOK_FILTER`);
+    return;
+  }
   const labelNames = await normalizeLabelNames(wsKey, projectId, data.labels ?? []);
   if (!labelNames.has(TARGET_LABEL)) return;
   const isCreated = event === "workitem.created" || ["create", "created"].includes(action);

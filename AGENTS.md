@@ -5,7 +5,7 @@
 `plane-herdr` 是运行在 macOS 上的 Bun 守护进程。`src/main.ts` 注册 HTTP 路由，`src/webhooks.ts` 接收 Plane 和 GitLab 事件，`src/db.ts` 保存 SQLite 队列，`src/orchestrator.ts` 调度 herdr-core 会话。
 
 - 修改管理命令时查看 `bin/herdr-ctl.ts`。控制台页面和只读 API 位于 `src/web/`，其中 `dashboard.html` 随守护进程打包。
-- 开发与评审 Agent 的 Herdr 模板位于 `templates/herdr/`。运行配置写在 Git 忽略的 `.env`（注释见 `.env.example`），LaunchAgent plist 由 `scripts/gen-launchd.ts` 生成，`launchd/` 只保留隧道示例，服务端部署文件位于 `server-deploy/`，MCP 配置示例位于 `mcp/`。
+- 开发与评审 Agent 的 Herdr 模板位于 `templates/herdr/`。运行配置写在 Git 忽略的 `.env`（注释见 `.env.example`），LaunchAgent plist 由 `scripts/gen-launchd.ts` 生成，服务端部署文件位于 `server-deploy/`，MCP 配置示例位于 `mcp/`。
 
 ## 本地开发与构建
 
