@@ -1,0 +1,95 @@
+server-deploy/plane-override.env.example
+  s_00f24006c3fadc::t_3cfe89c69527a1 8
+  s_00f24006c3fadc::t_33cc21c8436940 5-7
+src/main.ts
+  s_00f24006c3fadc::t_65b9179e8fa00c 5
+src/webhooks.ts
+  s_3b4991e52ca642::t_172fb1b74f332c 80-82
+  s_3b4991e52ca642::t_291ffe93f6a781 83-84
+  s_3b4991e52ca642::t_21acde3cfd5d66 5-9,11-12
+  s_3b4991e52ca642::t_dfc4cb13833f79 10
+  s_3b4991e52ca642::t_4c4be8c6a421ab 2
+tests/webhooks.test.ts
+  s_3b4991e52ca642::t_90ff3d1ea92cda 119-138,140-152,154-155,157-164,166-170,172,174-179,182,184-185,188-189
+  s_3b4991e52ca642::t_71b2a60f7aaa37 139
+  s_3b4991e52ca642::t_69f1103c52e4b4 118
+  s_3b4991e52ca642::t_4a8b7d5acc9b14 153,156,165,171,173,180-181,183,186-187
+install.sh
+  s_00f24006c3fadc::t_dbaf699f73f414 59
+  s_00f24006c3fadc::t_6187e0bb7148c0 60
+README.md
+  s_00f24006c3fadc::t_8a33d6c65420c1 184
+  s_3b4991e52ca642::t_a87a75299e12c3 239,241-243,245-251
+  s_00f24006c3fadc::t_93fb874349a306 23
+  s_00f24006c3fadc::t_0bd709e95176f7 118
+  s_00f24006c3fadc::t_4c50c16d413d22 207-209
+  s_3b4991e52ca642::t_d5e5440f7a2533 240,244,252-260
+  s_3b4991e52ca642::t_eab800cb7583b5 284
+  s_00f24006c3fadc::t_fd054fb5d1c80a 197-198
+  s_00f24006c3fadc::t_69e62b24d6e722 234-236
+  s_00f24006c3fadc::t_1a30f12033c8b0 352
+  s_00f24006c3fadc::t_be9e16ff2612ea 282
+  s_00f24006c3fadc::t_5e5d2c13be18ee 299
+  s_00f24006c3fadc::t_650160fe38c0fe 279,281
+  s_00f24006c3fadc::t_66478bad445bb2 140-142
+  s_3b4991e52ca642::t_5f38f1273225bb 285
+  s_00f24006c3fadc::t_1414e5ccde19e3 128
+src/config.ts
+  s_3b4991e52ca642::t_07268a737dfa3c 31-62
+.env.example
+  s_00f24006c3fadc::t_ba650beea20871 18,20
+  s_3b4991e52ca642::t_1dbf2f134652d7 38-43
+tests/config.test.ts
+  s_3b4991e52ca642::t_c3c9db92eb97ec 181-184,186-191,193-209,211-224
+  s_3b4991e52ca642::t_04c81fa162ce9b 185,192,210
+  s_3b4991e52ca642::t_31e6c6de73f6a3 225-227
+src/patrol.ts
+  s_3b4991e52ca642::t_592e791f600557 7-12,14
+  s_3b4991e52ca642::t_31285d7a839099 321-322,324
+  s_3b4991e52ca642::t_3f016a8519f856 323
+  s_3b4991e52ca642::t_f3096dae2d2af1 13
+  s_3b4991e52ca642::t_704fd3dd032f5c 2
+AGENTS.md
+  s_00f24006c3fadc::t_e71be12d075a26 8
+tests/patrol.test.ts
+  s_3b4991e52ca642::t_d0fc659bb78d46 7-67
+docs/histories/2026-12/20261202-1504-untrack-artifacts-isolate-tests.md
+  s_00f24006c3fadc::t_6cab9222695ce1 1-46
+docs/histories/2026-12/20261201-2123-remove-webhook-tunnel-docs.md
+  s_00f24006c3fadc::t_f18ef6efe89581 1-53
+tests/_helpers.ts
+  s_00f24006c3fadc::t_6f1320413741a5 82-86
+.gitignore
+  s_00f24006c3fadc::t_841300152b208e 10-11
+docs/histories/2026-12/20261202-1456-webhook-filter.md
+  s_3b4991e52ca642::t_64c18d7a537512 1-60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7b9969c5113b268e1d554f078fb78bad8ad3c9d1",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_00f24006c3fadc": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_66f375a5-2e33-4973-90fa-b9881865b6b5",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_3b4991e52ca642": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_f46302af-6bf1-4a4c-9382-17a7079ea7bf",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
