@@ -1,0 +1,22 @@
+docs/histories/2026-12/20261203-2004-test-server-plane-config.md
+  h_8158b585b672a3 1-50
+server-deploy/Caddyfile
+  h_8158b585b672a3 1-53
+server-deploy/docker-compose.yml
+  h_8158b585b672a3 114-116,141-142
+server-deploy/nginx-plane.conf
+  h_8158b585b672a3 13
+server-deploy/plane-override.env.example
+  h_8158b585b672a3 1-2,5-12,14-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea0162942a339813e986ff05ead54bb82888ebad",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
