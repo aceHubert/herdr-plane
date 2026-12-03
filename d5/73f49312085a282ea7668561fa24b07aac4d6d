@@ -1,0 +1,16 @@
+docs/exec-plans/completed/mr-feishu-notification.md
+  h_8158b585b672a3 175,180-183
+docs/notify.md
+  h_8158b585b672a3 39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d573f49312085a282ea7668561fa24b07aac4d6d",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
