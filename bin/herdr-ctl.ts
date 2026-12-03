@@ -14,7 +14,7 @@
  *   herdr-ctl review batch-scope|select-reviewer|request|start-timer|timer-worker|verify|start-fix|record-commit|record-error|replace-attempt|cleanup-reviewer|prepare-delivery|record-delivered|finish-mr-fix|fail-mr-fix|inspect ...
  *
  * 独立合并审核写出口（供 merge-reviewer 调用，写前复核 DB/GitLab/人类活动）:
- *   herdr-ctl mr merge|request-changes|escalate ...
+ *   herdr-ctl mr create|merge|request-changes|escalate ...
  */
 import { Database } from "bun:sqlite";
 import os from "node:os";
@@ -24,11 +24,13 @@ import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts } f
 import { ARTIFACTS_ROOT, HC } from "../src/config";
 import { hcLsAll } from "../src/hc";
 import {
+  createMergeRequest,
   createMergeReviewNote,
   evaluateMergeReviewCiGate,
   getMergeRequestHumanActivity,
   getMergeRequestReviewState,
   mergeMergeRequest,
+  resolveGitlabProjectId,
 } from "../src/gitlab";
 import {
   bindingArtifactDir,
@@ -526,7 +528,100 @@ async function preflightMrWrite(db: Database, bindingId: number, sha: string, su
   };
 }
 
-/** herdr-ctl mr merge|request-changes|escalate 的可测试实现。 */
+/** 创建交付 MR 的 CLI 实现，项目 ID 优先读取绑定，缺失时根据仓库 remote 查询。 */
+async function executeMrCreateCommand(
+  flags: Record<string, string | boolean>,
+): Promise<MrCommandResult> {
+  const bindingId = requireInt(flags, "binding");
+  const title = requireStr(flags, "title");
+  const descriptionFile = requireStr(flags, "description-file");
+  let description: string;
+  try {
+    description = fs.readFileSync(descriptionFile, "utf8").trim();
+  } catch (e) {
+    return {
+      exitCode: 1,
+      payload: {
+        ok: false,
+        error: `读取 --description-file 失败: ${e instanceof Error ? e.message : String(e)}`,
+      },
+    };
+  }
+  if (!description) {
+    return { exitCode: 2, payload: { ok: false, error: "--description-file 内容为空" } };
+  }
+
+  const db = openDb();
+  try {
+    const row = getBinding(db, bindingId);
+    if (!row) {
+      return { exitCode: 1, payload: { ok: false, error: `未找到绑定 ID: ${bindingId}` } };
+    }
+    if (row.mr_iid) {
+      return {
+        exitCode: 0,
+        payload: {
+          ok: true,
+          action: "already_recorded",
+          binding: bindingId,
+          iid: Number(row.mr_iid),
+          mr: Number(row.mr_iid),
+          mrUrl: String(row.mr_url ?? ""),
+          projectId: Number(row.gitlab_project_id ?? 0),
+        },
+      };
+    }
+
+    const repoDir = String(row.repo_dir ?? "").trim();
+    const repoName = String(row.repo_name ?? "").trim();
+    const sourceBranch = String(row.branch ?? "").trim();
+    const targetBranch = String(row.trunk ?? "").trim();
+    if (!repoName || !sourceBranch || !targetBranch) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, error: "绑定缺少 repo_name、branch 或 trunk" },
+      };
+    }
+
+    const projectId = Number(row.gitlab_project_id ?? 0)
+      || await resolveGitlabProjectId(repoDir, repoName);
+    if (!projectId) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, error: `无法解析 GitLab 项目 ID: ${repoName}` },
+      };
+    }
+    const created = await createMergeRequest({
+      projectId,
+      sourceBranch,
+      targetBranch,
+      title,
+      description,
+    });
+    if (!created.ok) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, error: `创建 GitLab MR 失败: ${created.error}`, status: created.status },
+      };
+    }
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        action: "created",
+        binding: bindingId,
+        iid: created.iid,
+        mr: created.iid,
+        mrUrl: created.webUrl,
+        projectId: created.projectId,
+      },
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** herdr-ctl mr create|merge|request-changes|escalate 的可测试实现。 */
 export async function executeMrCommand(args: string[]): Promise<MrCommandResult> {
   const [sub, ...rest] = args;
   const f = parseFlags(rest);
@@ -536,6 +631,7 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
       payload: {
         ok: true,
         usage: [
+          "herdr-ctl mr create --binding <id> --title <text> --description-file <path>",
           "herdr-ctl mr merge --binding <id> --sha <sha> --summary <text>",
           "herdr-ctl mr request-changes --binding <id> --sha <sha> --comment-file <path>",
           "herdr-ctl mr escalate --binding <id> --sha <sha> --reason <text>",
@@ -543,6 +639,7 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
       },
     };
   }
+  if (sub === "create") return executeMrCreateCommand(f);
   if (!["merge", "request-changes", "escalate"].includes(sub)) {
     return { exitCode: 2, payload: { ok: false, error: `未知 mr 子命令: ${sub}` } };
   }
@@ -891,7 +988,7 @@ function readmeText(): string {
   retry <id>      归档日志并清理旧现场（会话树/worktree/分支/模拟器）后重新入队
   clean <id>      放弃该任务：归档日志并清理后标为 closed
   review <subcmd> 验收协议 CLI（零 SQLite 读写，供 plane-worker 调用）
-  mr <subcmd>     独立合并审核写出口：merge / request-changes / escalate`;
+  mr <subcmd>     GitLab MR 写出口：create / merge / request-changes / escalate`;
 }
 
 if (import.meta.main) main();

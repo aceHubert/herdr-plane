@@ -61,8 +61,8 @@ export function matchWebhookFilter(projectId: string): boolean {
 }
 
 export const GITLAB_URL = (env.GITLAB_URL ?? "").replace(/\/+$/, "");
-export const GITLAB_TOKEN = env.GITLAB_TOKEN ?? "";            // PAT：clone URL 搜索用
-export const GITLAB_MERGE_TOKEN = env.GITLAB_MERGE_TOKEN ?? ""; // 独立审核/合并 PAT；为空时回退 GITLAB_TOKEN
+export const GITLAB_TOKEN = env.GITLAB_TOKEN ?? "";            // 开发角色 PAT（需 api）：clone URL 搜索、项目查询、创建 MR 与 MR 对账
+export const GITLAB_MERGE_TOKEN = env.GITLAB_MERGE_TOKEN ?? ""; // 审核角色 PAT：独立审核查询、评论与合并；单角色留空回退 GITLAB_TOKEN
 export const GITLAB_WEBHOOK_TOKEN = env.GITLAB_WEBHOOK_TOKEN ?? "";
 export const GITLAB_GROUP = env.GITLAB_GROUP ?? "";             // 可选：固定群组则免搜索直接拼 SSH 地址
 

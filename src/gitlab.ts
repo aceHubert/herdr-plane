@@ -355,7 +355,7 @@ export async function findGitlabCloneUrl(repoName: string): Promise<string | nul
   return null;
 }
 
-/** 独立审核/合并 Token：优先 GITLAB_MERGE_TOKEN，缺省回退 GITLAB_TOKEN。 */
+/** 审核角色 Token：优先 GITLAB_MERGE_TOKEN；单角色部署未配置时回退 GITLAB_TOKEN。 */
 export function resolveMergeGitlabToken(): string {
   return GITLAB_MERGE_TOKEN || GITLAB_TOKEN;
 }

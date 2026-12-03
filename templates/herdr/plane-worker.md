@@ -84,10 +84,11 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
    herdr-ctl review prepare-delivery --dir <artifact_dir> --sha <SHA> --verdict <pass|fail> --round <r> --report <report_path> --worktree <worktree> --trunk <trunk> [--needs-human]
    ```
 2. 推送分支：`git push -u origin <branch>`。
-3. 在 GitLab 创建 Merge Request（目标分支 `<trunk>`）：
-   - **幂等防护**：若创建请求超时或不确定是否成功，先按 `source_branch=<branch>` 和 `target_branch=<trunk>` 查询 GitLab 是否已有 MR，避免重复创建。
-   - 标题：`feat(<ident>): <简短标题>` 或 `fix(<ident>): <简短标题>`。
-   - 描述：包含改动摘要、验证结果、Agent 验收摘要（`needs_human` 时必须追加「## 未解决的验收问题」区块）、`Refs <ident>`（**严禁写 `Closes` / `Fixes`**），并在描述末尾原样保留 `Plane-Binding: <id>`。
+3. 准备 MR 描述并通过 `herdr-ctl` 创建 Merge Request：
+   - 将描述写入验收工单目录中的文件，例如 `<artifact_dir>/mr-description.md`。
+   - 描述必须包含改动摘要、验证结果、Agent 验收摘要（`needs_human` 时追加「## 未解决的验收问题」区块）、`Refs <ident>`（**严禁写 `Closes` / `Fixes`**），并在末尾原样保留 `Plane-Binding: <id>`。
+   - 标题使用 `feat(<ident>): <简短标题>` 或 `fix(<ident>): <简短标题>`。
+   - 执行 `herdr-ctl mr create --binding <id> --title "<title>" --description-file <artifact_dir>/mr-description.md`。命令会使用绑定记录中的源分支和目标分支，并返回 MR 的 `iid`、URL 和项目 ID。若请求超时，重复执行该命令前先确认已有 MR，避免重复创建。
 4. 记录已交付 MR 并在 Plane 贴链接：
    ```bash
    herdr-ctl review record-delivered --dir <artifact_dir> --mr-iid <iid> --mr-url <url>

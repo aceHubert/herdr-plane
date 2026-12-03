@@ -202,7 +202,7 @@ function buildDevPrompt(row: any, artifactDir: string): string {
     `将当前主终端 ID 传给 reviewer 用于回调。记录子终端 ID，校验 first_message.sent，` +
     `执行 herdr-ctl review request 与 start-timer，随后结束当前对话轮次并保持主会话存活。\n` +
     `5. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后用 herdr-ctl review verify 去重校验；FAIL 且未达轮次上限时记录 start-fix、原 worktree 修复并用 git commit --amend --no-edit 保持单 commit，再通过 hc send 向原 reviewer 发起复验（正常路径不重建终端）。\n` +
-    `6. PASS 或达轮次上限（--needs-human）时，执行 herdr-ctl review prepare-delivery 校验 HEAD === SHA 后 git push -u origin ${row.branch}，在 GitLab 创建 Merge Request（Refs ${row.ident}，末行原样保留 Plane-Binding: ${row.id}），再调用 herdr-ctl review record-delivered 并在 Plane 贴 MR 链接。\n` +
+    `6. PASS 或达轮次上限（--needs-human）时，执行 herdr-ctl review prepare-delivery 校验 HEAD === SHA 后 git push -u origin ${row.branch}。将改动摘要、验证结果、Agent 验收摘要（needs_human 时追加「## 未解决的验收问题」区块）、Refs ${row.ident} 写入 ${artifactDir}/mr-description.md，末行原样保留 Plane-Binding: ${row.id}，然后执行 herdr-ctl mr create --binding ${row.id} --title "feat(${row.ident}): <简短标题>" --description-file ${artifactDir}/mr-description.md（修复类标题使用 fix）。命令返回 MR 的 iid 和 URL，再调用 herdr-ctl review record-delivered 并在 Plane 贴 MR 链接。\n` +
     `7. 完成 record-delivered 与 Plane 评论后，结束当前对话轮次。`
   );
 }

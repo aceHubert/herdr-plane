@@ -79,8 +79,10 @@ test("GitLab API：resolveGitlabProjectId、findDeliveredMr、createMergeRequest
       } from "./src/gitlab.ts";
 
       let createConflict = false;
+      const tokens = [];
       globalThis.fetch = async (url, init) => {
         const u = String(url);
+        tokens.push({ url: u, token: String(new Headers(init?.headers).get("PRIVATE-TOKEN") ?? "") });
         if (u.includes("/api/v4/projects/team%2Fdemo")) {
           return new Response(JSON.stringify({ id: 77 }), { status: 200 });
         }
@@ -133,12 +135,13 @@ test("GitLab API：resolveGitlabProjectId、findDeliveredMr、createMergeRequest
         projectId: 77, sourceBranch: "feat/a", targetBranch: "main", title: "t", description: "d",
       });
       const cloneUrl = await findGitlabCloneUrl("fallback-repo");
-      console.log(JSON.stringify({ projId, fallbackId, delivered, unreachable, created, idempotent, cloneUrl }));
+      console.log(JSON.stringify({ projId, fallbackId, delivered, unreachable, created, idempotent, cloneUrl, tokens }));
       `,
       {
         QUEUE_DB: ":memory:",
         GITLAB_URL: "https://gitlab.example.invalid",
         GITLAB_TOKEN: "glpat-test",
+        GITLAB_MERGE_TOKEN: "glpat-merge",
       },
     );
     assert.equal(res.exitCode, 0, res.stderr);
@@ -151,6 +154,8 @@ test("GitLab API：resolveGitlabProjectId、findDeliveredMr、createMergeRequest
     assert.deepEqual(d.created, { ok: true, iid: 10, webUrl: "https://gl/mr/10", projectId: 77 });
     assert.deepEqual(d.idempotent, { ok: true, iid: 11, webUrl: "https://gl/mr/11", projectId: 77 });
     assert.equal(d.cloneUrl, "git@gl:g/fallback-repo.git");
+    assert.ok(d.tokens.length > 0);
+    assert.ok(d.tokens.every((x: any) => x.token === "glpat-test"), JSON.stringify(d.tokens));
   });
 });
 

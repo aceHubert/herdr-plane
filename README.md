@@ -148,7 +148,7 @@ flowchart TD
 核心约束：
 - **完全零信任与独立模型**：`merge-reviewer` 以独立顶级终端（`mrv-`）运行，不继承 `plane-worker` 会话树，也不读取 `review-worker` 本地报告。
 - **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
-- **独立 Token 隔离**：审核与合并动作统一通过 `herdr-ctl mr` 读取 `GITLAB_MERGE_TOKEN`（未配置时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
+- **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create` 使用 `GITLAB_TOKEN` 创建 MR；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
 
 ## HTTP 路由（Bun.serve 原生 routes）
 
@@ -334,12 +334,14 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 ## 五、GitLab 后台配置
 
-1. **PAT**：Preferences → Access Tokens，建一个带 `read_api` 的 Token
-   （用于按仓库名搜索 clone URL），填入 `.env` 的 `GITLAB_TOKEN`。
-2. **SSH 免密**：终端跑一次 `ssh -T git@你的GitLab域名` 把主机指纹写入 known_hosts，
+1. **开发角色 PAT**：Preferences → Access Tokens，建一个带 `api` 权限的 Token 填入 `GITLAB_TOKEN`，
+   用于搜索 clone URL、查询项目、创建 MR 和 MR 状态对账。单角色部署只需这一个 Token。
+2. **审核角色 PAT（可选）**：分角色部署时，为审核账号建一个带 `api` 权限的 Token 填入
+   `GITLAB_MERGE_TOKEN`，仅用于独立审核的 MR 查询、评论和合并；留空时回退 `GITLAB_TOKEN`。
+3. **SSH 免密**：终端跑一次 `ssh -T git@你的GitLab域名` 把主机指纹写入 known_hosts，
    且私钥已入 Keychain（`ssh-add --apple-use-keychain ~/.ssh/id_ed25519`）——
    launchd 后台 clone 无人点确认。
-3. **Webhook**：群组（推荐）或各仓库 Settings → Webhooks：
+4. **Webhook**：群组（推荐）或各仓库 Settings → Webhooks：
    - URL：`<daemon 入口>/webhooks/gitlab`
    - Secret token：`openssl rand -hex 20` 生成，填入 `.env` 的 `GITLAB_WEBHOOK_TOKEN`
    - Trigger 勾选 **Merge request events** 与 **Comments**
@@ -389,8 +391,9 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `PATROL_INTERVAL_MIN` | 60 | 兜底巡检间隔（分钟），负数关闭，`0` 使用默认值 |
 | `POLL_INTERVAL` | 10 | 空闲时槽位巡检间隔（秒） |
 | `GITLAB_GROUP` | 空 | 所有仓库同一群组时填写，免去 API 搜索 |
+| `GITLAB_TOKEN` | 空 | 开发角色 PAT，需 `api` 权限：仓库/项目查询、创建 MR、MR 对账；单角色部署也用于审核合并 |
+| `GITLAB_MERGE_TOKEN` | 空 | 审核角色 PAT，需 `api` 权限：独立审核查询、评论与合并；留空回退 `GITLAB_TOKEN` |
 | `AUTO_MERGE_ENABLED` | 0 | 纯全局独立审核/自动合并开关；`1` 启用，默认关闭 |
-| `GITLAB_MERGE_TOKEN` | 空 | 独立审核/合并 PAT；留空回退 `GITLAB_TOKEN` |
 | `MERGE_REVIEW_TEMPLATE` | merge-reviewer | 独立合并审核 Herdr 模板（独立模型） |
 | `AUTO_MERGE_DELAY_SEC` | 300 | 每次进入 `mr_open` 的统一人工处理延时，与 CI 并行计时 |
 | `AUTO_MERGE_MAX_ROUNDS` | 2 | 独立审核轮次上限（含首次），超限转人工 |
