@@ -1,0 +1,49 @@
+docs/histories/2026-12/20261203-1057-gitlab-mcp-to-herdr-ctl.md
+  s_f3d6a78e5e49da::t_cd05e60d593bdb 18,22,26-28,36-37,40,47,52-53,57
+  s_f3d6a78e5e49da::t_3266177afa9396 48
+  s_f3d6a78e5e49da::t_d9abd9bfde8874 1-17,19-21,23-25,29-35,38-39,41-46,49-51,54-56,58-60
+  s_f3d6a78e5e49da::t_06433ccd67fcc2 61-62
+tests/gitlab.test.ts
+  s_f3d6a78e5e49da::t_182a820bc3f4c5 82,85,138,144,157-158
+tests/mr-create-cli.test.ts
+  s_f3d6a78e5e49da::t_c2187557746960 1-104
+  s_f3d6a78e5e49da::t_30c03d252a950d 105-107
+bin/herdr-ctl.ts
+  s_f3d6a78e5e49da::t_4846654bba864f 586-587
+  s_f3d6a78e5e49da::t_2883fb8fb23eee 531-585,588-624,634,642
+  s_f3d6a78e5e49da::t_16c1390bbc9e88 17,27,33
+src/orchestrator.ts
+  s_f3d6a78e5e49da::t_26c43dd22c37bb 205
+.env.example
+  s_f3d6a78e5e49da::t_9c52048513ad0e 56-57,59-60
+README.md
+  s_f3d6a78e5e49da::t_9c52048513ad0e 340
+  s_f3d6a78e5e49da::t_6f5cd11bba9c2d 337-339
+  s_f3d6a78e5e49da::t_9f4860ffc609a6 341
+templates/herdr/plane-worker.md
+  s_f3d6a78e5e49da::t_132e6fca964e72 89
+  s_f3d6a78e5e49da::t_26c43dd22c37bb 87-88,90-91
+src/config.ts
+  s_f3d6a78e5e49da::t_9c52048513ad0e 64-65
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2d9722ae28b907b5f13d78c7fe19d14a8719b578",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_f3d6a78e5e49da": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23994-7822-7a22-a71b-1962d583edc9",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
