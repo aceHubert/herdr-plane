@@ -111,6 +111,9 @@ services:
         condition: service_healthy
       rustfs-bucket-init:
         condition: service_completed_successfully
+    # 让容器内的 host.docker.internal 指向宿主机（Docker 网桥网关），供 Webhook 回调宿主机上的 plane-herdr
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       # 仅回环发布，外部入口走宿主 Nginx（172.16.30.232:8900 → 127.0.0.1:8900，同 e2e 模式）
       - "127.0.0.1:8900:80"
@@ -135,6 +138,8 @@ services:
     volumes:
       - /data/docker-compose/plane/logs:/app/logs:z
       - /data/docker-compose/plane/start.sh:/app/start.sh
+      # [local patch] 增加 /plane-app/* → rustfs 的转发，配合 USE_MINIO=1 让浏览器能直传文件
+      - /data/docker-compose/plane/Caddyfile:/app/proxy/Caddyfile:ro
       # 运维覆盖文件：在 start.sh 导出 plane.env 后再次 export（修复镜像内置空 WEBHOOK_ALLOWED_IPS）
       - /data/docker-compose/plane/plane-override.env:/app/plane-override.env:z
     networks: [plane]
