@@ -1,0 +1,651 @@
+// 队列面板：与 Web 控制台（src/web/dashboard.html）同一套界面和逻辑，只是画在 Herdr 里。
+//
+// 列表用 HTTP 接口 GET /api/status 查询（首屏、切筛选、翻页），与网页相同；
+// 状态更新由 WebSocket 推送（/api/ws，对应网页的 SSE），没有轮询兜底。
+// 连不上时分两种情况处理，见 failed()：
+//   server error（服务器连不上）—— 弹出连接设置框；
+//   ws error（服务器正常，推送连接出问题）—— 只显示推送连接的错误信息。
+import { div, type Context, type FocusHandle, type NativeElement, type Task } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { checking, closeOverlay, openOverlay, window } from "herdr";
+import { connect as netConnect } from "net";
+import { WebSocket } from "websocket";
+import {
+  MOD,
+  STREAM_CONNECT_MS,
+  type Binding,
+  type Pool,
+  type SetTimer,
+  type SessionNode,
+  type Snapshot,
+  type WsSocket,
+  fetchStatus,
+  formatDuration,
+  formatRelative,
+  messageOf,
+  parseSnapshot,
+  testConnection,
+  timingOf,
+  timerOf,
+  withTimeout,
+  wsStatusUrl,
+} from "./api.js";
+import { baseUrl, setLatestSnapshot } from "./state.js";
+import {
+  ACTIVE_STATUSES,
+  C,
+  NODE_STATUS_ZH,
+  PHASE_ZH,
+  STATUS,
+  STATUS_BY_KEY,
+  alpha,
+  alertBox,
+  badge,
+  button,
+  chip,
+  closeButton,
+  dot,
+  note,
+  tag,
+  text,
+} from "./ui.js";
+import { viewerProps } from "./viewer.js";
+
+const STREAM_DEAD_MS = 40_000;      // 这么久一帧都没收到就当连接已死（守护进程 15 秒发一次心跳）
+
+/** 右上角的连接指示，文案与网页相同。 */
+type Conn = "connecting" | "live" | "offline";
+const CONN_TEXT: Record<Conn, string> = { connecting: "连接中", live: "实时", offline: "离线" };
+
+/** 表格的列，顺序与网页一致。宽度为 0 的一列（会话树）占满剩余宽度。 */
+const COLS: ReadonlyArray<{ label: string; w: number }> = [
+  { label: "ID", w: 56 }, { label: "IDENT", w: 104 }, { label: "仓库", w: 112 }, { label: "WS", w: 56 },
+  { label: "平台", w: 78 }, { label: "状态", w: 106 }, { label: "会话树 / 阶段", w: 0 },
+  { label: "MR", w: 56 }, { label: "附注", w: 156 }, { label: "时间", w: 96 }, { label: "", w: 104 },
+];
+/** 会话树一列的最小宽度。 */
+const TREE_MIN_W = 256;
+/** 表格的最小宽度：固定列加会话树一列的最小宽度，共 1180（与网页 min-width: 1180px 一致），再窄由表格容器横向滚动。 */
+const TABLE_MIN_W = COLS.reduce((sum, col) => sum + col.w, 0) + TREE_MIN_W;
+
+/** 表格的一个单元格：上下 8、左右 12 的内边距，与网页的 th、td 相同。 */
+const cell = (w: number): NativeElement =>
+  h_flex().py(8).px(12).items_center()
+    .when(w > 0, (e) => e.w(w).flex_none())
+    .when(w === 0, (e) => e.flex_1().min_w(TREE_MIN_W));
+
+/** 设置框已经弹出来了，同一次失败里不再弹第二个。模块级变量，各副本共用。 */
+let dialogOpen = false;
+
+/** 把布局 props 里的正整数取出来；没有或不是正整数时返回 undefined。 */
+function positiveInt(value: unknown): number | undefined {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+export class Panel {
+  private snapshot: Snapshot | null = null;
+  /** 筛选：active、all 或某个状态键。 */
+  private filter = "active";
+  private page = 1;
+  private pageSize = 50;
+  /** 守护进程时钟与本机的差；时长按守护进程的时钟算。 */
+  private clockOffsetMs = 0;
+  private lastMsgMs = 0;
+  private conn: Conn = "connecting";
+  /** 列表接口还没成功过时显示「加载中…」。 */
+  private list: "loading" | "ready" | "error" = "loading";
+  /** 连不上的原因，分两类，见 failed()。 */
+  private failure: { kind: "server" | "ws"; message: string } | null = null;
+  /** 刚复制过 attach 命令的终端，按钮短暂显示「已复制 ✓」。 */
+  private copiedAddress = "";
+  private copiedReset: Task | null = null;
+  /** 地址、筛选或页码一变就加一，用来丢弃过期的结果。 */
+  private generation = 0;
+  private currentUrl = "";
+  private stream: WsSocket | null = null;
+  private lastFrameMs = 0;
+  private classifying = false;
+  private hidden = false;
+  private timer: Task | null = null;
+  private focus: FocusHandle | null = null;
+
+  constructor(private props: Record<string, unknown>) {}
+
+  init(cx: Context): void {
+    this.focus = cx.focus_handle();
+    this.currentUrl = baseUrl(this.props.url);
+    // 与网页的地址栏参数（?status=&page=&pageSize=）对应：布局块可以用 props 预设初始视图
+    const status = String(this.props.status ?? "");
+    if (status === "all" || status === "active" || STATUS_BY_KEY[status]) this.filter = status;
+    this.page = positiveInt(this.props.page) ?? 1;
+    this.pageSize = Math.min(200, positiveInt(this.props.pageSize) ?? 50);
+    if (checking()) return;      // check 模式没有网络，也等不到异步结果：只渲染首屏
+    this.startTimer(cx);
+    this.reloadView(cx);
+  }
+
+  // ---- 定时 -----------------------------------------------------------------
+
+  /** 每秒一跳：刷新时长、「更新于 N 秒前」这些随时间变化的文字（网页里是每秒一次的 updateTimes），并看着推送连接。 */
+  private startTimer(cx: Context): void {
+    this.stopTimer();
+    this.hidden = false;
+    this.timer = cx.timer.every(1000, (cx) => this.tick(cx));
+  }
+
+  private stopTimer(): void {
+    this.timer?.cancel();
+    this.timer = null;
+  }
+
+  private tick(cx: Context): void {
+    // 窗口不可见时停掉定时器，render 里看到它重新可见时再启动
+    if (window()?.visible === false) {
+      this.hidden = true;
+      this.stopTimer();
+      return;
+    }
+    // 守护进程每 15 秒发一次心跳；连心跳都没有，说明连接已经悄悄死了
+    if (this.stream && Date.now() - this.lastFrameMs > STREAM_DEAD_MS) {
+      this.disconnect(`连接没有响应：${STREAM_DEAD_MS / 1000} 秒没有收到任何数据`, cx);
+    }
+    cx.notify();
+  }
+
+  // ---- 取数 -----------------------------------------------------------------
+
+  /** 与网页的 reloadView 相同：先用接口取当前页，再让推送连接跟随新的筛选和页码。 */
+  private reloadView(cx: Context): void {
+    this.dropStream();
+    const generation = ++this.generation;
+    dialogOpen = false;
+    this.failure = null;
+    this.classifying = false;
+    this.conn = "connecting";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      await this.load(cx, generation);
+      if (generation === this.generation) this.connect(cx, generation);
+    });
+  }
+
+  /** 列表查询：GET /api/status，与网页的 fetchStatus 相同。 */
+  private async load(cx: Context, generation: number): Promise<void> {
+    try {
+      const snapshot = await fetchStatus(fetch, this.currentUrl, {
+        filter: this.filter, page: this.page, pageSize: this.pageSize, setTimer: timerOf(cx),
+      });
+      if (generation !== this.generation) return;   // 期间地址、筛选或页码变了
+      this.accept(snapshot);
+      this.list = "ready";
+    } catch (e) {
+      if (generation !== this.generation) return;
+      this.list = "error";
+      await this.failed(`列表查询失败：${messageOf(e)}`, cx, generation);
+    }
+    cx.notify();
+  }
+
+  /** 收到一份新快照（来自接口或推送）。页码和每页条数以守护进程返回的为准，与网页相同。 */
+  private accept(snapshot: Snapshot): void {
+    this.snapshot = snapshot;
+    this.clockOffsetMs = snapshot.serverNow - Date.now();
+    this.lastMsgMs = Date.now();
+    if (snapshot.page) this.page = snapshot.page;
+    if (snapshot.pageSize) this.pageSize = snapshot.pageSize;
+    setLatestSnapshot(snapshot);
+  }
+
+  // ---- 推送 -------------------------------------------------------------------------------------------------
+
+  /** 连上 /api/ws：连上后守护进程先推一帧，之后内容变化才推；这里一直读。 */
+  private connect(cx: Context, generation: number): void {
+    const url = wsStatusUrl(this.currentUrl, { filter: this.filter, page: this.page, pageSize: this.pageSize });
+    cx.spawn(async (cx) => {
+      let socket: WsSocket;
+      try {
+        socket = await this.handshake(url, timerOf(cx));
+      } catch (e) {
+        await this.failed(`推送连接失败：${messageOf(e)}`, cx, generation);
+        return;
+      }
+      if (generation !== this.generation) {
+        socket.close().catch(() => {});
+        return;
+      }
+      this.stream = socket;
+      this.lastFrameMs = Date.now();
+      this.conn = "live";
+      this.failure = null;
+      cx.notify();
+      try {
+        for (;;) {
+          // 同一时刻只能挂一个 read；一直挂着读，才不会让未读的消息堆满
+          const frame = await socket.read();
+          if (this.stream !== socket) break;   // 已经主动断开了
+          this.lastFrameMs = Date.now();
+          const snapshot = typeof frame === "string" ? parseSnapshot(frame) : null;
+          if (snapshot) {
+            this.accept(snapshot);
+            this.list = "ready";
+          }
+          cx.notify();
+        }
+      } catch (e) {
+        // 对端关闭或读出错。是自己断开的不重复报告。
+        if (this.stream === socket) await this.failed(`连接已断开：${messageOf(e)}`, cx, generation);
+      }
+    });
+  }
+
+  /** 握手，带时限。失败时抛出原因。 */
+  private async handshake(url: string, setTimer: SetTimer): Promise<WsSocket> {
+    const connecting = WebSocket.connect(url);
+    try {
+      return await withTimeout(connecting, STREAM_CONNECT_MS, setTimer);
+    } catch (e) {
+      // 超时之后才连上的连接没人用了，关掉
+      connecting.then((late) => late.close()).catch(() => {});
+      throw e;
+    }
+  }
+
+  /**
+   * 连不上后，用 /healthz 分清是哪一层的问题：
+   *   服务器连不上 —— server error：显示原因，并弹出连接设置框；
+   *   服务器正常，只是接口或推送连接出问题 —— ws error：只把错误信息显示出来。
+   *
+   * @param clientMessage 接口或推送连接自己的错误信息
+   */
+  private async failed(clientMessage: string, cx: Context, generation: number): Promise<void> {
+    if (this.classifying) return;   // 接口和推送同时失败时只探测一次
+    this.classifying = true;
+    this.conn = "offline";
+    cx.notify();
+    const health = await testConnection(fetch, this.currentUrl, { setTimer: timerOf(cx), connect: netConnect });
+    if (generation !== this.generation) return;   // 探测期间地址、筛选或页码变了
+    this.classifying = false;
+    const serverError = health.state !== "ok";
+    this.failure = { kind: serverError ? "server" : "ws", message: serverError ? health.message : clientMessage };
+    if (serverError && !dialogOpen) {
+      dialogOpen = true;
+      this.openSettings();
+    }
+    cx.notify();
+  }
+
+  /** 主动断开当前连接，然后按 failed() 的规则报告原因。 */
+  private disconnect(clientMessage: string, cx: Context): void {
+    this.dropStream();
+    void this.failed(clientMessage, cx, this.generation);
+  }
+
+  /** 丢掉当前的推送连接（地址、筛选或页码变了，或者面板要关了）。 */
+  private dropStream(): void {
+    const socket = this.stream;
+    this.stream = null;
+    socket?.close().catch(() => {});
+  }
+
+  async destroy(): Promise<void> {
+    this.generation += 1;
+    this.dropStream();
+    this.stopTimer();
+    this.copiedReset?.cancel();
+  }
+
+  // ---- 操作 -------------------------------------------------------------------------------------------------
+
+  /** 连接设置框是一个 560 宽的模态对话框，带 dialog: "settings" 标记（见 main.ts 的分发）。
+   *  mod.json 里 overlay 的默认尺寸是给「命令面板 → 打开面板」用的窗口，所以这里要写明宽度。 */
+  private openSettings(): void {
+    openOverlay({ mod: MOD, kind: "dialog", modal: true, width: 560, props: { dialog: "settings" } });
+  }
+
+  private setFilter(filter: string, cx: Context): void {
+    if (filter === this.filter) return;
+    this.filter = filter;
+    this.page = 1;
+    this.reloadView(cx);
+  }
+
+  private setPage(page: number, cx: Context): void {
+    this.page = page;
+    this.reloadView(cx);
+  }
+
+  /** 与网页的 copyAttachCmd 相同：把 `hc attach <终端>` 复制到剪贴板，按钮短暂变成「已复制 ✓」。 */
+  private copyAttach(address: string, cx: Context): void {
+    cx.write_to_clipboard(`${this.snapshot?.hcBin || "hc"} attach ${address}`);
+    this.copiedAddress = address;
+    this.copiedReset?.cancel();
+    this.copiedReset = cx.timer.after(1400, (cx) => {
+      this.copiedAddress = "";
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  private openLog(binding: Binding, terminal: string): void {
+    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("log", binding, terminal) });
+  }
+
+  private openReports(binding: Binding): void {
+    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("reports", binding) });
+  }
+
+  // ---- 界面 -----------------------------------------------------------------------------------------------
+
+  /** 地址变了（设置框保存了新地址）就重新查询；窗口重新可见就恢复定时器。 */
+  private sync(cx: Context): void {
+    if (checking()) return;
+    const url = baseUrl(this.props.url);
+    const urlChanged = url !== this.currentUrl;
+    const resumed = this.hidden && window()?.visible !== false;
+    if (!urlChanged && !resumed) return;
+    // render 阶段不直接起定时器或请求，放到任务里做
+    cx.spawn(async (cx) => {
+      if (resumed) this.startTimer(cx);
+      if (urlChanged) {
+        this.currentUrl = url;
+        this.page = 1;
+        this.snapshot = null;
+        this.list = "loading";
+        this.reloadView(cx);
+      }
+      cx.notify();
+    });
+  }
+
+  render(cx: Context): NativeElement {
+    this.sync(cx);
+    const failureBar = this.failure === null ? null : this.failureBar(this.failure);
+    return v_flex().id("plane-herdr").size_full().min_h(0).bg(C.bg).text_size(13).text_color(C.text)
+      .when(this.focus !== null, (e) => e.track_focus(this.focus as FocusHandle))
+      .child(this.header())
+      .when(failureBar !== null, (e) => e.child(failureBar as NativeElement))
+      .child(this.main());
+  }
+
+  /** 顶栏：并发池、更新时间和连接指示，与网页 header 相同。
+   *  在标签页/布局块里，Herdr 的窗格标题已经显示名称，不重复画；以浮层弹出打开时没有窗格标题栏，在左上角显示标题。 */
+  private header(): NativeElement {
+    const snap = this.snapshot;
+    const pool = (name: string, p: Pool | undefined): NativeElement => h_flex().gap(3).flex_none().items_center()
+      .child(text(name, { color: C.muted }))
+      .child(text(String(p?.used ?? 0), { weight: 600, color: p && p.used >= p.max ? C.timeout : C.text }))
+      .child(text(`/${p?.max ?? 0}`, { color: C.muted }));
+    const pools: NativeElement[] = [];
+    if (snap) {
+      pools.push(pool("App 池", snap.pools.app), pool("普通池", snap.pools.general));
+      if (snap.autoMergeEnabled) pools.push(pool("审核池", snap.pools.mergeReview));
+    }
+    const updated = this.lastMsgMs ? `更新于 ${Math.floor((Date.now() - this.lastMsgMs) / 1000)} 秒前` : "";
+    // 网页里：实时是绿色，连接中是黄色，离线是红色
+    const connColor = this.conn === "live" ? C.merged : this.conn === "offline" ? C.failed : C.mr;
+    // 以浮层形式打开时（命令面板/快捷键）窗口没有标题栏，补上左上角标题和右上角关闭按钮
+    const overlay = typeof this.props.overlay === "string" ? this.props.overlay : "";
+    return h_flex().flex_none().h(40).px(18).gap(12).items_center().border_b(1).border_color(C.border)
+      .when(Boolean(overlay), (e) => e.child(
+        h_flex().gap(6).flex_none().items_center()
+          .child(text("◈", { size: 14, weight: 600, color: C.working }))
+          .child(text("plane-herdr 控制台", { size: 14, weight: 600 })),
+      ))
+      .child(div().flex_1())
+      .child(h_flex().gap(10).flex_wrap().justify_end().children(pools))
+      .when(Boolean(updated), (e) => e.child(text(updated, { color: C.muted })))
+      .child(h_flex().gap(6).flex_none().items_center()
+        .child(dot(connColor, 8))
+        .child(text(CONN_TEXT[this.conn], { color: C.muted })))
+      .child(button("ph-settings", "设置", () => this.openSettings()))
+      .when(Boolean(overlay), (e) => e.child(closeButton("ph-close", () => closeOverlay(overlay))));
+  }
+
+  /** 连不上时的提示条（面板特有）：说明原因，给出重试和修改地址。 */
+  private failureBar(failure: { kind: "server" | "ws"; message: string }): NativeElement {
+    const title = failure.kind === "server" ? `连不上 ${this.currentUrl}：${failure.message}` : `状态推送失败：${failure.message}`;
+    return v_flex().flex_none().px(18).pt(12)
+      .child(alertBox([
+        text(title, { size: 12, color: C.failed }),
+        div().flex_1(),
+        button("ph-retry", "重试", (cx) => this.reloadView(cx)),
+        button("ph-open-settings", "修改地址", () => this.openSettings()),
+      ]));
+  }
+
+  /** 主体是一个整页纵向滚动区（网页里整页纵向滚动、表格容器独立横向滚动）：筛选标签、表格、分页条、页脚。 */
+  private main(): NativeElement {
+    const snap = this.snapshot;
+    const parts: NativeElement[] = [this.stats(), this.table()];
+    if (snap && snap.total > snap.pageSize) parts.push(this.pager(snap));
+    parts.push(this.footer());
+    return v_flex().id("ph-main").flex_1().min_h(0).overflow_y_scrollbar().px(18).pt(16).pb(40)
+      .children(parts);
+  }
+
+  /** 筛选标签，与网页的 renderStats 相同：活跃、全部，再加八个状态，各带数量。 */
+  private stats(): NativeElement {
+    const counts = this.snapshot?.counts ?? {};
+    const countOf = (key: string): number => counts[key] ?? 0;
+    const active = ACTIVE_STATUSES.reduce((n, key) => n + countOf(key), 0);
+    const total = STATUS.reduce((n, s) => n + countOf(s.key), 0);
+    return h_flex().flex_none().flex_wrap().gap(8)
+      .child(chip("ph-filter-active", C.text, "活跃", active, this.filter === "active", (cx) => this.setFilter("active", cx)))
+      .child(chip("ph-filter-all", C.accent, "全部", total, this.filter === "all", (cx) => this.setFilter("all", cx)))
+      .children(STATUS.map((s) =>
+        chip(`ph-filter-${s.key}`, s.color, s.label, countOf(s.key), this.filter === s.key, (cx) => this.setFilter(s.key, cx)),
+      ));
+  }
+
+  /** 表格：表头吸在滚动区顶部不行（原生滚动区没有吸顶），所以表头跟着内容一起滚。 */
+  private table(): NativeElement {
+    const snap = this.snapshot;
+    const head = h_flex().flex_none().h(36).bg(C.panel2).border_b(1).border_color(C.border)
+      .children(COLS.map((col) => cell(col.w).child(text(col.label, { size: 12, color: C.muted, weight: 500 }))));
+    const rows = snap ? snap.bindings : [];
+    const body: NativeElement[] = rows.length
+      ? rows.map((r, index) => this.row(r, snap as Snapshot, index === rows.length - 1))
+      // 空状态文案与网页相同
+      : [v_flex().flex_none().p(40).items_center().child(text(
+          this.list === "loading" ? "加载中…"
+            : this.list === "error" ? `加载失败：${this.failure?.message ?? ""}`
+              : (snap?.total ?? 0) > 0 ? "没有更多数据"
+                : this.filter === "all" ? "队列为空：给 Plane 工单打上 agent-ready 标签试试" : "当前过滤条件下没有绑定",
+          { color: C.muted },
+        ))];
+    const inner = v_flex().w_full().min_w(TABLE_MIN_W)
+      .child(head)
+      .children(body);
+    return div().flex_none().w_full().min_w(0).mt(14).bg(C.panel)
+      .border_1().border_color(C.border).rounded(10).overflow_hidden()
+      .child(div().id("ph-table-scroll").w_full().overflow_x_scrollbar().child(inner));
+  }
+
+  /** 一行工单，各列的内容与网页的 rowHtml 逐列相同。 */
+  private row(r: Binding, snap: Snapshot, last: boolean): NativeElement {
+    const nowS = (Date.now() + this.clockOffsetMs) / 1000;
+    const review = r.loop_state?.auto_review;
+    const autoRunning = Boolean(snap.autoMergeEnabled && r.status === "mr_open" && review?.status === "running");
+    const isWorking = r.status === "working";
+    const started = r.working_started_at || r.started_at;
+
+    // 平台
+    const platform = r.is_app === 1 ? r.platform_hint || "App" : r.is_app === 0 ? r.platform_hint || "General" : "识别中";
+    // 附注
+    const notes: NativeElement[] = [];
+    if (r.blocked) notes.push(note("终端已阻塞", C.failed));
+    if (r.needs_human) notes.push(note("人工处理", C.timeout));
+    if (r.fail_reason) notes.push(note(r.fail_reason, C.failed));
+    if (r.pending_notes > 0) notes.push(note(`评审 ${r.pending_notes}`, C.mr));
+    if (isWorking && r.live === false && snap.hcAt > (started || 0) * 1000) notes.push(note("主终端已退出", C.muted));
+    // 时间：处理中和审核中的工单显示已运行时长和进度条，其余显示相对时间
+    const timing = timingOf(r, snap);
+    const elapsed = timing ? Math.max(0, nowS - timing.startedSec) : 0;
+    const percent = timing && timing.limitSec > 0 ? Math.min(100, (elapsed / timing.limitSec) * 100) : 0;
+    const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0 || r.loop_state !== null;
+
+    const contents: NativeElement[] = [
+      text(`#${r.id}`, { size: 12, color: C.muted, mono: true }),
+      text(r.ident, { mono: true }),
+      text(r.repo_name),
+      text(r.ws || "—", { color: C.muted }),
+      text(platform, { color: r.is_app === 1 ? C.mr : C.muted }),
+      autoRunning
+        ? badge(C.working, "MR 审核中", true)
+        : badge((STATUS_BY_KEY[r.status] ?? { color: C.muted }).color, STATUS_BY_KEY[r.status]?.label ?? r.status, isWorking),
+      this.treeCell(r, snap, nowS),
+      r.mr_iid
+        ? h_flex().id(`ph-mr-${r.id}`).flex_none().cursor_pointer()
+          .on_click((_e, cx) => { if (r.mr_url) cx.open_url(r.mr_url); })
+          .child(text(`!${r.mr_iid}`, { color: C.mr, mono: true }))
+        : text("—", { color: C.muted }),
+      notes.length
+        ? h_flex().flex_wrap().gap(4).children(notes)
+        : text("—", { color: C.muted }),
+      timing
+        ? v_flex().gap(3).w_full()
+          .child(text(formatDuration(elapsed), { mono: true }))
+          .child(h_flex().w_full().h(3).rounded(2).overflow_hidden().bg(C.border)
+            .child(div().h_full().rounded(2).w(`${Math.round(percent * 10) / 10}%`).bg(percent > 80 ? C.timeout : C.working)))
+        : text(formatRelative(r.created_at ?? 0, nowS), { color: C.muted }),
+      hasArtifacts
+        ? button(`ph-reports-${r.id}`, "报告/材料", () => this.openReports(r))
+        : text("", { color: C.muted }),
+    ];
+    return h_flex().id(`ph-row-${r.id}`).w_full().items_center()
+      .when(!last, (e) => e.border_b(1).border_color(C.border))
+      .hover((s) => s.bg(alpha(C.accent, 5)))
+      .children(COLS.map((col, index) => cell(col.w).child(contents[index])));
+  }
+
+  /** 「会话树 / 阶段」一列，与网页的 sessionTreeCellHtml 相同。 */
+  private treeCell(r: Binding, snap: Snapshot, nowS: number): NativeElement {
+    const ls = r.loop_state;
+    const mf = ls?.mr_fix;
+    const fixing = Boolean(mf && (mf.status === "in_progress" || mf.status === "prepared" || mf.status === "needs_human"));
+    const phaseTag = ls
+      ? (fixing
+        ? `MR批次(${mf?.status}${mf?.round ? ` · R${mf.round}/${mf.max_rounds || 3}` : ""})`
+        : `${PHASE_ZH[ls.phase] || ls.phase}${ls.round ? ` · R${ls.round}/${ls.max_rounds || 3}` : ""}`)
+      : "";
+    // 空闲保留：MR 待审、开发终端还活着、且还没被回收
+    const iw = ls?.idle_window;
+    const idle = r.status === "mr_open" && iw != null && !iw.recycled_at && r.session_tree?.state === "live";
+    const left = iw ? Math.max(0, Math.floor(iw.deadline_at - nowS)) : 0;
+    const idleTag = idle ? (left > 0 ? `空闲保留 ${formatDuration(left)}` : "空闲窗口已到期（待回收）") : "";
+    const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
+      ? `worktree: ${r.worktree_path}`
+      : "";
+    const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0;
+    const muted = (value: string): NativeElement => text(value, { color: C.muted });
+
+    const autoSection = this.autoReviewSection(r, snap);
+    if (r.session_tree || autoSection) {
+      const mainTree: NativeElement[] = r.session_tree
+        ? this.nodeRows(r, r.session_tree, "", true)
+        : [muted(r.status === "queued" ? "尚未启动" : "开发终端已回收")];
+      const upper = v_flex().gap(4)
+        .children(mainTree)
+        .when(Boolean(phaseTag), (e) => e.child(muted(phaseTag)))
+        .when(Boolean(idleTag), (e) => e.child(muted(idleTag)))
+        .when(Boolean(wtTip), (e) => e.child(text(wtTip, { size: 11, color: C.muted, mono: true })));
+      return v_flex().w_full().gap(4)
+        .child(upper)
+        .when(autoSection !== null, (e) => e.child(h_flex().mt(2).pt(6).border_t(1).border_dashed().border_color(C.border).child(autoSection as NativeElement)));
+    }
+    if (hasArtifacts || phaseTag) {
+      return v_flex().w_full().gap(4)
+        .child(muted(r.status === "queued" ? "尚未启动" : "终端已回收"))
+        .when(Boolean(phaseTag), (e) => e.child(muted(phaseTag)))
+        .when(Boolean(wtTip), (e) => e.child(text(wtTip, { size: 11, color: C.muted, mono: true })));
+    }
+    return text("—", { color: C.muted });
+  }
+
+  /** 合并审核一节，与网页的 autoReviewSectionHtml 相同：审核没在跑、也没有活着的审核终端时不显示。 */
+  private autoReviewSection(r: Binding, snap: Snapshot): NativeElement | null {
+    const ar = r.loop_state?.auto_review;
+    const liveTree = r.auto_review_tree?.state === "live";
+    const running = ar?.status === "running";
+    if (!liveTree && (!snap.autoMergeEnabled || !running)) return null;
+    const round = ar?.round ?? 0;
+    const maxRounds = snap.autoMergeMaxRounds || round;
+    const shaText = ar?.head_sha ? ` · ${ar.head_sha.slice(0, 8)}` : "";
+    return v_flex().gap(4)
+      .child(h_flex().gap(6).items_center()
+        .child(text("[合并审核]", { size: 11, color: C.accent, weight: 600 }))
+        .child(text(`审核中 · R${round}/${maxRounds}${shaText}`, { color: C.muted })))
+      .when(r.auto_review_tree !== null, (e) => e.children(this.nodeRows(r, r.auto_review_tree as SessionNode, "", true)));
+  }
+
+  /** 会话树的一个节点和它的子孙，每个节点一行，与网页的 renderTreeNode 相同。 */
+  private nodeRows(binding: Binding, node: SessionNode, prefix: string, isLast: boolean): NativeElement[] {
+    const connector = prefix === "" ? "" : isLast ? "└─ " : "├─ ";
+    const label = node.template || node.name || node.agent || "terminal";
+    const row = h_flex().gap(6).flex_wrap().items_center()
+      .when(Boolean(prefix), (e) => e.child(text(prefix + connector, { color: C.muted, mono: true })))
+      .child(text(node.address, { size: 12, mono: true }))
+      .child(text(label, { size: 12, color: C.muted }))
+      .child(this.nodeStatus(node))
+      .child(button(`ph-log-${binding.id}-${node.address}`, "日志", () => this.openLog(binding, node.address), { mini: true }))
+      .when(node.state === "live", (e) => e.child(
+        button(`ph-attach-${node.address}`, this.copiedAddress === node.address ? "已复制 ✓" : "复制 attach",
+          (cx) => this.copyAttach(node.address, cx), { mini: true, copied: this.copiedAddress === node.address }),
+      ));
+    const childPrefix = prefix === "" ? "  " : prefix + (isLast ? "   " : "│  ");
+    const out = [row];
+    node.children.forEach((child, index) => {
+      out.push(...this.nodeRows(binding, child, childPrefix, index === node.children.length - 1));
+    });
+    return out;
+  }
+
+  /** 终端的状态标签，与网页的 renderNodeStatus 相同。 */
+  private nodeStatus(node: SessionNode): NativeElement {
+    if (node.state !== "live") {
+      const exitDetail = [
+        node.reason ?? "",
+        node.exit_code !== null && node.exit_code !== undefined ? `code=${node.exit_code}` : "",
+        node.signal ? `sig=${node.signal}` : "",
+      ].filter(Boolean).join(" ");
+      return tag(exitDetail ? `已退出 (${exitDetail})` : "已退出", "finished");
+    }
+    if (node.status === "blocked") return tag("已阻塞", "blocked");
+    if (node.status) {
+      const style = node.status === "done" ? "done" : node.status === "error" ? "error" : "live";
+      return tag(NODE_STATUS_ZH[node.status] || node.status, style);
+    }
+    // 缺少 Agent 状态时只显示终端存活情况
+    return tag("存活", "live");
+  }
+
+  /** 分页条，与网页相同：总数不超过一页时不显示。 */
+  private pager(snap: Snapshot): NativeElement {
+    const totalPages = Math.max(1, Math.ceil(snap.total / snap.pageSize));
+    return h_flex().flex_none().mt(10).gap(10).items_center().justify_end()
+      .child(text(`共 ${snap.total} 条 · 第 ${snap.page}/${totalPages} 页`, { size: 12, color: C.muted }))
+      .child(button("ph-prev", "上一页", (cx) => this.setPage(snap.page - 1, cx), { mini: true, disabled: snap.page <= 1 }))
+      .child(button("ph-next", "下一页", (cx) => this.setPage(snap.page + 1, cx), { mini: true, disabled: snap.page >= totalPages }));
+  }
+
+  /** 页脚，与网页的 renderFooter 相同。 */
+  private footer(): NativeElement {
+    const snap = this.snapshot;
+    if (!snap) return text("", { color: C.muted });
+    const nowMs = Date.now() + this.clockOffsetMs;
+    const hcAgo = snap.hcAt ? Math.max(0, Math.floor((nowMs - snap.hcAt) / 1000)) : null;
+    const maxMin = Math.round((snap.maxWorkingSec || snap.maxRunSec || 0) / 60);
+    const muted = (value: string): NativeElement => text(value, { size: 12, color: C.muted });
+    const strong = (value: string): NativeElement => text(value, { size: 12, weight: 500 });
+    return h_flex().flex_none().mt(12).flex_wrap().items_center()
+      .child(muted("守护进程已运行 ")).child(strong(formatDuration((nowMs - snap.bootAt) / 1000)))
+      .child(muted(" · hc 会话快照 ")).child(strong(hcAgo === null ? "—" : String(hcAgo))).child(muted(" 秒前"))
+      .child(muted(" · 调度轮询 ")).child(strong(`${snap.pollIntervalSec}s`))
+      .child(muted(" · 单工单上限 ")).child(strong(`${maxMin} 分钟`))
+      .child(muted(" · 本页 ")).child(strong(String(snap.bindings.length)))
+      .child(muted(" · 共 ")).child(strong(String(snap.total)))
+      .child(muted(" 条 · workspaces: "))
+      .child(strong(snap.workspaces.length ? snap.workspaces.join(", ") : "—"));
+  }
+}

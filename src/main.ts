@@ -17,6 +17,7 @@
  *      GET  /                                 Web 控制台（web/dashboard.html，只读实时面板）
  *      GET  /api/status                       状态快照 JSON
  *      GET  /api/events                       SSE：内容变化时推送状态快照（15s 心跳）
+ *      GET  /api/ws                           WebSocket：推送规则同 SSE，给 Herdr 面板用（查询串同 /api/status）
  *      GET  /api/log/:id                      该绑定 hc 会话最近 200 行日志
  *      POST /webhooks/plane                   验签时逐个尝试所有 workspace 的密钥
  *      POST /webhooks/plane/workspaces/:key   按 slug / UUID 精确匹配 workspace 验签
@@ -32,6 +33,7 @@ import { patrolOnce } from "./patrol";
 import { handleGitlab, handlePlane } from "./webhooks";
 import { workerLoop } from "./orchestrator";
 import { apiLogHandler, apiReportsHandler, dashboardPage, parseStatusQuery, sseHandler, statusSnapshot } from "./web/dashboard";
+import { createStatusWs } from "./web/status-ws";
 
 function main(): void {
   const missing: string[] = [];
@@ -56,6 +58,7 @@ function main(): void {
     setInterval(() => { void patrolOnce(); }, PATROL_INTERVAL_MS);
     log(`[patrol] 兜底巡检已启用：启动 15s 后首轮，此后每 ${PATROL_INTERVAL_MS / 60_000} 分钟`);
   }
+  const statusWs = createStatusWs({ parse: parseStatusQuery, snapshot: statusSnapshot });
   Bun.serve({
     port: PORT,
     hostname: HOST,
@@ -65,12 +68,14 @@ function main(): void {
       "/healthz": { GET: () => new Response("ok") },
       "/api/status": { GET: (req: Request) => Response.json(statusSnapshot(parseStatusQuery(req))) },
       "/api/events": { GET: (req: Request) => sseHandler(req) },
+      "/api/ws": { GET: statusWs.route },
       "/api/log/:id": { GET: (req: Request) => apiLogHandler(req) },
       "/api/reports/:id": { GET: (req: Request) => apiReportsHandler(req) },
       "/webhooks/plane": { POST: (req: Request) => handlePlane(req, null) },
       "/webhooks/plane/workspaces/:key": { POST: (req: Request) => handlePlane(req, (req as any).params.key) },
       "/webhooks/gitlab": { POST: (req: Request) => handleGitlab(req) },
     },
+    websocket: statusWs.websocket,
     fetch: () => new Response("not found", { status: 404 }),
   });
   log(`[ready] ui=http://${HOST}:${PORT}/ webhooks=${HOST}:${PORT}（POST /webhooks/plane、` +

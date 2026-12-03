@@ -158,6 +158,7 @@ flowchart TD
 | GET | `/healthz` | 健康检查（`curl http://127.0.0.1:8901/healthz` 返回 `ok`） |
 | GET | `/api/status` | 状态快照 JSON（绑定、计数、并发池；curl 排障可直接用） |
 | GET | `/api/events` | SSE：状态有变化时推送快照（15s 心跳；前端断流自动降级轮询） |
+| GET | `/api/ws` | WebSocket：推送规则同 SSE（连上先推一帧，之后内容变化才推，15s 心跳），给 Herdr 面板用；查询串同 `/api/status` |
 | GET | `/api/log/:id` | 该绑定 hc 会话最近 200 行日志（去 ANSI 转义） |
 | POST | `/webhooks/plane` | 单/多 workspace 通用：验签时逐个尝试所有已配密钥 |
 | POST | `/webhooks/plane/workspaces/:key` | 按 workspace 精确验签：`key` 为 slug 或配置里的 UUID |
@@ -183,6 +184,42 @@ flowchart TD
 - 页面 `src/web/dashboard.html` 经 Bun text import 打进 bundle（部署仍是单文件），改动后重跑
   `./install.sh` 再 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon` 生效。
 
+## Herdr 面板（原生 mod）
+
+`src/mod/` 是 Web 控制台的原生版本：界面和逻辑与网页相同（顶栏、筛选标签、工单表格、会话树、分页、
+日志与报告弹窗、复制 attach），只是画在 Herdr 窗口里，不占浏览器标签。
+
+### 安装
+
+> 执行 `bun run mods` 编译并安装到 `~/.config/herdr-app/mods/plane-herdr/`，将 `src/mod/keys.json` 合并到 `~/.config/herdr-app/keys.json`（若键位冲突先询问我替换），最后运行 `herdr-app check dist/herdr-mod` 验证。
+
+### 使用与说明
+
+- **与网页的差别只有两处**：
+  - 状态更新走 WebSocket（`/api/ws`），网页走 SSE；
+  - 没有轮询兜底。守护进程需要带上 `/api/ws`，也就是部署本仓库当前的 `src/main.ts`。
+- **打开方式**：
+  - 快捷键：按上一步绑定的快捷键（如 `Cmd+Shift+T`）以悬浮窗口打开，再按一次收起；
+  - 命令面板：呼出 Herdr 命令面板（默认 `Cmd+Shift+P`），执行「plane-herdr 控制台」打开，再执行一次或点右上角 `✕` 收起；
+  - 开成一个标签页：`herdr-app do tab.new '{"name":"plane-herdr","mod":"plane-herdr"}'`；
+  - 固定在个人布局里：加一块 `{ "type": "block", "content": { "mod": "plane-herdr" } }`。表格最窄 1180 像素，
+    再窄时表格容器会横向滚动，适合放在标签页或较宽的区域；
+  - 布局块可以带 props 预设初始视图，对应网页的地址栏参数：`"props": { "status": "all", "page": 1, "pageSize": 50 }`。
+- **连不上时**：先用 `<地址>/healthz` 分清是哪一层的问题。服务器连不上（连接被拒绝、超时、主机名解析不了）
+  算 server error，自动弹出「连接 plane-herdr 守护进程」让用户改地址；服务器正常、只是接口或推送连接出问题
+  算 ws error，只在面板顶部显示错误信息。两种情况都带「重试」「修改地址」。守护进程版本旧、没有 `/api/ws` 时
+  列表照常显示，顶部提示 `WebSocket handshake failed: HTTP error: 404 Not Found`。
+- **连接设置框**：「测试连接」请求 `<地址>/healthz`，区分已连接、连接被拒绝、超时、返回异常、主机名解析不了；
+  「保存」后立即用新地址重新查询，重启 Herdr 后仍然记得。地址接受 `host`、`host:port` 或带 `http://` /
+  `https://` 的完整地址，路径忽略。
+- **https**：地址是 `https://` 时列表走 https、推送走 `wss://`，反向代理需要转发 `Upgrade` 和 `Connection` 头
+  （`server-deploy/nginx-plane.conf` 里给 Plane 的配置就是这种写法）。
+- **远程地址**：API 没有鉴权，只用内网或 tailnet 地址，不要暴露到公网；守护进程要被其他机器访问时，
+  `.env` 的 `HOST` 设为 `0.0.0.0` 或内网 IP（见「安装」）。
+- **开发与校验**：类型定义由本机 Herdr 生成，不进仓库；`bun run check` 会做类型检查，没装 Herdr 的机器上
+  跳过这一步。`herdr-app check dist/herdr-mod` 只能验证加载和首屏渲染：它默认拒绝网络，也不等异步结果，
+  联网和交互要在窗口里人工核对。
+
 ## 文件清单
 
 > 带 🔑 的文件含真实密钥，已进 `.gitignore`，仓库只提交对应 `.example` 模板；
@@ -197,6 +234,7 @@ flowchart TD
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
 | `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent 通过 `HERDR_ENV_FILE` 指向它 |
 | `scripts/gen-launchd.ts` 生成 | `~/Library/LaunchAgents/com.herdr.mac-daemon.plist`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
+| `src/mod/`（Herdr 面板，TypeScript，`bun run mods` 编译） | `~/.config/herdr-app/mods/plane-herdr/`（不进守护进程 bundle） |
 
 `src/` 模块划分（依赖单向无环：基础设施 → 外部系统访问层 → 调度域 → HTTP 层 → `src/main.ts` 入口；`bin/` 只放 herdr-ctl CLI）：
 
@@ -212,10 +250,12 @@ src/trust.ts         各 Agent CLI 目录信任预置          src/webhooks.ts  
 src/web/             Web 控制台（/ 与 /api/*）
 src/env-file.ts      .env 解析与加载                    src/launchd.ts      LaunchAgent plist 渲染
 src/notify.ts        多渠道消息发送                     src/mr-notify.ts    工单/MR 状态多渠道通知（见 docs/notify.md）
+src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 ```
 
 常用命令（见 `package.json`）：`bun run dev`（前台 --watch 开发）、`bun run check`（构建校验）、
-`bun run start`（重启 LaunchAgent）、`bun run logs`（跟踪日志）、`bun run ls`（队列）。
+`bun run start`（重启 LaunchAgent）、`bun run logs`（跟踪日志）、`bun run ls`（队列）、
+`bun run mods`（编译并安装 Herdr 面板）。
 
 ## 前置条件
 

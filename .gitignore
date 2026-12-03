@@ -13,5 +13,8 @@ artifacts/
 # bun run build 产物
 dist/
 
+# Herdr 面板（src/mod/）里只给编辑器用的类型文件，由 `herdr-app types` 生成
+src/mod/*.d.ts
+
 .env
 .env.local

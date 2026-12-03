@@ -11,5 +11,5 @@
     "skipLibCheck": true
   },
   "include": ["src", "bin", "scripts", "tests"],
-  "exclude": ["tests/notify.test.ts", "tests/notify-factory.test.ts"]
+  "exclude": ["src/mod", "tests/notify.test.ts", "tests/notify-factory.test.ts"]
 }

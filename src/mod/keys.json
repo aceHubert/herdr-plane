@@ -1,0 +1,8 @@
+{
+  "global": {
+    "cmd-shift-t": "mod.open:plane-herdr"
+  },
+  "mod:plane-herdr": {
+    "cmd-shift-t": "mod.open:plane-herdr"
+  }
+}

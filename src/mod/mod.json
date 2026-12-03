@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "plane-herdr 控制台",
+  "overlay": { "kind": "window", "width": 1240, "height": 780 },
+  "palette": [
+    { "title": "plane-herdr 控制台", "command": "mod.open", "args": { "name": "plane-herdr" }, "words": "队列 queue 控制台 dashboard" }
+  ]
+}
