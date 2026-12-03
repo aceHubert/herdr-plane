@@ -36,7 +36,7 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 
 ## 工单与 MR 状态通知
 
-`src/mr-notify.ts` 在下列事件发生时发送到所有已配置的渠道：配置了哪个渠道的凭据就发哪个，可同时配置多个（做法与 newapi-check-in 一致）。没有任何渠道凭据时不发送，也不写通知记录。计划与决策见 [执行计划](exec-plans/active/mr-feishu-notification.md)。
+`src/mr-notify.ts` 在下列事件发生时发送到所有已配置的渠道：配置了哪个渠道的凭据就发哪个，可同时配置多个（做法与 newapi-check-in 一致）。没有任何渠道凭据时不发送，也不写通知记录。计划与决策见 [执行计划](exec-plans/completed/mr-feishu-notification.md)。
 
 | 事件 | 触发时机 | 默认启用 |
 | --- | --- | --- |

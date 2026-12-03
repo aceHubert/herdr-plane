@@ -172,12 +172,15 @@ MR：[!{{mr.iid}}]({{mr.url}})
 
 - [x] 里程碑 1（2026-12-01）：新增 `src/mr-notify.ts`、`notifications` 建表、`templates/notify/` 六个默认模板（经 `with { type: "text" }` 打包进 bundle）、`NOTIFY_EVENTS` 配置。`tests/mr-notify.test.ts` 覆盖模板语法与非法模板、正文转义与标题纯文本、链接协议校验、全部内置模板在两种条件下渲染、Webhook 未配置与事件未启用不写记录、同键只发一次、`unknown`/抛错/`INVALID_MESSAGE` 结果回写、已安装模板优先、遗留 `sending` 提示、`NOTIFY_EVENTS` 解析。
 - [x] 里程碑 2（2026-12-01）：按设计表接入 `orchestrator.ts`（10 处）与 `gitlab.ts`（交付、关闭、合并），`closePlaneWorkItem` 改为返回是否关单成功供 `merged` 使用；`herdr-ctl retry` 清除该绑定通知记录；启动时提示遗留 `sending`。`install.sh` 安装通知模板。以本地自签 HTTPS 服务模拟飞书：同一 MR `open` 事件投递两次再加一次对账确认，只收到 1 个请求，卡片标题 `MR 待审核｜demo !12`，记录为 `accepted`。`bun run test` 109 项通过，`bun run check`、`bunx tsc -p .` 通过；临时 HOME 运行 `./install.sh` 后 6 个通知模板就位。文档更新 `docs/notify.md`、`docs/database.md`、README、`.env.example`。
-- [~] 里程碑 3（2026-12-01）：真实联调，交付与返修已通过，失败卡片未做。
+- [x] 里程碑 3（2026-12-01 至 2026-12-02）：真实联调完成，交付、返修与失败卡片均已在群内收到，用户确认验收。
   - 本机 `.env` 配置 `FEISHU_WEBHOOK` 后重装重启，`/healthz` 返回 `ok`。
   - 在 Plane `Test PR` 创建「E2E 验证：飞书通知全流程」（TPR-18，绑定 14，仓库 `frontend/test-pr`）。17:13 入队并启动主会话，17:59 交付 [MR !37](https://git.mytijian.cn/frontend/test-pr/-/merge_requests/37)，`[notify] event=delivered key=delivered:14:37 status=accepted`，用户确认群内收到提醒。
   - 18:02 在 MR !37 留 `@plane` 评论，复用主终端 t6g 启动返修批次 `mrfix-14-1796119365417`；18:06 返修完成，`[notify] event=fix_done status=accepted`。返修期间 GitLab `update` 事件未重复触发 `delivered`。
   - `notifications` 表两条记录均为 `accepted`。
-  - 待办：`failed` 卡片（需制造 `repo_not_found` 等失败）尚未真实验证；本次联调中出现 reviewer 缺少 `LJ_API_KEY` 的异常，用户要求暂不处理。
+  - 2026-12-02 绑定 15（test-pr-19）主会话两次异常退出，发出 `failed` 卡片：19:09 `failed:15:1796209742.537:worker_exited:developing:exited`、19:15 `failed:15:1796210065.628:worker_exited:developing:exited`，飞书均返回 `accepted`。两次去重键的启动时间不同，说明 `herdr-ctl retry` 后再次失败会重新提醒；对应记录已随 `retry` 按设计清除，日志保留结果。失败卡片由真实 `worker_exited` 触发，未另行制造 `repo_not_found`，两者走同一 `failed` 模板与发送路径。
+  - 同一绑定随后交付 MR !38，`delivered:15:38` 为 `accepted`，未出现重复交付通知。
+  - 2026-12-03 归档前复核：`bun test tests/mr-notify.test.ts` 10 项通过，`/healthz` 返回 `ok`，正式库 `notifications` 现存记录均为 `accepted`。
+  - 联调中出现的 reviewer 缺少 `LJ_API_KEY` 问题不属于本计划，原因是 hc 启动的 shell 未加载登录环境，已在 hc 侧解决，技术债清单中的对应条目已移除。
 
 ## 决策记录
 
