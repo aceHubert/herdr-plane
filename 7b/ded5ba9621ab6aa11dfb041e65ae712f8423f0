@@ -1,0 +1,53 @@
+README.md
+  h_8158b585b672a3 1,235-236,252,258,292-293,364-367,372
+  h_8158b585b672a3 363,371,377,421,454
+.env.example
+  h_8158b585b672a3 3-4,9-10
+AGENTS.md
+  h_8158b585b672a3 5,9
+LINUX.md
+  h_8158b585b672a3 1-37
+docs/exec-plans/completed/linux-support.md
+  h_8158b585b672a3 1-55
+docs/histories/2026-12/20261203-1739-linux-support.md
+  h_8158b585b672a3 1-72
+install.sh
+  h_8158b585b672a3 14-20,22-23,41-59
+package.json
+  h_8158b585b672a3 6,11,16-20
+scripts/gen-service.ts
+  h_8158b585b672a3 3-7,14-15,19,27,46,55-58,60,62-79,83
+scripts/service.ts
+  h_8158b585b672a3 1-45
+src/cleanup.ts
+  h_8158b585b672a3 47-48
+src/config.ts
+  h_8158b585b672a3 1
+src/env-file.ts
+  h_8158b585b672a3 2,9,29-35,45
+src/log.ts
+  h_8158b585b672a3 1
+src/main.ts
+  h_8158b585b672a3 50
+src/systemd.ts
+  h_8158b585b672a3 1-62
+templates/herdr/app-worker.md
+  h_8158b585b672a3 23-24
+tests/_helpers.ts
+  h_8158b585b672a3 9
+tests/launchd.test.ts
+  h_8158b585b672a3 13
+tests/systemd.test.ts
+  h_8158b585b672a3 1-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7bded5ba9621ab6aa11dfb041e65ae712f8423f0",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
