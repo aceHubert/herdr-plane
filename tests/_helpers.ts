@@ -6,7 +6,7 @@ export const REPO_ROOT = path.resolve(import.meta.dir, "..");
 
 let sharedSafeDir: string | null = null;
 
-/** 为同进程动态导入提供最小安全环境，避免读取 ~/Library/LaunchAgents 或读写 ~/.local/share/herdr-queue。 */
+/** 为同进程动态导入提供最小安全环境，避免读取 ~/Library/LaunchAgents、~/.config/plane-herdr 或读写 ~/.local/share/herdr-queue。 */
 export function ensureSafeProcessEnv(): string {
   if (!sharedSafeDir) {
     sharedSafeDir = fs.mkdtempSync(path.join(os.tmpdir(), "plane-herdr-safe-"));

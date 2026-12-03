@@ -1,4 +1,4 @@
-/** 配置：环境变量与 .env / .env.local（路径由 LaunchAgent 的 HERDR_ENV_FILE 注入），本模块是所有模块的唯一常量来源。 */
+/** 配置：环境变量与 .env / .env.local（路径由 LaunchAgent / systemd unit 的 HERDR_ENV_FILE 注入），本模块是所有模块的唯一常量来源。 */
 import os from "node:os";
 import path from "node:path";
 import { loadEnvFile } from "./env-file";

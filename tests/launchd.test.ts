@@ -10,7 +10,7 @@ import {
 } from "../src/launchd.ts";
 import { withTempDir, writeExecutableScript } from "./_helpers.ts";
 
-test("renderLaunchAgent：对 XML 特殊字符与注释双连字符转义，且生成合法 plist 可被 plutil 解析", () => {
+test("renderLaunchAgent：对 XML 特殊字符与注释双连字符转义，且生成合法 plist 可被 plutil 解析", { skip: process.platform !== "darwin" && "plutil 仅在 macOS 上可用" }, () => {
   withTempDir("herdr-plist-", (dir) => {
     const opts = {
       bunPath: "/opt/bin/bun & <v1>",

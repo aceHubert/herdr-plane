@@ -44,6 +44,8 @@ export function cleanupTmpArtifacts(ident: string): void {
 }
 
 export function cleanupTempSimulators(ident: string): void {
+  // 没有 Xcode 的机器（如 Linux）上不会有 iOS 模拟器，直接跳过。
+  if (!Bun.which("xcrun")) return;
   const targetName = `ci-${ident}`;
   try {
     const r = sh(["xcrun", "simctl", "list", "devices", "-j"], 15000);

@@ -11,9 +11,16 @@ FORCE="${FORCE:-0}"
 
 command -v bun >/dev/null 2>&1 || { echo "未找到 bun，请先安装：curl -fsSL https://bun.sh/install | bash"; exit 1; }
 [ -f "$SRC/.env" ] || { echo "未找到 $SRC/.env，请先执行 cp .env.example .env 并填写真实配置"; exit 1; }
+# 调度与 Agent 依赖 git worktree add/remove，git 2.17 以下不支持 worktree remove（如 CentOS 7 自带的 1.8.3）
+read -r GIT_MAJOR GIT_MINOR <<EOF
+$(git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')
+EOF
+if [ "$GIT_MAJOR" -lt 2 ] || { [ "$GIT_MAJOR" -eq 2 ] && [ "$GIT_MINOR" -lt 17 ]; }; then
+  echo "[warn] 当前 $(git --version) 不支持 git worktree remove，worktree 无法创建或回收，请升级到 2.17 以上"
+fi
 
-mkdir -p "$HOME/bin" "$HOME/.local/bin" "$HOME/.config/herdr-core/templates" \
-         "$HOME/Library/LaunchAgents" "$HOME/.local/share/herdr-queue"
+OS="$(uname -s)"
+mkdir -p "$HOME/bin" "$HOME/.local/bin" "$HOME/.config/herdr-core/templates" "$HOME/.local/share/herdr-queue"
 
 # 安装依赖（dotenv 等），随后打包进 bundle
 (cd "$SRC" && bun install --frozen-lockfile >/dev/null) && echo "依赖已就绪"
@@ -31,8 +38,25 @@ ln -sf "$HOME/bin/herdr-ctl" "$HOME/.local/bin/herdr-ctl" \
 # （缺失任意 *_TEMPLATE_COMMAND 时直接报错中止）
 FORCE="$FORCE" bun --no-env-file "$SRC/scripts/install-herdr-templates.ts" --env "$SRC/.env"
 
-# LaunchAgent plist 由脚本生成，只注入 PATH、HOME 与 HERDR_ENV_FILE（指向本仓库 .env）
-bun "$SRC/scripts/gen-launchd.ts" --env "$SRC/.env"
+# 服务配置由脚本生成（macOS：LaunchAgent plist；Linux：systemd unit），只注入 PATH、HOME 与 HERDR_ENV_FILE（指向本仓库 .env）
+bun "$SRC/scripts/gen-service.ts" --env "$SRC/.env"
+
+if [ "$OS" != "Darwin" ]; then
+  UNIT="$HOME/.config/plane-herdr/plane-herdr.service"
+  # 语法校验：systemd-analyze 只报告问题，不修改系统
+  if command -v systemd-analyze >/dev/null 2>&1; then systemd-analyze verify "$UNIT" || true; fi
+  cat <<NEXT
+
+安装完成。剩余手动步骤（详见 LINUX.md）：
+  1. 确认仓库 .env 已无 CHANGEME，之后改 .env 只需 bun run start 重启服务
+  2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
+  3. sudo loginctl enable-linger $(id -un)     # 保留 /run/user/$(id -u)，hc 的 socket 不随 SSH 退出被删除
+  4. sudo systemctl link $UNIT && sudo systemctl enable --now plane-herdr
+  5. 确认 Plane / GitLab 服务器能访问本机 daemon 的地址，并在 Plane、GitLab 后台绑定 Webhook（详见 README「一、安装」）
+  6. 确认各 Agent 会话能完成所需的 Plane / GitLab 操作
+NEXT
+  exit 0
+fi
 
 # 语法校验：bun build 做完整解析检查（daemon / herdr-ctl 已在上面打包时校验过）
 plutil -lint "$HOME/Library/LaunchAgents/com.herdr.mac-daemon.plist"

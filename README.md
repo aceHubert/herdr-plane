@@ -1,4 +1,4 @@
-# plane-herdr：Plane + GitLab + herdr-core 调度系统（Mac 单机版 · Bun）
+# plane-herdr：Plane + GitLab + herdr-core 调度系统（macOS / Linux · Bun）
 
 Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）里拉起开发 Agent
 开发 → 提交 GitLab MR → MR 合并后自动清理 worktree 并关闭 Plane 单；
@@ -232,8 +232,8 @@ flowchart TD
 | `bin/herdr-ctl.ts` | `~/bin/herdr-ctl`（shebang `env bun`，无扩展名直接执行） |
 | `templates/herdr/*.md`（`plane-worker`、`app-worker`、`review-worker`、`merge-reviewer`） | `~/.config/herdr-core/templates/` 下同名文件 |
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
-| `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent 通过 `HERDR_ENV_FILE` 指向它 |
-| `scripts/gen-launchd.ts` 生成 | `~/Library/LaunchAgents/com.herdr.mac-daemon.plist`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
+| `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent（Linux 为 systemd unit）通过 `HERDR_ENV_FILE` 指向它 |
+| `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
 | `src/mod/`（Herdr 面板，TypeScript，`bun run mods` 编译） | `~/.config/herdr-app/mods/plane-herdr/`（不进守护进程 bundle） |
 
 `src/` 模块划分（依赖单向无环：基础设施 → 外部系统访问层 → 调度域 → HTTP 层 → `src/main.ts` 入口；`bin/` 只放 herdr-ctl CLI）：
@@ -249,12 +249,13 @@ src/cleanup.ts       worktree/模拟器回收                src/patrol.ts      
 src/trust.ts         各 Agent CLI 目录信任预置          src/webhooks.ts     Plane/GitLab Webhook 验签与处理
 src/web/             Web 控制台（/ 与 /api/*）
 src/env-file.ts      .env 解析与加载                    src/launchd.ts      LaunchAgent plist 渲染
+                                                        src/systemd.ts      systemd unit 渲染（Linux）
 src/notify.ts        多渠道消息发送                     src/mr-notify.ts    工单/MR 状态多渠道通知（见 docs/notify.md）
 src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 ```
 
 常用命令（见 `package.json`）：`bun run dev`（前台 --watch 开发）、`bun run check`（构建校验）、
-`bun run start`（重启 LaunchAgent）、`bun run logs`（跟踪日志）、`bun run ls`（队列）、
+`bun run start`（重启服务）、`bun run status`（服务状态）、`bun run logs`（跟踪日志）、`bun run ls`（队列）、
 `bun run mods`（编译并安装 Herdr 面板）。
 
 ## 前置条件
@@ -287,6 +288,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.pli
 4. **Webhook 入口**：Plane 与 GitLab 的服务器都要能访问 daemon 的 `HOST:PORT`，后台填写的地址形如
    `http://<Mac 地址>:8901/webhooks/...`（下文记作 `<daemon 入口>`）。Mac 不在公网时如何让它可达
    属于部署环境问题，不在本文范围。
+
+Linux 无界面服务器的安装与运维见 [LINUX.md](LINUX.md)。
 
 ## 二、Workspace 配置（单/多）
 
@@ -357,17 +360,21 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 ## 四、Plane 后台配置
 
-1. **API Token**：每个 workspace 的 Workspace Settings → API tokens 各生成一个，
-   填入 `PLANE_WORKSPACES` 对应项（或单 workspace 的 `PLANE_API_KEY`）。
+1. **API Token**：每个 workspace 各配一个，填入 `PLANE_WORKSPACES` 对应项（或单 workspace 的 `PLANE_API_KEY`）。
+   社区版页面上只能建个人 Token（Profile Settings → API tokens），操作会记在本人名下。
+   要让操作记在 workspace 的机器人账号（`bot_user_...`，类型 `WORKSPACE_SEED`）名下，需在 Plane 容器的
+   Django shell 里用 `APIToken.objects.create(user=<该 workspace 的机器人>, workspace=<workspace>, label="plane-herdr-daemon")` 创建。
+   这种 Token 只能访问所属 workspace，不能跨 workspace 共用。
 2. **Webhook**：每个 workspace 的 Workspace Settings → Webhooks → Add webhook：
    - URL：`<daemon 入口>/webhooks/plane/workspaces/<slug或uuid>`
      （多 workspace 必须用带 key 的路径或各配裸路径；单 workspace 两种都行）
-   - daemon 地址是私网 IP 时，Plane 的 SSRF 防护会拦截投递，需按 IP 放行
+   - daemon 地址是私网 IP 时，Plane 的 SSRF 防护会拦截投递，需按 IP 放行；daemon 与 Plane 同机时，
+     Webhook 不能与 Plane 用同一个主机名，改填 `http://host.docker.internal:8901/...` 并放行该主机名
      （见 `server-deploy/plane-override.env.example`）
    - Events 勾选 **Work items**（创建与更新）
    - 社区版没有按项目或标签的筛选，workspace 内所有工单事件都会投递；只处理部分项目时配置
      `PLANE_WEBHOOK_FILTER`（见「二、Workspace 配置」）
-   - Secret key（`plane_wh_...`）填回 `.env` 并 `launchctl kickstart -k gui/$(id -u)/com.herdr.mac-daemon`
+   - Secret key（`plane_wh_...`）填回 `.env` 并 `bun run start`
 3. **命名约定**：仓库解析优先级为 `repo:xxx` 标签（单条覆盖）→ 项目 description 中首个
    `repo:group/name` 声明（项目级默认，推荐写在这里，新单只打 agent-ready）→ Plane Project 名。
    取到的末段必须与 GitLab 仓库 Path 完全一致（仅 `a-z 0-9 . _ -`），否则 clone 不到。
@@ -411,7 +418,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 完整配置及注释见 [`.env.example`](.env.example)。新增或调整 [`src/config.ts`](src/config.ts) 的环境变量时，同步更新该示例。
 
-守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist 读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run start` 重启即可生效。plist 由 `scripts/gen-launchd.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh` 或 `bun run plist`，再重新 bootstrap。
+守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist（Linux 为 systemd unit）读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run start` 重启即可生效。plist 与 unit 由 `scripts/gen-service.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh` 或 `bun run service`：macOS 再重新 bootstrap，Linux 的 `bun run start` 会先执行 `systemctl daemon-reload`。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
@@ -444,7 +451,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `LOG_RAW_PAYLOAD` | 1 | 联调期记录原始 payload，稳定后改 0 |
 | `FEISHU_WEBHOOK`、`DINGDING_WEBHOOK`、`WEIXIN_WEBHOOK`、`TELEGRAM_*`、`EMAIL_*`、`PUSHPLUS_TOKEN`、`SERVERPUSHKEY` | 空 | 通知渠道凭据；配置了哪个就向哪个发送工单与 MR 状态通知，可多选，见 [通知说明](docs/notify.md) |
 | `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed,blocked,auto_merge_needs_human` | 启用的通知事件，另可选 `merged`、`closed` |
-| `EXTRA_PATH` | 空 | 生成 plist 时追加到 `PATH` 最前面的目录，冒号分隔 |
+| `EXTRA_PATH` | 空 | 生成 plist 或 systemd unit 时追加到 `PATH` 最前面的目录，冒号分隔 |
 | `PORT` | 8901 | 本地监听端口（改端口需同步 Plane/GitLab 后台的 Webhook 地址） |
 
 ## 八、已知限制与后续增强

@@ -1,18 +1,22 @@
 #!/usr/bin/env bun
 /**
- * 生成 ~/Library/LaunchAgents/com.herdr.mac-daemon.plist（install.sh 调用，不启动服务）。
- * 用法：bun scripts/gen-launchd.ts [--env <.env 路径>] [--out <plist 路径>] [--daemon <bundle 路径>]
- * plist 只注入 PATH、HOME 与 HERDR_ENV_FILE，其余配置由 daemon 启动时从 .env 与同目录 .env.local 读取。
+ * 生成守护进程的服务配置（install.sh 调用，不启动服务）：
+ *   macOS：~/Library/LaunchAgents/com.herdr.mac-daemon.plist
+ *   Linux：~/.config/plane-herdr/plane-herdr.service（再用 systemctl link 链接到 /etc/systemd/system/）
+ * 用法：bun scripts/gen-service.ts [--env <.env 路径>] [--out <输出路径>] [--daemon <bundle 路径>]
+ * 只注入 PATH、HOME 与 HERDR_ENV_FILE，其余配置由 daemon 启动时从 .env 与同目录 .env.local 读取。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
 import { envFileChain } from "../src/env-file";
-import { LAUNCH_AGENT_PATH, renderLaunchAgent, resolveStableBunPath } from "../src/launchd";
+import { ENV_FILE_KEY, LAUNCH_AGENT_PATH, renderLaunchAgent, resolveStableBunPath } from "../src/launchd";
+import { renderSystemdUnit, SYSTEMD_UNIT_PATH } from "../src/systemd";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const HOME = os.homedir();
+const IS_MAC = process.platform === "darwin";
 
 function arg(name: string, dft: string): string {
   const i = Bun.argv.indexOf(`--${name}`);
@@ -20,7 +24,7 @@ function arg(name: string, dft: string): string {
 }
 
 const envFile = arg("env", path.join(ROOT, ".env"));
-const out = arg("out", LAUNCH_AGENT_PATH);
+const out = arg("out", IS_MAC ? LAUNCH_AGENT_PATH : SYSTEMD_UNIT_PATH);
 const daemonPath = arg("daemon", path.join(HOME, "bin/herdr_mac_daemon.js"));
 
 if (!fs.existsSync(envFile)) {
@@ -39,7 +43,7 @@ const bun = resolveStableBunPath();
 if (bun.volatile) console.warn(`[warn] bun ${Bun.version} 位于版本目录 ${bun.path}，且未找到同版本的稳定入口。Node/nvm 升级后需重跑 ./install.sh`);
 
 const expand = (p: string) => p.replace(/^~(?=\/|$)/, HOME);
-/** launchd 不加载 shell 配置：PATH 需包含 bun、hc 与 Agent CLI 所在目录。 */
+/** launchd / systemd 都不加载 shell 配置：PATH 需包含 bun、hc 与 Agent CLI 所在目录。 */
 const pathDirs = [
   ...(vars.EXTRA_PATH ?? "").split(":").map(s => s.trim()).filter(Boolean).map(expand),
   path.join(HOME, "bin"),
@@ -48,21 +52,34 @@ const pathDirs = [
   path.dirname(Bun.which("bun") ?? process.execPath),
   path.join(HOME, ".bun/bin"),
   path.join(HOME, ".local/bin"),
-  "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+  ...(IS_MAC ? ["/opt/homebrew/bin"] : []),
+  "/usr/local/bin", "/usr/bin", "/bin",
+  ...(IS_MAC ? [] : ["/usr/local/sbin"]),
+  "/usr/sbin", "/sbin",
 ];
+const pathEnv = [...new Set(pathDirs)].join(":");
 
-const plist = renderLaunchAgent({
-  bunPath: bun.path,
-  daemonPath,
-  envFile,
-  pathEnv: [...new Set(pathDirs)].join(":"),
-  home: HOME,
-  stdoutPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.log"),
-  stderrPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.err.log"),
-});
+const content = IS_MAC
+  ? renderLaunchAgent({
+    bunPath: bun.path,
+    daemonPath,
+    envFile,
+    pathEnv,
+    home: HOME,
+    stdoutPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.log"),
+    stderrPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.err.log"),
+  })
+  : renderSystemdUnit({
+    bunPath: bun.path,
+    daemonPath,
+    envFile,
+    pathEnv,
+    home: HOME,
+    user: os.userInfo().username,
+  }, ENV_FILE_KEY);
 
 fs.mkdirSync(path.dirname(out), { recursive: true });
 const tmp = `${out}.tmp-${process.pid}`;
-fs.writeFileSync(tmp, plist, { mode: 0o644 });
+fs.writeFileSync(tmp, content, { mode: 0o644 });
 fs.renameSync(tmp, out);
 console.log(`已生成: ${out}（配置文件 ${envFile}）`);

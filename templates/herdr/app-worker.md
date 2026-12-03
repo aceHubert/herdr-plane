@@ -20,6 +20,8 @@ Bun 已启动当前 `app-worker` 开发主会话。开发、提交、验收和�
 ## 二、分端构建与测试隔离规范（按任务中的「目标端」执行）
 
 ### 1. iOS（xcodebuild / xcrun simctl）
+- **本机没有 Xcode 时**（`command -v xcrun` 为空，例如 Linux）：跳过 `xcodebuild` 与模拟器步骤，
+  只做本机能运行的检查，并在 commit 说明与 MR 描述中标注「未在 iOS 上编译或运行」。
 - **隔离构建产物**：`xcodebuild` 必须指定 `-derivedDataPath ./build/DerivedData`
   （放在当前 worktree 内，严禁污染全局 DerivedData；提交前确认 `.gitignore` 已忽略 `build/`）。
 - **独立临时模拟器**：

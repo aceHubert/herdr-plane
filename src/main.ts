@@ -47,7 +47,7 @@ function main(): void {
     log(`[warn] 以下环境变量尚未配置：${missing.join(", ")}（服务照常启动，但相应链路不可用）`);
   }
   if (!Bun.which(HC)) {
-    log(`[fatal] PATH 中找不到 ${HC}，LaunchAgent 的 PATH 需包含其安装目录`);
+    log(`[fatal] PATH 中找不到 ${HC}，服务配置（LaunchAgent / systemd unit）的 PATH 需包含其安装目录`);
     process.exit(1);
   }
   initDb();
