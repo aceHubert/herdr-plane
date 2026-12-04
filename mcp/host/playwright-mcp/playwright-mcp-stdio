@@ -1,0 +1,14 @@
+#!/bin/sh
+# MCP stdio 守护。上游服务在客户端断开（标准输入 EOF）后不会自行退出，浏览器会一直开着，
+# 容器也就不会被 docker 的 --rm 回收。这里把标准输入经管道转给服务，读到 EOF 后结束服务。
+FIFO=/tmp/mcp-stdin.$$
+mkfifo "$FIFO"
+playwright-mcp-server < "$FIFO" &
+SRV=$!
+cat > "$FIFO" &
+CAT=$!
+rm -f "$FIFO"
+while kill -0 "$CAT" 2>/dev/null; do sleep 1; done
+kill "$SRV" 2>/dev/null
+wait "$SRV" 2>/dev/null
+exit 0

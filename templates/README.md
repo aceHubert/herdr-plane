@@ -55,7 +55,8 @@ command: codex --no-daemon --sandbox danger-full-access --ask-for-approval never
 - `--sandbox danger-full-access --ask-for-approval never`：关闭沙箱限制与审批弹窗。
 - `-m <model>`：指定模型。
 - `-c model_reasoning_effort="<low|medium|high>"`：推理强度。
-- `--profile <name>`（可选）：加载 `~/.codex/<name>.config.toml` 自定义配置（注意 `launchd` 启动的 `herdr-core` 不加载 login shell，若 profile 依赖环境变量密钥需提前注入）。
+- `--profile <name>`（可选）：加载 `~/.codex/<name>.config.toml` 自定义配置；profile 用 `env_key` 取密钥时，变量取自登录 shell 的导出（hc 核心启动时捕获），Linux 宿主上的限制见 [LINUX.md](../LINUX.md)。
+- 升级提示：Codex 启动时发现新版本会弹提示框，无人值守时卡住会话。在 `~/.codex/config.toml` 设 `check_for_update = false`，已缓存的提示按 [LINUX.md](../LINUX.md) 的办法忽略一次。
 
 ### 3. Claude Code（`claude`）
 
@@ -70,9 +71,11 @@ command: claude --dangerously-skip-permissions
 ```
 
 常用参数：
-- `--dangerously-skip-permissions`：跳过权限确认（也可改用 `--permission-mode <mode>`）。
+- `--dangerously-skip-permissions`：跳过权限确认（也可改用 `--permission-mode <mode>`）。以 root 运行时需在 `~/.claude/settings.json` 的 `env` 中设置 `"IS_SANDBOX": "1"`。
 - `--model <model>`：模型别名或完整名称。
 - `--effort <level>`：会话推理强度。
+
+Claude Code 需要较新版本才向 hc 上报状态：2.1.197 的 `status` 为 `null`，2.1.335 依次上报 `working` → `done`。版本过旧时只能做开发模板；`merge-reviewer` 的完成判定依赖 hc 状态变为 `done`。后台自动升级会打断无人值守的会话，在 `~/.claude/settings.json` 的 `env` 中加 `"DISABLE_AUTOUPDATER": "1"`。
 
 ### 4. Gemini CLI（`gemini`）
 
@@ -158,3 +161,22 @@ command: opencode --auto --standalone
 - `--auto`：自动批准未被显式拒绝的权限请求。
 - `--standalone`：使用独立服务进程运行，避免与后台共享服务冲突。
 - 模型与权限细则在 OpenCode 自身配置中指定（用 `opencode models` 查看可用模型）。
+
+v2 接入自定义网关时，在 `~/.config/opencode/opencode.jsonc` 中声明 provider，密钥直接写在配置里：
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "lj/gpt-6.2-sol",
+  "providers": {
+    "lj": {
+      "name": "LJ CLI Proxy API (US)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "https://cpapi2.mytijian.cn/v1", "apiKey": "<密钥>" },
+      "models": { "gpt-6.2-sol": {}, "gpt-6.2-astra": {} }
+    }
+  }
+}
+```
+
+v2 完成一轮后上报 `idle` 而不是 `done`，不要用于 `merge-reviewer`。

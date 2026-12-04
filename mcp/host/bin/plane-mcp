@@ -1,0 +1,5 @@
+#!/bin/sh
+# Plane MCP 的宿主机默认入口（stdio）。
+# 密钥集中放在 /etc/plane-mcp.env（仅 root 可读），各 Agent 的 MCP 配置只需要引用本命令，不各自保存密钥。
+set -a; . /etc/plane-mcp.env; set +a
+exec /usr/local/bin/plane-mcp-server "$@"

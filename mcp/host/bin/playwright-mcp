@@ -1,0 +1,13 @@
+#!/bin/sh
+# Playwright MCP（ExecuteAutomation playwright-mcp-server）的宿主机默认入口（stdio）。
+# 宿主机是 CentOS 7（glibc 2.17），Chromium 只能跑在容器里：本地镜像 playwright-mcp-exec:1.0.12 由
+# /usr/local/src/playwright-mcp-docker/Dockerfile 构建（镜像内已把浏览器默认改为无界面模式）。
+#   --network host  让浏览器能访问宿主机能访问的内网地址
+#   -i              把 MCP 的 stdio 接进容器
+#   HOME=/srv/playwright-mcp  宿主与容器同路径挂载：截图、PDF、日志都落在宿主的这个目录
+#                             （目录属主须为镜像内用户 pwuser 的 uid:gid 1001:1001），
+#                             工具报出的文件路径在宿主上原样可用
+exec docker run -i --rm --network host --init --shm-size=1g \
+  -e HOME=/srv/playwright-mcp -w /srv/playwright-mcp \
+  -v /srv/playwright-mcp:/srv/playwright-mcp:z \
+  playwright-mcp-exec:1.0.12 playwright-mcp-server "$@"

@@ -352,8 +352,6 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 仓库模板本身不写死默认命令，安装时缺失任意一项会直接报错；推荐示例见 [`.env.example`](.env.example)。
 
-模板中的 Codex 命令若通过 `--profile lj` 使用 `~/.codex/lj.config.toml` 定义的模型服务，需在 Herdr 会话的登录 shell 环境中提供 `LJ_API_KEY`（如在 `~/.bash_profile` 中 `export`）。
-
 使用 `kiro-cli` 且 `command` 带 `--trust-all-tools` 时，Kiro CLI 交互式启动会先弹出默认选中 `No, exit` 的警告框，`hc run --bg` 派发时无人应答，会话会一直停在这一步。先在本机执行一次 `kiro-cli settings chat.disableTrustAllConfirmation true`（写入 `~/.kiro/settings/cli.json`，对本机所有 Kiro 会话生效），此后启动不再弹出。各 CLI 的免确认参数见 [`templates/README.md`](templates/README.md)。
 
 `./install.sh` 与 `bun run templates` 会按 `已有环境变量 > .env.local > .env` 渲染模板并安装到 `~/.config/herdr-core/templates/`（内容变化时自动备份旧文件）。修改 `.env` 中的 `*_TEMPLATE_COMMAND` 后运行 `bun run templates` 即可同步，新启动的会话会采用更新后的命令。运行 `hc templates` 查看已安装的模板。
