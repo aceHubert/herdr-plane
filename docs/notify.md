@@ -73,6 +73,7 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 | --- | --- |
 | `binding.id` | 绑定 ID，可用于 `herdr-ctl` 命令 |
 | `work.ident` / `work.title` | 工单标识 / 工单标题 |
+| `work.assignee` | Plane 工单负责人显示名（发送前从 Plane 实时拉取，多人以 `、` 拼接；无负责人或查询失败时为空） |
 | `work.url` | Plane 工单链接 |
 | `repo` / `branch` / `trunk` | 仓库名 / 源分支 / 目标分支 |
 | `mr.iid` / `mr.url` | MR 编号 / 链接 |
@@ -90,6 +91,7 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 | `needsHuman` | 绑定标记了需人工 |
 | `planeClosed` | `merged` 事件中工单已自动关闭 |
 | `hasMr` | 绑定已关联有效的 MR 编号与链接 |
+| `hasAssignee` | 工单在 Plane 中设置了负责人且解析出有效显示名 |
 
 消息只含工单标题、链接、状态与原因码和本地排查命令，不含 `.env` 中的值、日志或验收报告内容。各渠道应指向有权查看这些项目的群或人。机器人开启关键词校验时，标题须包含该关键词。
 

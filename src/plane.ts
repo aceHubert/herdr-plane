@@ -8,12 +8,12 @@ export class HttpError extends Error {
   constructor(public status: number, msg: string) { super(msg); }
 }
 
-export async function planeApi(cfg: WsCfg, apiPath: string, method = "GET", payload?: unknown) {
+export async function planeApi(cfg: WsCfg, apiPath: string, method = "GET", payload?: unknown, timeoutMs = 8000) {
   const res = await fetch(`${PLANE_URL}${apiPath}`, {
     method,
     headers: { "X-API-Key": cfg.apiKey, "Content-Type": "application/json" },
     body: payload === undefined ? undefined : JSON.stringify(payload),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await res.text();
   if (!res.ok) throw new HttpError(res.status, `Plane API ${apiPath} HTTP ${res.status}`);
@@ -30,6 +30,119 @@ const PROJECT_INFO_CACHE = new Map<string, { name: string; description: string }
 const LABEL_MAP_CACHE = new Map<string, Map<string, string>>(); // "ws:projectId" -> uuid->name
 const DONE_STATE_CACHE = new Map<string, string>();    // "ws:projectId" -> completed state uuid
 const STATE_GROUP_CACHE = new Map<string, Map<string, string>>(); // "ws:projectId" -> stateId -> group
+const MEMBER_MAP_CACHE = new Map<string, Map<string, string>>();  // "ws" -> userId -> displayName
+
+const UUID_RE = /^[0-9a-f-]{32,36}$/i;
+
+/** 按 display_name → first_name + last_name → email 提取成员显示名；兼容嵌套 member 对象。 */
+export function formatPlaneMemberName(raw: any): string {
+  if (!raw || typeof raw !== "object") return "";
+  const u = raw.member && typeof raw.member === "object" ? raw.member : raw;
+  const display = String(u.display_name ?? "").trim();
+  if (display) return display;
+  const full = [String(u.first_name ?? "").trim(), String(u.last_name ?? "").trim()].filter(Boolean).join(" ");
+  if (full) return full;
+  return String(u.email ?? "").trim();
+}
+
+/** 查询并按 workspace 缓存成员 ID -> 显示名映射；优先 workspace members，404 时回退 project members。 */
+export async function getPlaneMemberMap(
+  wsKey: string,
+  projectId = "",
+  forceRefresh = false,
+): Promise<Map<string, string>> {
+  if (!forceRefresh && MEMBER_MAP_CACHE.has(wsKey)) return MEMBER_MAP_CACHE.get(wsKey)!;
+  const mapping = new Map<string, string>();
+  const cfg = wsApiCfg(wsKey);
+  if (!cfg) return mapping;
+  const paths = [`/api/v1/workspaces/${cfg.slug}/members/`];
+  if (projectId) paths.push(`/api/v1/workspaces/${cfg.slug}/projects/${projectId}/members/`);
+  for (const apiPath of paths) {
+    try {
+      const { data } = await planeApi(cfg, apiPath, "GET", undefined, 3000);
+      const rows = Array.isArray(data) ? data : (data?.results ?? []);
+      for (const item of rows) {
+        const u = item?.member && typeof item.member === "object" ? item.member : item;
+        const id = String(u?.id ?? item?.id ?? "").trim();
+        const name = formatPlaneMemberName(item);
+        if (id && name) mapping.set(id, name);
+      }
+      MEMBER_MAP_CACHE.set(wsKey, mapping);
+      return mapping;
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) continue;
+      log(`[warn] 查询 Plane 成员列表失败 ${wsKey}: ${e}`);
+      return mapping;
+    }
+  }
+  return mapping;
+}
+
+/** 查询工单当前负责人显示名列表（去重保序）；优先 expand=assignees，未展开时回退成员缓存；失败静默返回空数组。 */
+export async function getPlaneWorkItemAssignees(
+  wsKey: string,
+  projectId: string,
+  workItemId: string,
+): Promise<string[]> {
+  if (!wsKey || !projectId || !workItemId) return [];
+  const cfg = wsApiCfg(wsKey);
+  if (!cfg) return [];
+  const base = `/api/v1/workspaces/${cfg.slug}/projects/${projectId}`;
+  let data: any = null;
+  for (const sub of ["work-items", "issues"]) {
+    try {
+      const res = await planeApi(cfg, `${base}/${sub}/${workItemId}/?expand=assignees`, "GET", undefined, 3000);
+      data = res.data;
+      break;
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 404) continue;
+      log(`[warn] 查询 Plane 工单负责人失败 ${workItemId}: ${e}`);
+      return [];
+    }
+  }
+  if (!data) return [];
+
+  const rawList = Array.isArray(data.assignees) && data.assignees.length
+    ? data.assignees
+    : (Array.isArray(data.assignee_details) ? data.assignee_details : []);
+  if (!rawList.length) return [];
+
+  const tokens: Array<{ name?: string; id?: string }> = [];
+  const unresolvedIds: string[] = [];
+  for (const item of rawList) {
+    if (item && typeof item === "object") {
+      const name = formatPlaneMemberName(item);
+      if (name) { tokens.push({ name }); continue; }
+      const u = item.member && typeof item.member === "object" ? item.member : item;
+      const id = String(u?.id ?? item?.id ?? "").trim();
+      if (id) { tokens.push({ id }); unresolvedIds.push(id); }
+    } else if (typeof item === "string") {
+      const s = item.trim();
+      if (!s) continue;
+      if (UUID_RE.test(s)) { tokens.push({ id: s }); unresolvedIds.push(s); }
+      else tokens.push({ name: s });
+    }
+  }
+
+  let memberMap: Map<string, string> | null = null;
+  if (unresolvedIds.length) {
+    memberMap = await getPlaneMemberMap(wsKey, projectId, false);
+    if (unresolvedIds.some(id => !memberMap!.has(id))) {
+      memberMap = await getPlaneMemberMap(wsKey, projectId, true);
+    }
+  }
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const t of tokens) {
+    const name = t.name ?? (t.id ? memberMap?.get(t.id) ?? "" : "");
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
 
 export async function getPlaneProjectInfo(wsKey: string, projectId: string): Promise<{ name: string; description: string } | null> {
   if (!projectId) return null;

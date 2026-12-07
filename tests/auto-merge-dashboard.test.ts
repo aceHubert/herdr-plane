@@ -164,10 +164,12 @@ test("Dashboard 页面：方案 A 上下分区、开关隐藏、审核池/审核
 
   const loadFns = (snap: any) => new Function(
     "snap", "esc", "renderTreeNode", "STATUS",
-    `${extractFunction(html, "autoReviewSectionHtml")}
+    `${extractFunction(html, "hasAiReviewExecuted")}
+     ${extractFunction(html, "autoReviewBadge")}
+     ${extractFunction(html, "autoReviewSectionHtml")}
      ${extractFunction(html, "sessionTreeCellHtml")}
      ${extractFunction(html, "rowHtml")}
-     return { autoReviewSectionHtml, sessionTreeCellHtml, rowHtml };`,
+     return { hasAiReviewExecuted, autoReviewBadge, autoReviewSectionHtml, sessionTreeCellHtml, rowHtml };`,
   )(snap, esc, renderTreeNode, STATUS);
 
   // 顶栏：开启才显示审核池；关闭完全不渲染（不出现「自动审核: 关」）。
@@ -184,13 +186,26 @@ test("Dashboard 页面：方案 A 上下分区、开关隐藏、审核池/审核
   assert.doesNotMatch(poolsOff, /审核池/);
   assert.doesNotMatch(poolsOff, /自动审核:\s*关/);
 
-  // 仅审核中显示下半块；waiting/其他非运行态、关闭自动审核均不渲染。
+  // waiting 与未实际派发过 merge-reviewer（round=0 且无 history）的 aborted/needs_human 不显示 AI 审核标签或 [合并审核]。
   const onFns = loadFns(makeSnap(true));
   const waitingCell = onFns.sessionTreeCellHtml({
     ...baseBinding,
     loop_state: { phase: "delivered", round: 1, max_rounds: 3, auto_review: arWaiting },
   });
   assert.doesNotMatch(waitingCell, /\[合并审核\]/);
+  for (const status of ["needs_human", "aborted"]) {
+    const neverRan = { ...arWaiting, status };
+    const cell = onFns.sessionTreeCellHtml({
+      ...baseBinding,
+      loop_state: { phase: "delivered", round: 1, max_rounds: 3, auto_review: neverRan },
+    });
+    const row = onFns.rowHtml({
+      ...baseBinding,
+      loop_state: { phase: "delivered", round: 1, max_rounds: 3, auto_review: neverRan },
+    });
+    assert.doesNotMatch(cell, /\[合并审核\]/, status);
+    assert.doesNotMatch(row, /AI 审核|AI 打回/, status);
+  }
 
   const liveMrv = { address: "t9", name: "mrv-demo-1", state: "live", status: "working", template: "merge-reviewer", children: [] };
   const runningCell = onFns.sessionTreeCellHtml({
@@ -204,12 +219,24 @@ test("Dashboard 页面：方案 A 上下分区、开关隐藏、审核池/审核
   assert.match(runningCell, /abc1234/);
   assert.match(runningCell, /t9/);
 
-  for (const status of ["changes_requested", "merged", "needs_human", "aborted"]) {
-    const cell = onFns.sessionTreeCellHtml({
+  // 已实际调用过 merge-reviewer 并结束的工单，保留 [合并审核] 结果摘要并在附注展示 AI 审核标签（与人工合并区分）。
+  const expectedDone: Record<string, { summary: RegExp; badge: RegExp }> = {
+    merged: { summary: /AI 已合并 · R1 · abc1234/, badge: /p-ai">AI 审核合并/ },
+    changes_requested: { summary: /AI 打回返修 · R1 · abc1234/, badge: /AI 打回返修/ },
+    needs_human: { summary: /AI 转人工 · R1 · abc1234/, badge: /AI 审核转人工/ },
+    aborted: { summary: /已中止 · R1 · abc1234/, badge: /AI 审核中止/ },
+  };
+  for (const [status, exp] of Object.entries(expectedDone)) {
+    const finishedBinding = {
       ...baseBinding,
+      status: status === "merged" ? "merged" : "mr_open",
       loop_state: { phase: "delivered", round: 1, max_rounds: 3, auto_review: { ...arRunning, status } },
-    });
-    assert.doesNotMatch(cell, /\[合并审核\]/, status);
+    };
+    const cell = onFns.sessionTreeCellHtml(finishedBinding);
+    const row = onFns.rowHtml(finishedBinding);
+    assert.match(cell, /\[合并审核\]/, status);
+    assert.match(cell, exp.summary, status);
+    assert.match(row, exp.badge, status);
   }
 
   const offFns = loadFns(makeSnap(false));

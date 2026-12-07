@@ -83,6 +83,28 @@ function positiveInt(value: unknown): number | undefined {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 }
 
+/** 判断工单是否实际调用过独立合并审核（merge-reviewer）；waiting 或未派发过的 aborted/needs_human 不算。 */
+function hasAiReviewExecuted(ar: NonNullable<Binding["loop_state"]>["auto_review"] | undefined): boolean {
+  if (!ar) return false;
+  return ar.status === "running"
+    || ar.status === "merged"
+    || ar.status === "changes_requested"
+    || Number(ar.round ?? 0) > 0
+    || (Array.isArray(ar.history) && ar.history.length > 0);
+}
+
+/** 已结束的 AI 审核结果标签（与网页 autoReviewBadge 相同）。 */
+function autoReviewBadge(
+  ar: NonNullable<Binding["loop_state"]>["auto_review"] | undefined,
+): { label: string; summary: string; color: (typeof C)[keyof typeof C] } | null {
+  if (!ar || ar.status === "running" || ar.status === "waiting" || !hasAiReviewExecuted(ar)) return null;
+  if (ar.status === "merged") return { label: "AI 审核合并", summary: "AI 已合并", color: C.merged };
+  if (ar.status === "changes_requested") return { label: "AI 打回返修", summary: "AI 打回返修", color: C.mr };
+  if (ar.status === "needs_human") return { label: "AI 审核转人工", summary: "AI 转人工", color: C.timeout };
+  if (ar.status === "aborted") return { label: "AI 审核中止", summary: "已中止", color: C.muted };
+  return null;
+}
+
 export class Panel {
   private snapshot: Snapshot | null = null;
   /** 筛选：active、all 或某个状态键。 */
@@ -474,6 +496,8 @@ export class Panel {
     const platform = r.is_app === 1 ? r.platform_hint || "App" : r.is_app === 0 ? r.platform_hint || "General" : "识别中";
     // 附注
     const notes: NativeElement[] = [];
+    const aiBadge = autoReviewBadge(review);
+    if (aiBadge) notes.push(note(aiBadge.label, aiBadge.color));
     if (r.blocked) notes.push(note("终端已阻塞", C.failed));
     if (r.needs_human) notes.push(note("人工处理", C.timeout));
     if (r.fail_reason) notes.push(note(r.fail_reason, C.failed));
@@ -563,20 +587,28 @@ export class Panel {
     return text("—", { color: C.muted });
   }
 
-  /** 合并审核一节，与网页的 autoReviewSectionHtml 相同：审核没在跑、也没有活着的审核终端时不显示。 */
+  /** 合并审核一节，与网页的 autoReviewSectionHtml 相同：运行中显示审核终端树；已结束且跑过 AI 审核时保留结果摘要。 */
   private autoReviewSection(r: Binding, snap: Snapshot): NativeElement | null {
     const ar = r.loop_state?.auto_review;
     const liveTree = r.auto_review_tree?.state === "live";
     const running = ar?.status === "running";
-    if (!liveTree && (!snap.autoMergeEnabled || !running)) return null;
-    const round = ar?.round ?? 0;
-    const maxRounds = snap.autoMergeMaxRounds || round;
+    const round = Number(ar?.round ?? 0);
     const shaText = ar?.head_sha ? ` · ${ar.head_sha.slice(0, 8)}` : "";
+    if (liveTree || (snap.autoMergeEnabled && running)) {
+      const maxRounds = snap.autoMergeMaxRounds || round;
+      return v_flex().gap(4)
+        .child(h_flex().gap(6).items_center()
+          .child(text("[合并审核]", { size: 11, color: C.accent, weight: 600 }))
+          .child(text(`审核中 · R${round}/${maxRounds}${shaText}`, { color: C.muted })))
+        .when(r.auto_review_tree !== null, (e) => e.children(this.nodeRows(r, r.auto_review_tree as SessionNode, "", true)));
+    }
+    const done = autoReviewBadge(ar);
+    if (!done) return null;
+    const roundText = round > 0 ? ` · R${round}` : "";
     return v_flex().gap(4)
       .child(h_flex().gap(6).items_center()
         .child(text("[合并审核]", { size: 11, color: C.accent, weight: 600 }))
-        .child(text(`审核中 · R${round}/${maxRounds}${shaText}`, { color: C.muted })))
-      .when(r.auto_review_tree !== null, (e) => e.children(this.nodeRows(r, r.auto_review_tree as SessionNode, "", true)));
+        .child(text(`${done.summary}${roundText}${shaText}`, { color: C.muted })));
   }
 
   /** 会话树的一个节点和它的子孙，每个节点一行，与网页的 renderTreeNode 相同。 */

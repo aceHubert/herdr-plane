@@ -13,6 +13,13 @@ RUN D=/usr/lib/node_modules/@executeautomation/playwright-mcp-server/dist \
  && sed -i 's/headless = false/headless = true/g' $D/toolHandler.js \
  && sed -i 's/Run browser in headless mode (default: false)/Run browser in headless mode (default: true)/' $D/tools.js \
  && grep -c "headless = true" $D/toolHandler.js
+# 浏览器开 CDP 调试口，Agent 卡住时据此确认页面状态或接手操作（bin/playwright-mcp-debug，用法见 README）。
+# 上游的 launch() 不传 args，这里在全部 launch 调用上补 --remote-debugging-port=0：端口由系统分配，并发会话互不冲突。
+RUN D=/usr/lib/node_modules/@executeautomation/playwright-mcp-server/dist \
+ && sed -i 's/executablePath: executablePath/executablePath: executablePath, args: ["--remote-debugging-port=0"]/g' $D/toolHandler.js \
+ && sed -i 's/launch({ headless })/launch({ headless, args: ["--remote-debugging-port=0"] })/' $D/toolHandler.js \
+ && grep -c 'remote-debugging-port=0' $D/toolHandler.js \
+ && [ "$(grep -c 'remote-debugging-port=0' $D/toolHandler.js)" -eq "$(grep -c 'browserInstance[.]launch(' $D/toolHandler.js)" ]
 # 服务会把日志、录制文件写到工作目录，容器用户需要可写
 WORKDIR /home/pwuser
 USER pwuser

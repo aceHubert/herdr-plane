@@ -30,7 +30,7 @@ test("db：initDb 建表及 dbRun/dbGet/dbAll 基本读写", () => {
   assert.deepEqual(d.notes, [{ author: "alice", note: "@plane fix", handled: 0 }]);
 });
 
-test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 user_version=1", () => {
+test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 user_version=2", () => {
   withTempDir("herdr-db-mig-", (dir) => {
     const dbPath = path.join(dir, "legacy.db");
     const legacy = new Database(dbPath, { create: true });
@@ -64,13 +64,15 @@ test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 
       initDb();
       const ver = dbGet("PRAGMA user_version").user_version;
       const row = dbGet("SELECT status, working_started_at, platform_hint, trunk, needs_human FROM work_bindings WHERE work_item_id = 'wi-old'");
-      console.log(JSON.stringify({ ver, row }));
+      const noteCols = dbGet("SELECT COUNT(*) AS c FROM pragma_table_info('review_notes') WHERE name = 'gitlab_note_id'").c;
+      console.log(JSON.stringify({ ver, row, noteCols }));
       `,
       { QUEUE_DB: dbPath },
     );
     assert.equal(res.exitCode, 0, res.stderr);
     const d = res.json();
-    assert.equal(d.ver, 1);
+    assert.equal(d.ver, 2);
+    assert.equal(d.noteCols, 1);
     assert.deepEqual(d.row, {
       status: "working",
       working_started_at: 500,

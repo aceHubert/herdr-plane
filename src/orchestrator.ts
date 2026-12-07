@@ -257,7 +257,7 @@ function buildMrReviewBatchPrompt(params: {
     `   - action=spawn_new：没有可用 reviewer 时，按返回的 suggested_name 执行 hc run --bg --json --name <suggested_name> --cwd ${row.worktree_path} ${batch.review_template} "<验收任务>" 创建子终端并校验 first_message.sent。\n` +
     `   - 随后带 --batch ${batch.batch_id} --sha "$SHA" --reviewer <reviewer_id> 执行 herdr-ctl review request 与 start-timer，结束本轮对话等待回调。\n` +
     `4. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后带 --batch ${batch.batch_id} 执行 verify（忽略 duplicate / stale）；FAIL 且未达 ${batch.max_rounds} 轮则记录 start-fix 修复并继续复用原 reviewer（必要时替换新子终端）发起复验；同轮异常重试或切换忙/阻塞 reviewer 时带 --sha 与 --reviewer 执行 record-error / replace-attempt。\n` +
-    `5. 仅在取得本批有效 PASS（或 reuse_pass）后，核对 HEAD === SHA 再 git push -u origin ${row.branch} 更新原 MR，在 MR 下以 [Agent] 开头回复，并执行：\n` +
+    `5. 仅在取得本批有效 PASS（或 reuse_pass）后，核对 HEAD === SHA 再 git push -u origin ${row.branch} 更新原 MR，用 herdr-ctl mr comment --binding ${row.id} --body-file <回复文件路径> 回复本批修改与验收结果（正文以 [Agent] 开头；不要自行读取或使用 GitLab Token），并执行：\n` +
     `   herdr-ctl review finish-mr-fix --dir ${artifactDir} --batch ${batch.batch_id} --sha "$(git rev-parse HEAD)" --report <pass_report_path_or_empty> [--reused-pass] --summary "<简短摘要>"\n` +
     `   执行完成后结束当前对话轮次。\n` +
     `6. 若达本批轮次上限仍 FAIL 或执行异常耗尽：严禁推送覆盖原 MR，保留本地提交与报告现场，执行：\n` +

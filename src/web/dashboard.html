@@ -100,6 +100,7 @@
   .p-review { color: var(--mr); border: 1px solid var(--mr); }
   .p-human { color: var(--timeout); border: 1px solid var(--timeout); }
   .p-exited { color: var(--muted); border: 1px solid var(--muted); }
+  .p-ai { color: var(--merged); border: 1px solid var(--merged); }
 
   .run-cell { display: flex; flex-direction: column; gap: 3px; min-width: 90px; }
   .runbar { display: block; height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
@@ -316,19 +317,49 @@ function renderTreeNode(bindingId, node, prefix, isLast) {
   return row + childrenHtml;
 }
 
+function hasAiReviewExecuted(ar) {
+  if (!ar) return false;
+  return ar.status === "running"
+    || ar.status === "merged"
+    || ar.status === "changes_requested"
+    || Number(ar.round || 0) > 0
+    || (Array.isArray(ar.history) && ar.history.length > 0);
+}
+
+function autoReviewBadge(ar) {
+  if (!ar || ar.status === "running" || ar.status === "waiting" || !hasAiReviewExecuted(ar)) return null;
+  if (ar.status === "merged") return { label: "AI 审核合并", cls: "p-ai" };
+  if (ar.status === "changes_requested") return { label: "AI 打回返修", cls: "p-review" };
+  if (ar.status === "needs_human") return { label: "AI 审核转人工", cls: "p-human" };
+  if (ar.status === "aborted") return { label: "AI 审核中止", cls: "p-exited" };
+  return null;
+}
+
 function autoReviewSectionHtml(r) {
   const ar = r.loop_state && r.loop_state.auto_review;
   const liveTree = r.auto_review_tree && r.auto_review_tree.state === "live" ? r.auto_review_tree : null;
-  const running = ar && ar.status === "running";
-  if (!liveTree && (!snap.autoMergeEnabled || !running)) return "";
-  const round = ar ? ar.round : 0;
-  const maxRounds = snap.autoMergeMaxRounds || round;
+  const running = Boolean(ar && ar.status === "running");
+  const round = ar ? Number(ar.round || 0) : 0;
   const shaText = ar && ar.head_sha ? ` · ${esc(ar.head_sha.slice(0, 8))}` : "";
-  const statusHtml = `<span class="muted">审核中 · R${round}/${maxRounds}${shaText}</span>`;
-  const treeHtml = r.auto_review_tree ? renderTreeNode(r.id, r.auto_review_tree, "", true) : "";
-  return `<div class="tree-section">` +
-    `<div class="tree-node"><span class="tree-section-label">[合并审核]</span>${statusHtml}</div>` +
-    `${treeHtml}</div>`;
+  if (liveTree || (snap.autoMergeEnabled && running)) {
+    const maxRounds = snap.autoMergeMaxRounds || round;
+    const statusHtml = `<span class="muted">审核中 · R${round}/${maxRounds}${shaText}</span>`;
+    const treeHtml = r.auto_review_tree ? renderTreeNode(r.id, r.auto_review_tree, "", true) : "";
+    return `<div class="tree-section">` +
+      `<div class="tree-node"><span class="tree-section-label">[合并审核]</span>${statusHtml}</div>` +
+      `${treeHtml}</div>`;
+  }
+  const doneBadge = autoReviewBadge(ar);
+  if (!doneBadge) return "";
+  const summaryMap = {
+    merged: "AI 已合并",
+    changes_requested: "AI 打回返修",
+    needs_human: "AI 转人工",
+    aborted: "已中止",
+  };
+  const roundText = round > 0 ? ` · R${round}` : "";
+  const statusHtml = `<span class="muted">${summaryMap[ar.status] || esc(ar.status)}${roundText}${shaText}</span>`;
+  return `<div class="tree-section"><div class="tree-node"><span class="tree-section-label">[合并审核]</span>${statusHtml}</div></div>`;
 }
 
 function sessionTreeCellHtml(r) {
@@ -387,6 +418,8 @@ function rowHtml(r) {
     timeHtml = `<span class="muted nowrap" data-rel="${r.created_at}"></span>`;
   }
   const notes = [];
+  const aiBadge = autoReviewBadge(ar);
+  if (aiBadge) notes.push(`<span class="pill ${aiBadge.cls}">${aiBadge.label}</span>`);
   if (r.blocked) notes.push('<span class="pill p-blocked">终端已阻塞</span>');
   if (r.needs_human) notes.push('<span class="pill p-human">人工处理</span>');
   if (r.fail_reason) notes.push(`<span class="pill p-blocked">${esc(r.fail_reason)}</span>`);

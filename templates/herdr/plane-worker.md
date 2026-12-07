@@ -105,7 +105,7 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
    ```bash
    herdr-ctl review batch-scope --dir <artifact_dir> --batch <batch_id> --worktree <worktree> --sha "$SHA"
    ```
-   - `mode === "reuse_pass"`（未改代码且当前 `SHA` 已有可信 `PASS` 基线）：无需拉起 reviewer，直接在原 MR 下以 `[Agent]` 开头回复说明，随后执行：
+   - `mode === "reuse_pass"`（未改代码且当前 `SHA` 已有可信 `PASS` 基线）：无需拉起 reviewer，用 `herdr-ctl mr comment --binding <binding_id> --body-file <回复文件路径>` 直接在原 MR 下回复说明（正文以 `[Agent]` 开头；MR 回复一律走该命令，不要自行读取或使用 GitLab Token），随后执行：
      ```bash
      herdr-ctl review finish-mr-fix --dir <artifact_dir> --batch <batch_id> --sha "$SHA" --reused-pass --summary "<一句话摘要>"
      ```
@@ -142,7 +142,7 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
    - 若直接发生超时或报告无效等执行异常且仍可复用原 reviewer，调用 `herdr-ctl review record-error --dir <artifact_dir> --batch <batch_id> --round <r> --attempt <a> --sha "$SHA" --reviewer <reviewer_id> --reason <reason>`，在 `retry_allowed === true` 时以 `next_attempt` 登记 `request` 并重发（若返回 `ignored: true` 说明该异常属于过期请求，直接忽略）。
 5. **批次收尾（更新原 MR 或保留本地交人工）**：
    - `accepted` 且 `next_action === "push_and_finish_mr_fix"`：
-     1. 此时再执行 `git push origin <branch>` 更新**原 MR**（禁止另建 MR），并在原 MR 下以 `[Agent]` 开头回复本批修改与验收结果。
+     1. 此时再执行 `git push origin <branch>` 更新**原 MR**（禁止另建 MR），并用 `herdr-ctl mr comment --binding <binding_id> --body-file <回复文件路径>` 在原 MR 下回复本批修改与验收结果（正文以 `[Agent]` 开头）。
      2. 显式确认批次完成并校验报告/SHA 一致性：
         ```bash
         herdr-ctl review finish-mr-fix --dir <artifact_dir> --batch <batch_id> --sha "$SHA" --report <report_path> --summary "<一句话摘要>"

@@ -148,7 +148,7 @@ flowchart TD
 核心约束：
 - **完全零信任与独立模型**：`merge-reviewer` 以独立顶级终端（`mrv-`）运行，不继承 `plane-worker` 会话树，也不读取 `review-worker` 本地报告。
 - **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
-- **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create` 使用 `GITLAB_TOKEN` 创建 MR；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
+- **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create`、`herdr-ctl mr comment` 使用 `GITLAB_TOKEN` 创建 MR 与回复 MR 评论；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
 
 ## HTTP 路由（Bun.serve 原生 routes）
 
@@ -199,7 +199,7 @@ flowchart TD
   - 状态更新走 WebSocket（`/api/ws`），网页走 SSE；
   - 没有轮询兜底。守护进程需要带上 `/api/ws`，也就是部署本仓库当前的 `src/main.ts`。
 - **打开方式**：
-  - 快捷键：按上一步绑定的快捷键（如 `Cmd+Shift+T`）以悬浮窗口打开，再按一次收起；
+  - 快捷键：按上一步绑定的快捷键（如 `Cmd+Option+T`）以悬浮窗口打开，再按一次收起；
   - 命令面板：呼出 Herdr 命令面板（默认 `Cmd+Shift+P`），执行「plane-herdr 控制台」打开，再执行一次或点右上角 `✕` 收起；
   - 开成一个标签页：`herdr-app do tab.new '{"name":"plane-herdr","mod":"plane-herdr"}'`；
   - 固定在个人布局里：加一块 `{ "type": "block", "content": { "mod": "plane-herdr" } }`。表格最窄 1180 像素，
@@ -436,6 +436,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `PATROL_INTERVAL_MIN` | 60 | 兜底巡检间隔（分钟），负数关闭，`0` 使用默认值 |
 | `POLL_INTERVAL` | 10 | 空闲时槽位巡检间隔（秒） |
 | `GITLAB_GROUP` | 空 | 所有仓库同一群组时填写，免去 API 搜索 |
+| `GITLAB_POLL_INTERVAL_SEC` | 0 | GitLab 活跃 MR 主动拉取间隔（秒）；`0` 关闭（默认），Webhook 进不到内网时设为正整数（如 `30`）定时拉取合并/关闭状态与评论，无活跃 MR 时 0 请求 |
 | `GITLAB_TOKEN` | 空 | 开发角色 PAT，需 `api` 权限：仓库/项目查询、创建 MR、MR 对账；单角色部署也用于审核合并 |
 | `GITLAB_MERGE_TOKEN` | 空 | 审核角色 PAT，需 `api` 权限：独立审核查询、评论与合并；留空回退 `GITLAB_TOKEN` |
 | `AUTO_MERGE_ENABLED` | 0 | 纯全局独立审核/自动合并开关；`1` 启用，默认关闭 |
@@ -463,14 +464,10 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 - **一个 Work Item 只绑一个仓库**（取第一个 `repo:` 标签，否则项目 description 首个
   `repo:` 声明，再否则 Project 名）。
   跨仓联调请拆成两条 Work Item；如需 fanout 可在 `enqueueWorkBinding` 里展开多个绑定。
-- **掉线推送按既定决策直接忽略**（Plane/GitLab webhook 失败会各自重试几次）。
-  双向兜底已内置，巡检每 `PATROL_INTERVAL_MIN`（默认 60）分钟一轮（启动 15s 后先跑）：
-  **GitLab 侧先做 MR 状态对账** —— `mr_open` 绑定查 GitLab API，实际已 merged/closed 的
-  按对应事件补收尾（清 worktree、杀会话、关单），与真实 webhook 走同一代码路径；
-  **Plane 侧再补漏** —— 扫带 `agent-ready` 但**从未有过绑定**的工单自动补入队
-  （已 merged/closed 的绑定视为终态不复活，completed/cancelled 工单跳过，
-  依赖门控在 dispatch 时照常拦截）。
-  手动补救：`herdr-ctl sync`（或 `bun run sync`）立即对账一次。
+- **内网无 Webhook 或掉线推送兜底**：
+  - **GitLab 侧**：默认依赖 `/webhooks/gitlab` 推送（`GITLAB_POLL_INTERVAL_SEC=0`，不发额外请求）。如果 GitLab 推送进不到内网，在 `.env` 开启 `GITLAB_POLL_INTERVAL_SEC=30`（或 `60`），守护进程只针对本地 SQLite 中带 `mr_iid` 的活跃绑定定时拉取 MR 状态（合并/关闭自动收口）和 `@plane` 评论（按 `gitlab_note_id` 幂等去重入库），无活跃 MR 时 0 请求；与 Webhook 并存时也不会重复触发。
+  - **Plane 侧**：兜底巡检每 `PATROL_INTERVAL_MIN`（默认 60，内网无 Plane Webhook 时可调小如 `1`）分钟一轮（启动 15s 后先跑），扫带 `agent-ready` 但**从未有过绑定**的工单自动补入队（已 merged/closed 的绑定视为终态不复活，completed/cancelled 工单跳过，依赖门控在 dispatch 时照常拦截）。
+  - 手动补救：`herdr-ctl sync`（或 `bun run sync`）立即对账一次。
 - 旧版 Plane CE 的 API 路径可能是 `issues` 而非 `work-items`：关单函数已做 404 回退，
   日志会标注实际使用的路径。
 - hc 终端名限 32 字符小写：超长 ident 自动回退 `plane-b<id>`。

@@ -13,8 +13,9 @@
  * 验收协议命令（零 SQLite 读写，供 plane-worker 推进本地闭环与恢复）:
  *   herdr-ctl review batch-scope|select-reviewer|request|start-timer|timer-worker|verify|start-fix|record-commit|record-error|replace-attempt|cleanup-reviewer|prepare-delivery|record-delivered|finish-mr-fix|fail-mr-fix|inspect ...
  *
- * 独立合并审核写出口（供 merge-reviewer 调用，写前复核 DB/GitLab/人类活动）:
- *   herdr-ctl mr create|merge|request-changes|escalate ...
+ * GitLab MR 写出口（供开发 Agent 与 merge-reviewer 调用）:
+ *   herdr-ctl mr create|comment ...              开发角色：创建 MR、返修完成后在 MR 下回复
+ *   herdr-ctl mr merge|request-changes|escalate  合并审核角色，写前复核 DB/GitLab/人类活动
  */
 import { Database } from "bun:sqlite";
 import os from "node:os";
@@ -25,6 +26,7 @@ import { ARTIFACTS_ROOT, HC } from "../src/config";
 import { hcLsAll } from "../src/hc";
 import {
   createMergeRequest,
+  createMergeRequestReply,
   createMergeReviewNote,
   evaluateMergeReviewCiGate,
   getMergeRequestHumanActivity,
@@ -621,7 +623,68 @@ async function executeMrCreateCommand(
   }
 }
 
-/** herdr-ctl mr create|merge|request-changes|escalate 的可测试实现。 */
+/** 开发 Agent 的 MR 回复出口：按绑定定位已创建的 MR，用开发角色 Token 发表以 [Agent] 开头的评论
+ * （MR 评论返修完成后向 MR 说明本批修改与验收结果）。不要求绑定处于 mr_open，也不消耗待处理评论。 */
+async function executeMrCommentCommand(
+  flags: Record<string, string | boolean>,
+): Promise<MrCommandResult> {
+  const bindingId = requireInt(flags, "binding");
+  const bodyFile = optStr(flags, "body-file");
+  let body: string;
+  if (bodyFile) {
+    try {
+      body = fs.readFileSync(bodyFile, "utf8").trim();
+    } catch (e) {
+      return {
+        exitCode: 1,
+        payload: { ok: false, error: `读取 --body-file 失败: ${e instanceof Error ? e.message : String(e)}` },
+      };
+    }
+  } else {
+    const inline = optStr(flags, "body");
+    if (inline === undefined) {
+      return { exitCode: 2, payload: { ok: false, error: "缺少参数 --body-file 或 --body" } };
+    }
+    body = inline;
+  }
+  if (!body) {
+    return { exitCode: 2, payload: { ok: false, error: "--body-file 或 --body 内容为空" } };
+  }
+
+  const db = openDb();
+  try {
+    const row = getBinding(db, bindingId);
+    if (!row) {
+      return { exitCode: 1, payload: { ok: false, error: `未找到绑定 ID: ${bindingId}` } };
+    }
+    const projectId = Number(row.gitlab_project_id ?? 0);
+    const mrIid = Number(row.mr_iid ?? 0);
+    if (!projectId || !mrIid) {
+      return { exitCode: 1, payload: { ok: false, error: "绑定缺少 gitlab_project_id 或 mr_iid（MR 尚未创建）" } };
+    }
+    const posted = await createMergeRequestReply({ projectId, mrIid, body });
+    if (!posted.ok) {
+      return { exitCode: 1, payload: { ok: false, error: `评论发表失败: ${posted.error}`, status: posted.status } };
+    }
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        action: "commented",
+        binding: bindingId,
+        iid: mrIid,
+        mr: mrIid,
+        mrUrl: String(row.mr_url ?? ""),
+        projectId,
+        noteId: posted.noteId,
+      },
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** herdr-ctl mr create|comment|merge|request-changes|escalate 的可测试实现。 */
 export async function executeMrCommand(args: string[]): Promise<MrCommandResult> {
   const [sub, ...rest] = args;
   const f = parseFlags(rest);
@@ -632,6 +695,7 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
         ok: true,
         usage: [
           "herdr-ctl mr create --binding <id> --title <text> --description-file <path>",
+          "herdr-ctl mr comment --binding <id> --body-file <path>   （或 --body <text>；正文自动以 [Agent] 开头）",
           "herdr-ctl mr merge --binding <id> --sha <sha> --summary <text>",
           "herdr-ctl mr request-changes --binding <id> --sha <sha> --comment-file <path>",
           "herdr-ctl mr escalate --binding <id> --sha <sha> --reason <text>",
@@ -640,6 +704,7 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
     };
   }
   if (sub === "create") return executeMrCreateCommand(f);
+  if (sub === "comment") return executeMrCommentCommand(f);
   if (!["merge", "request-changes", "escalate"].includes(sub)) {
     return { exitCode: 2, payload: { ok: false, error: `未知 mr 子命令: ${sub}` } };
   }

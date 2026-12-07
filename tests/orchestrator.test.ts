@@ -207,6 +207,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       const notifyDeps = {
         env: { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test" },
         events: new Set(["delivered", "blocked"]),
+        fetchAssignees: async () => [],
         kit: {
           async pushMessage(factory, { channels }) {
             for (const ch of channels) sent.push({ ch, msg: await factory(ch) });
@@ -398,6 +399,7 @@ test("reconcileAndDispatchMrOpen：空闲主会话 blocked 且有待发评论时
       const notifyDeps = {
         env: { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test" },
         events: new Set(["blocked"]),
+        fetchAssignees: async () => [],
         kit: {
           async pushMessage(factory, { channels }) {
             for (const ch of channels) sent.push(await factory(ch));

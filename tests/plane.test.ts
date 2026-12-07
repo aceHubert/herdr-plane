@@ -133,3 +133,107 @@ test("plane：API 调用、标签归一化、状态查询缓存、关单/评论 
   assert.equal(d.closedViaIssues, true);
   assert.deepEqual(d.all, [1, 2, 3]);
 });
+
+test("plane：工单负责人查询（expand 展开、404 回退、UUID 成员缓存与未命中刷新、异常降级）", () => {
+  const res = runIsolated(
+    `
+    import { formatPlaneMemberName, getPlaneWorkItemAssignees } from "./src/plane.ts";
+
+    const requests = [];
+    let memberRound = 0;
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      requests.push(u);
+
+      // 1. 直接展开 assignees 对象
+      if (u.endsWith("/work-items/wi-expanded/?expand=assignees")) {
+        return new Response(JSON.stringify({
+          id: "wi-expanded",
+          assignees: [
+            { id: "11111111-1111-1111-1111-111111111111", display_name: "hubert", first_name: "Hubert", last_name: "Xiang", email: "h@x.com" },
+            { id: "22222222-2222-2222-2222-222222222222", display_name: "", first_name: "Alice", last_name: "Wu", email: "a@x.com" },
+            { id: "33333333-3333-3333-3333-333333333333", display_name: "", first_name: "", last_name: "", email: "bob@x.com" },
+          ],
+        }), { status: 200 });
+      }
+      // 2. work-items 404 回退 issues，返回 UUID 数组
+      if (u.includes("/work-items/wi-uuid/")) {
+        return new Response("not found", { status: 404 });
+      }
+      if (u.endsWith("/issues/wi-uuid/?expand=assignees")) {
+        return new Response(JSON.stringify({
+          id: "wi-uuid",
+          assignees: [
+            "11111111-1111-1111-1111-111111111111",
+            "44444444-4444-4444-4444-444444444444",
+          ],
+        }), { status: 200 });
+      }
+      if (u.endsWith("/issues/wi-new-member/?expand=assignees") || u.endsWith("/work-items/wi-new-member/?expand=assignees")) {
+        return new Response(JSON.stringify({
+          id: "wi-new-member",
+          assignees: ["55555555-5555-5555-5555-555555555555"],
+        }), { status: 200 });
+      }
+      if (u.endsWith("/members/")) {
+        memberRound++;
+        const base = [
+          { id: "11111111-1111-1111-1111-111111111111", display_name: "hubert" },
+          { member: { id: "44444444-4444-4444-4444-444444444444", first_name: "Carol", last_name: "" } },
+        ];
+        if (memberRound >= 2) {
+          base.push({ id: "55555555-5555-5555-5555-555555555555", display_name: "dave" });
+        }
+        return new Response(JSON.stringify({ results: base }), { status: 200 });
+      }
+      if (u.includes("/wi-empty/")) {
+        return new Response(JSON.stringify({ id: "wi-empty", assignees: [] }), { status: 200 });
+      }
+      return new Response("server error", { status: 500 });
+    };
+
+    const expanded = await getPlaneWorkItemAssignees("ws", "p1", "wi-expanded");
+    const memberCallsAfterExpanded = requests.filter(r => r.endsWith("/members/")).length;
+    const byUuid = await getPlaneWorkItemAssignees("ws", "p1", "wi-uuid");
+    const byUuidAgain = await getPlaneWorkItemAssignees("ws", "p1", "wi-uuid");
+    const memberCallsCached = requests.filter(r => r.endsWith("/members/")).length;
+    const refreshed = await getPlaneWorkItemAssignees("ws", "p1", "wi-new-member");
+    const empty = await getPlaneWorkItemAssignees("ws", "p1", "wi-empty");
+    const errored = await getPlaneWorkItemAssignees("ws", "p1", "wi-boom");
+
+    console.log(JSON.stringify({
+      formatted: [
+        formatPlaneMemberName({ display_name: "hubert", first_name: "H", email: "a@b.c" }),
+        formatPlaneMemberName({ member: { first_name: "Ada", last_name: "Lovelace" } }),
+        formatPlaneMemberName({ email: "only@mail.com" }),
+        formatPlaneMemberName(null),
+      ],
+      expanded,
+      memberCallsAfterExpanded,
+      byUuid,
+      byUuidAgain,
+      memberCallsCached,
+      refreshed,
+      empty,
+      errored,
+    }));
+    `,
+    {
+      QUEUE_DB: ":memory:",
+      PLANE_URL: "https://plane.example.invalid",
+      PLANE_WORKSPACE: "ws",
+      PLANE_API_KEY: "test-key",
+    },
+  );
+  assert.equal(res.exitCode, 0, res.stderr);
+  const d = res.json();
+  assert.deepEqual(d.formatted, ["hubert", "Ada Lovelace", "only@mail.com", ""]);
+  assert.deepEqual(d.expanded, ["hubert", "Alice Wu", "bob@x.com"]);
+  assert.equal(d.memberCallsAfterExpanded, 0);
+  assert.deepEqual(d.byUuid, ["hubert", "Carol"]);
+  assert.deepEqual(d.byUuidAgain, ["hubert", "Carol"]);
+  assert.equal(d.memberCallsCached, 1);
+  assert.deepEqual(d.refreshed, ["dave"]);
+  assert.deepEqual(d.empty, []);
+  assert.deepEqual(d.errored, []);
+});

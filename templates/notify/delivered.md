@@ -1,5 +1,8 @@
 {{#needsHuman}}MR 需人工审查{{/needsHuman}}{{^needsHuman}}MR 待审核{{/needsHuman}}｜{{repo}} !{{mr.iid}}
 **{{work.title}}**
+{{#hasAssignee}}
+负责人：{{work.assignee}}
+{{/hasAssignee}}
 工单：[{{work.ident}}]({{work.url}})
 MR：[!{{mr.iid}}]({{mr.url}})　{{branch}} → {{trunk}}　提交 {{commit.shortSha}}
 {{#needsHuman}}

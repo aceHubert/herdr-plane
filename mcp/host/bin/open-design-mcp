@@ -1,0 +1,10 @@
+#!/bin/sh
+# OpenDesign MCP 的宿主机默认入口（stdio）。
+# OpenDesign 以 Docker 部署在宿主机上（compose 文件 /srv/od/stack/docker-compose.yml），daemon 跑在
+# od-open-design 容器里，7456 端口只在容器网络内监听。OD 自带的 MCP 服务是一个 stdio 代理，把工具调用
+# 转发给 daemon，所以放进同一个容器里运行，再把 stdio 接出来：宿主机不需要 Node，也不用把端口映射出来。
+#   -i              把 MCP 的 stdio 接进容器
+#   --daemon-url    显式指定 daemon 地址：启动时不再做 IPC 发现，daemon 没起来时也不会尝试另拉一个
+#   OD_DATA_DIR     与容器内 `od mcp install codex --print` 给出的配置保持一致；换镜像版本后以它为准
+exec docker exec -i -w /app -e OD_DATA_DIR=/app/.od od-open-design \
+  node /app/apps/daemon/dist/cli.js mcp --daemon-url http://127.0.0.1:7456

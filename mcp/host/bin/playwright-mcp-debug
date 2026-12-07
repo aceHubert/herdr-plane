@@ -1,0 +1,40 @@
+#!/bin/sh
+# 列出运行中的 Playwright MCP 容器及其浏览器的 CDP 调试端口，Agent 卡住时据此确认页面状态或接手操作。
+# 镜像里的 Chromium 以 --remote-debugging-port=0 启动：端口由系统分配，并发会话互不冲突，实际端口写在
+# 浏览器临时资料目录的 DevToolsActivePort 里。浏览器在 Agent 第一次导航时才启动，此前没有端口。
+# 查看方法见同目录上级的 README「调试」一节。
+set -eu
+
+IMAGE_PREFIX="${PLAYWRIGHT_MCP_IMAGE_PREFIX:-playwright-mcp-exec}"
+
+# $1 = 容器 ID；浏览器尚未启动时输出为空
+port_of() {
+  docker exec "$1" sh -c 'f=$(ls -t /tmp/playwright_chromiumdev_profile-*/DevToolsActivePort 2>/dev/null | head -n 1); [ -n "$f" ] && head -n 1 "$f" || true' 2>/dev/null || true
+}
+
+# $1 = 调试端口；每行输出一个「页面标题  地址」
+pages_of() {
+  curl -s --max-time 3 "http://127.0.0.1:$1/json/list" 2>/dev/null | awk '
+    /"title":/ { t = $0; sub(/^[^:]*: *"/, "", t); sub(/",? *$/, "", t) }
+    /"type":/ { ty = $0; sub(/^[^:]*: *"/, "", ty); sub(/",? *$/, "", ty) }
+    /"url":/ { u = $0; sub(/^[^:]*: *"/, "", u); sub(/",? *$/, "", u); if (ty == "page") print t "  " u }' || true
+}
+
+list=$(docker ps --filter status=running --format '{{.ID}}|{{.Image}}|{{.RunningFor}}' \
+  | awk -F'|' -v p="$IMAGE_PREFIX:" '$2 ~ "^" p')
+if [ -z "$list" ]; then
+  echo "没有运行中的 Playwright MCP 容器"
+  exit 0
+fi
+
+printf '%s\n' "$list" | while IFS='|' read -r id image since; do
+  port=$(port_of "$id")
+  if [ -n "$port" ]; then
+    printf '%s  %s  端口 %s\n' "$id" "$since" "$port"
+    pages_of "$port" | sed 's/^/    /'
+  else
+    printf '%s  %s  浏览器尚未启动\n' "$id" "$since"
+  fi
+done
+echo
+echo "查看画面：ssh -L 9222:127.0.0.1:<端口> <宿主机>，Chrome 打开 chrome://inspect（见 README「调试」）"

@@ -9,6 +9,7 @@ import { NOTIFY_EVENTS, NOTIFY_TEMPLATE_DIR, PLANE_URL, WORKSPACES, type NotifyE
 import { dbAll, dbGet, dbRun } from "./db";
 import { log } from "./log";
 import { NotificationKit, configuredChannels, type Channel, type NotifyMessage } from "./notify";
+import { getPlaneWorkItemAssignees } from "./plane";
 import { bindingArtifactDir, readLoopState } from "./review_protocol";
 import autoMergeNeedsHumanTpl from "../templates/notify/auto_merge_needs_human.md" with { type: "text" };
 import blockedTpl from "../templates/notify/blocked.md" with { type: "text" };
@@ -119,6 +120,8 @@ export type NotifyDetail = {
   /** 事件内区分同一绑定多次发生的标识（MR IID、返修批次、启动时间等）。 */
   key: string | number;
   planeClosed?: boolean;
+  /** 可选覆盖的 Plane 负责人显示名（多人用「、」拼接）；省略时在后台发送前实时从 Plane 查询。 */
+  assignee?: string;
   /** blocked 事件：卡住或需接入的终端地址、名称与简短中文原因。 */
   terminalId?: string;
   terminalName?: string;
@@ -142,10 +145,12 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
   const slug = WORKSPACES.get(row.plane_workspace)?.slug || row.plane_workspace || "";
   const workUrl = PLANE_URL && slug && row.plane_project_id && row.work_item_id
     ? `${PLANE_URL}/${slug}/projects/${row.plane_project_id}/issues/${row.work_item_id}/` : "";
+  const assignee = String(detail.assignee ?? "").trim();
   const raw: Record<string, string> = {
     "binding.id": String(row.id ?? ""),
     "work.ident": String(row.ident ?? ""),
     "work.title": String(row.prompt_title || row.ident || ""),
+    "work.assignee": assignee,
     "repo": String(row.repo_name ?? ""),
     "branch": String(row.branch ?? ""),
     "trunk": String(row.trunk ?? ""),
@@ -170,6 +175,7 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     needsHuman: Number(row.needs_human ?? 0) === 1,
     planeClosed: Boolean(detail.planeClosed),
     hasMr: Boolean(row.mr_iid != null && String(row.mr_iid) !== "" && mrUrl),
+    hasAssignee: Boolean(assignee),
   };
   return { raw, urls, flags };
 }
@@ -193,6 +199,7 @@ export type NotifierDeps = {
   templateDir?: string;
   artifactsRoot?: string;
   now?: () => number;
+  fetchAssignees?: (wsKey: string, projectId: string, workItemId: string) => Promise<string[]>;
 };
 
 let defaultKit: NotificationKit | null = null;
@@ -236,9 +243,22 @@ export function notifyBinding(row: BindingRow | null | undefined, event: NotifyE
   };
 
   return (async () => {
+    let assignee = detail.assignee;
+    if (assignee === undefined && row.plane_workspace && row.plane_project_id && row.work_item_id) {
+      try {
+        const names = await (deps.fetchAssignees ?? getPlaneWorkItemAssignees)(
+          String(row.plane_workspace),
+          String(row.plane_project_id),
+          String(row.work_item_id),
+        );
+        assignee = names.filter(Boolean).join("、");
+      } catch {
+        assignee = "";
+      }
+    }
     let message: { title: string; markdown: string; plain: string };
     try {
-      const { raw, urls, flags } = buildContext(row, event, detail, deps.artifactsRoot);
+      const { raw, urls, flags } = buildContext(row, event, { ...detail, assignee }, deps.artifactsRoot);
       message = renderVariants(loadTemplate(event, deps.templateDir), raw, urls, flags);
     } catch {
       for (const channel of claimed) finish(channel, "failed", "INVALID_MESSAGE");

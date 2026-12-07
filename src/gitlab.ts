@@ -1,5 +1,5 @@
-/** GitLab：主分支探测 / 项目 ID 解析 / MR 交付核对 + PAT 搜 clone URL + MR / Note Webhook 事件处理。 */
-import { ACTIVE_STATUSES, dbGet, dbRun } from "./db";
+/** GitLab：主分支探测 / 项目 ID 解析 / MR 交付核对 + PAT 搜 clone URL + MR / Note Webhook 事件处理与主动轮询。 */
+import { ACTIVE_STATUSES, dbAll, dbGet, dbRun } from "./db";
 import { cleanupBindingTerminals, cleanupBindingWorkspace, saveBindingResumeSnapshot } from "./cleanup";
 import {
   AUTO_MERGE_DELETE_SOURCE_BRANCH,
@@ -360,6 +360,11 @@ export function resolveMergeGitlabToken(): string {
   return GITLAB_MERGE_TOKEN || GITLAB_TOKEN;
 }
 
+/** 通用只读轮询 Token：优先开发角色 GITLAB_TOKEN（覆盖全部项目），留空再回退 GITLAB_MERGE_TOKEN。 */
+export function resolveReadGitlabToken(): string {
+  return GITLAB_TOKEN || GITLAB_MERGE_TOKEN;
+}
+
 export type MergeRequestReviewSnapshot = {
   iid: number;
   projectId: number;
@@ -408,20 +413,25 @@ export type MergeRequestReviewResult =
   | { ok: true; mr: MergeRequestReviewSnapshot }
   | { ok: false; status: number; error: string };
 
-function mergeTokenReady(): { ok: true; token: string } | { ok: false; status: number; error: string } {
-  const token = resolveMergeGitlabToken();
+function tokenReady(explicitToken?: string): { ok: true; token: string } | { ok: false; status: number; error: string } {
+  const token = explicitToken ?? resolveMergeGitlabToken();
   if (!GITLAB_URL || !token) {
     return { ok: false, status: 0, error: "GITLAB_URL 或 GITLAB_MERGE_TOKEN/GITLAB_TOKEN 未配置" };
   }
   return { ok: true, token };
 }
 
-/** 查询独立审核所需的 MR 实时详情（含 head_pipeline，保留 null 以区分无 CI）。 */
+function mergeTokenReady(): { ok: true; token: string } | { ok: false; status: number; error: string } {
+  return tokenReady();
+}
+
+/** 查询 MR 实时详情（含 head_pipeline，保留 null 以区分无 CI）；可传入自定义 token。 */
 export async function getMergeRequestReviewState(params: {
   projectId: number;
   mrIid: number;
+  token?: string;
 }): Promise<MergeRequestReviewResult> {
-  const ready = mergeTokenReady();
+  const ready = tokenReady(params.token);
   if (!ready.ok) return ready;
   try {
     const res = await fetch(
@@ -514,6 +524,26 @@ async function fetchGitlabPages(
   return { ok: true, items };
 }
 
+export type MergeRequestNotesResult =
+  | { ok: true; notes: any[] }
+  | { ok: false; status: number; error: string };
+
+/** 分页拉取 MR 全部评论（升序），供无 Webhook 场景主动拉取评论返修使用。 */
+export async function listMergeRequestNotes(params: {
+  projectId: number;
+  mrIid: number;
+  token?: string;
+}): Promise<MergeRequestNotesResult> {
+  const ready = tokenReady(params.token ?? resolveReadGitlabToken());
+  if (!ready.ok) return ready;
+  const res = await fetchGitlabPages(
+    `/projects/${params.projectId}/merge_requests/${params.mrIid}/notes?sort=asc&order_by=created_at&per_page=100`,
+    ready.token,
+  );
+  if (!res.ok) return res;
+  return { ok: true, notes: res.items };
+}
+
 /** 探测真实人类评论（不要求 @plane）与未解决讨论；[Agent] 与 system note 一律忽略。 */
 export async function getMergeRequestHumanActivity(params: {
   projectId: number;
@@ -566,21 +596,20 @@ export type MergeReviewNoteResult =
   | { ok: true; noteId: number }
   | { ok: false; status: number; error: string };
 
-/** 发表带审计前缀的独立审核评论。 */
-export async function createMergeReviewNote(params: {
+/** 以给定 Token 在 MR 下发表一条评论。 */
+async function postMergeRequestNote(params: {
   projectId: number;
   mrIid: number;
   body: string;
+  token: string;
 }): Promise<MergeReviewNoteResult> {
-  const ready = mergeTokenReady();
-  if (!ready.ok) return ready;
   try {
     const res = await fetch(
       `${GITLAB_URL}/api/v4/projects/${params.projectId}/merge_requests/${params.mrIid}/notes`,
       {
         method: "POST",
         headers: {
-          "PRIVATE-TOKEN": ready.token,
+          "PRIVATE-TOKEN": params.token,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ body: params.body }),
@@ -594,6 +623,35 @@ export async function createMergeReviewNote(params: {
   } catch (e) {
     return { ok: false, status: 0, error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** 发表带审计前缀的独立审核评论。 */
+export async function createMergeReviewNote(params: {
+  projectId: number;
+  mrIid: number;
+  body: string;
+}): Promise<MergeReviewNoteResult> {
+  const ready = mergeTokenReady();
+  if (!ready.ok) return ready;
+  return postMergeRequestNote({ ...params, token: ready.token });
+}
+
+/** 开发 Agent 的 MR 回复出口：用开发角色 GITLAB_TOKEN（留空回退审核 Token）发表评论，正文强制以 [Agent] 开头，
+ * 以免 Agent 自行读取 Token，也保证回复不会被评论返修当作人工意见再次触发。 */
+export async function createMergeRequestReply(params: {
+  projectId: number;
+  mrIid: number;
+  body: string;
+}): Promise<MergeReviewNoteResult> {
+  const ready = tokenReady(GITLAB_TOKEN || GITLAB_MERGE_TOKEN);
+  if (!ready.ok) return ready;
+  const text = String(params.body ?? "").trim();
+  return postMergeRequestNote({
+    projectId: params.projectId,
+    mrIid: params.mrIid,
+    body: text.startsWith("[Agent]") ? text : `[Agent] ${text}`,
+    token: ready.token,
+  });
 }
 
 export type MergeRequestMergeResult =
@@ -798,13 +856,61 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
   }
 }
 
+function normalizeNoteId(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/** 统一评论过滤与幂等入库（Webhook 与主动轮询共用）：真正写入新行时唤醒调度循环并返回 true。 */
+export function recordReviewNote(params: {
+  bindingId: number;
+  author: string;
+  fileLoc: string;
+  noteText: string;
+  noteUrl: string;
+  gitlabNoteId?: number | null;
+  createdAt?: number;
+  source?: "webhook" | "poll";
+}): boolean {
+  const noteText = String(params.noteText ?? "").trim();
+  if (!noteText || noteText.startsWith("[Agent]")) return false;
+  if (REVIEW_TRIGGER_KEYWORD && !noteText.includes(REVIEW_TRIGGER_KEYWORD)) return false;
+
+  const author = String(params.author ?? "");
+  const fileLoc = String(params.fileLoc ?? "");
+  const noteUrl = String(params.noteUrl ?? "");
+  const noteId = normalizeNoteId(params.gitlabNoteId);
+  const createdAt = params.createdAt ?? (Date.now() / 1000);
+
+  if (noteId !== null) {
+    if (dbGet("SELECT 1 FROM review_notes WHERE gitlab_note_id = ? LIMIT 1", noteId)) {
+      return false;
+    }
+    // 兼容升级前无 gitlab_note_id 的历史记录：按同绑定+作者+正文匹配回填 ID，避免首次开启轮询重复触发返修。
+    const legacy = dbGet(
+      "SELECT id FROM review_notes WHERE binding_id = ? AND gitlab_note_id IS NULL AND author = ? AND note = ? LIMIT 1",
+      params.bindingId, author, noteText,
+    );
+    if (legacy) {
+      dbRun("UPDATE review_notes SET gitlab_note_id = ? WHERE id = ?", noteId, legacy.id);
+      return false;
+    }
+  }
+
+  const res = dbRun(
+    "INSERT OR IGNORE INTO review_notes (binding_id, author, file_loc, note, note_url, created_at, gitlab_note_id) "
+    + "VALUES (?,?,?,?,?,?,?)",
+    params.bindingId, author, fileLoc, noteText, noteUrl, createdAt, noteId,
+  );
+  if (Number(res?.changes ?? 0) === 0) return false;
+  log(`[review${params.source === "poll" ? "-poll" : ""}] binding=${params.bindingId} 收到 @${author} 评论（${fileLoc || "MR 全局"}）`);
+  wakeNow();
+  return true;
+}
+
 export async function handleGitlabNoteEvent(body: any): Promise<void> {
   const attrs = body?.object_attributes ?? {};
   if (attrs.noteable_type !== "MergeRequest" || attrs.system) return;
-  const noteText = String(attrs.note ?? "").trim();
-  const author = body?.user?.username ?? "";
-  if (!noteText || noteText.startsWith("[Agent]")) return;
-  if (REVIEW_TRIGGER_KEYWORD && !noteText.includes(REVIEW_TRIGGER_KEYWORD)) return;
 
   const glProjId = body?.project?.id;
   const mrIid = body?.merge_request?.iid;
@@ -819,8 +925,130 @@ export async function handleGitlabNoteEvent(body: any): Promise<void> {
   const filePath = pos.new_path ?? pos.old_path ?? "";
   const lineNum = pos.new_line ?? pos.old_line ?? "";
   const fileLoc = filePath ? `${filePath}:${lineNum}` : "";
-  dbRun("INSERT INTO review_notes (binding_id, author, file_loc, note, note_url, created_at) VALUES (?,?,?,?,?,?)",
-        row.id, author, fileLoc, noteText, attrs.url ?? "", Date.now() / 1000);
-  log(`[review] binding=${row.id} 收到 @${author} 评论（${fileLoc || "MR 全局"}）`);
-  wakeNow();
+  recordReviewNote({
+    bindingId: row.id,
+    author: body?.user?.username ?? "",
+    fileLoc,
+    noteText: String(attrs.note ?? ""),
+    noteUrl: String(attrs.url ?? ""),
+    gitlabNoteId: normalizeNoteId(attrs.id),
+    source: "webhook",
+  });
+}
+
+export type GitlabPollSummary = {
+  checked: number;
+  terminal: number;
+  newNotes: number;
+};
+
+export type GitlabPollOpts = {
+  getMrFn?: typeof getMergeRequestReviewState;
+  listNotesFn?: typeof listMergeRequestNotes;
+  handleMrEventFn?: typeof handleGitlabMrEvent;
+  token?: string;
+  now?: number;
+};
+
+/** 主动拉取本地带 mr_iid 的活跃绑定：覆盖 MR 合并/关闭收口与 @plane 评论返修，无活跃 MR 时 0 请求。 */
+export async function pollGitlabActiveMrs(opts: GitlabPollOpts = {}): Promise<GitlabPollSummary> {
+  const rows = dbAll(
+    "SELECT * FROM work_bindings WHERE status IN ('mr_open', 'working') "
+    + "AND gitlab_project_id IS NOT NULL AND mr_iid IS NOT NULL ORDER BY id ASC",
+  );
+  if (!rows.length) return { checked: 0, terminal: 0, newNotes: 0 };
+
+  const token = opts.token ?? resolveReadGitlabToken();
+  const getMr = opts.getMrFn ?? getMergeRequestReviewState;
+  const listNotes = opts.listNotesFn ?? listMergeRequestNotes;
+  const handleMrEvent = opts.handleMrEventFn ?? handleGitlabMrEvent;
+  if (!opts.getMrFn && (!GITLAB_URL || !token)) {
+    return { checked: 0, terminal: 0, newNotes: 0 };
+  }
+
+  const now = opts.now ?? (Date.now() / 1000);
+  let checked = 0;
+  let terminal = 0;
+  let newNotes = 0;
+
+  for (const row of rows) {
+    checked++;
+    const projectId = Number(row.gitlab_project_id);
+    const mrIid = Number(row.mr_iid);
+    const live = await getMr({ projectId, mrIid, token });
+    if (!live.ok) {
+      log(`[gitlab-poll] binding=${row.id} MR !${mrIid} 状态暂不可查（${live.error}），下轮重试`);
+      continue;
+    }
+
+    if (live.mr.state === "merged" || live.mr.state === "closed") {
+      const action = live.mr.state === "merged" ? "merge" : "close";
+      await handleMrEvent({
+        project: { id: projectId, path: row.repo_name },
+        object_attributes: {
+          action,
+          iid: mrIid,
+          source_branch: row.branch,
+          url: row.mr_url || live.mr.webUrl,
+          description: `Plane-Binding: ${row.id}`,
+        },
+      });
+      terminal++;
+      log(`[gitlab-poll] binding=${row.id} 轮询发现 MR !${mrIid} 已 ${live.mr.state}，已触发收口`);
+      continue;
+    }
+
+    if (live.mr.state !== "opened") continue;
+    const notesRes = await listNotes({ projectId, mrIid, token });
+    if (!notesRes.ok) {
+      log(`[gitlab-poll] binding=${row.id} MR !${mrIid} 评论暂不可查（${notesRes.error}），下轮重试`);
+      continue;
+    }
+
+    const minCreatedAt = Number(row.created_at ?? 0) - 60;
+    const baseMrUrl = String(row.mr_url || live.mr.webUrl || "");
+    for (const note of notesRes.notes) {
+      if (!note || note.system) continue;
+      const parsedAt = Date.parse(String(note.created_at ?? "")) / 1000;
+      if (Number.isFinite(parsedAt) && minCreatedAt > 0 && parsedAt < minCreatedAt) continue;
+
+      const noteId = normalizeNoteId(note.id);
+      const pos = note.position ?? {};
+      const filePath = pos.new_path ?? pos.old_path ?? "";
+      const lineNum = pos.new_line ?? pos.old_line ?? "";
+      const fileLoc = filePath ? `${filePath}:${lineNum}` : "";
+      const noteUrl = baseMrUrl && noteId ? `${baseMrUrl}#note_${noteId}` : baseMrUrl;
+      const inserted = recordReviewNote({
+        bindingId: row.id,
+        author: String(note.author?.username ?? note.author?.name ?? ""),
+        fileLoc,
+        noteText: String(note.body ?? ""),
+        noteUrl,
+        gitlabNoteId: noteId,
+        createdAt: Number.isFinite(parsedAt) ? parsedAt : now,
+        source: "poll",
+      });
+      if (inserted) newNotes++;
+    }
+  }
+
+  return { checked, terminal, newNotes };
+}
+
+let gitlabPollBusy = false;
+
+/** 防重入的单轮 GitLab 主动轮询入口，供主进程定时器调用。 */
+export async function pollGitlabOnce(): Promise<void> {
+  if (gitlabPollBusy) return;
+  gitlabPollBusy = true;
+  try {
+    const res = await pollGitlabActiveMrs();
+    if (res.terminal > 0 || res.newNotes > 0) {
+      log(`[gitlab-poll] 扫描 ${res.checked} 条活跃 MR：终态收口 ${res.terminal}，新增评论 ${res.newNotes}`);
+    }
+  } catch (e) {
+    log(`[gitlab-poll-error] ${e}`);
+  } finally {
+    gitlabPollBusy = false;
+  }
 }

@@ -127,12 +127,13 @@ test("mr-notify：未配置 Webhook 或未启用事件不写记录；同一去�
     const kit = { async pushMessage(factory, opts) { sent.push({ opts, msg: await factory("feishu") }); return [{ channel: "feishu", status: "accepted" }]; } };
     const env = { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/x" };
     const events = new Set(["delivered", "failed"]);
-    const noWebhook = notifyBinding(row, "delivered", { key: 12 }, { env: {}, kit, events });
-    const disabled = notifyBinding(row, "merged", { key: 12 }, { env, kit, events });
-    const first = notifyBinding(row, "delivered", { key: 12 }, { env, kit, events });
-    const dup = notifyBinding(row, "delivered", { key: 12 }, { env, kit, events });
+    const noAssignees = async () => [];
+    const noWebhook = notifyBinding(row, "delivered", { key: 12 }, { env: {}, kit, events, fetchAssignees: noAssignees });
+    const disabled = notifyBinding(row, "merged", { key: 12 }, { env, kit, events, fetchAssignees: noAssignees });
+    const first = notifyBinding(row, "delivered", { key: 12 }, { env, kit, events, fetchAssignees: noAssignees });
+    const dup = notifyBinding(row, "delivered", { key: 12 }, { env, kit, events, fetchAssignees: noAssignees });
     await first;
-    const other = notifyBinding(row, "failed", { key: "100:repo_not_found" }, { env, kit, events });
+    const other = notifyBinding(row, "failed", { key: "100:repo_not_found" }, { env, kit, events, fetchAssignees: noAssignees });
     await other;
     console.log(JSON.stringify({
       noWebhook, disabled, dup, sentCount: sent.length, channels: sent.map(s => s.opts.channels),
@@ -172,10 +173,11 @@ test("mr-notify：发送失败、抛错与模板错误分别记录，已安装�
     fs.writeFileSync(path.join(dir, "closed.md"), "自定义关闭 {{work.ident}}\\n正文");
     let pushedOnBadTemplate = false;
     const spy = { async pushMessage() { pushedOnBadTemplate = true; return []; } };
-    await notifyBinding(row, "delivered", { key: 1 }, { env, kit: failing, events, templateDir: dir });
-    await notifyBinding(row, "fix_done", { key: "b1" }, { env, kit: throwing, events, templateDir: dir });
-    await notifyBinding(row, "failed", { key: "x" }, { env, kit: spy, events, templateDir: dir });
-    await notifyBinding(row, "closed", { key: 12 }, { env, kit: capture, events, templateDir: dir });
+    const noAssignees = async () => [];
+    await notifyBinding(row, "delivered", { key: 1 }, { env, kit: failing, events, templateDir: dir, fetchAssignees: noAssignees });
+    await notifyBinding(row, "fix_done", { key: "b1" }, { env, kit: throwing, events, templateDir: dir, fetchAssignees: noAssignees });
+    await notifyBinding(row, "failed", { key: "x" }, { env, kit: spy, events, templateDir: dir, fetchAssignees: noAssignees });
+    await notifyBinding(row, "closed", { key: 12 }, { env, kit: capture, events, templateDir: dir, fetchAssignees: noAssignees });
     dbRun("INSERT INTO notifications (binding_id, event, dedup_key, channel, status, created_at) VALUES (1, 'delivered', 'delivered:1:99', 'feishu', 'sending', 1)");
     const logs = [];
     const orig = console.log;
@@ -222,6 +224,18 @@ test("mr-notify：GitLab Webhook 重复投递同一交付只向飞书发送一�
     const gen = Bun.spawnSync(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
       "-days", "1", "-subj", "/CN=127.0.0.1"], { stderr: "pipe" });
     if (gen.exitCode !== 0) throw new Error("openssl failed");
+    // 通知发送前会实时查询 Plane 负责人：webhook 路径无法注入 fetchAssignees，这里让 Plane 请求立即失败，
+    // 否则真实网络时延会把发送拖过下面的等待上限，迟到的日志行还会破坏 stdout 末行的 JSON。
+    const netFetch = globalThis.fetch;
+    const planeRequests = [];
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("https://plane.example.com/")) {
+        planeRequests.push(url);
+        return Promise.reject(new Error("offline"));
+      }
+      return netFetch(input, init);
+    };
     const bodies = [];
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1",
       tls: { key: Bun.file(key), cert: Bun.file(cert) },
@@ -245,9 +259,11 @@ test("mr-notify：GitLab Webhook 重复投递同一交付只向飞书发送一�
     for (let i = 0; i < 50 && dbAll("SELECT 1 FROM notifications WHERE status = 'sending'").length; i++) await Bun.sleep(20);
     server.stop(true);
     console.log(JSON.stringify({ bodies, rows: dbAll("SELECT dedup_key, status FROM notifications"),
+      planeRequests: planeRequests.length,
       status: dbGet("SELECT status FROM work_bindings WHERE id = ?", row.id).status }));
   `, { NODE_TLS_REJECT_UNAUTHORIZED: "0", WORKER_IDLE_TIMEOUT_SECONDS: "900" });
   assert.equal(d.status, "mr_open");
+  assert.ok(d.planeRequests >= 1, "负责人查询应被拦在本测试内，不得真实出网");
   assert.equal(d.bodies.length, 1);
   assert.equal(d.bodies[0].msg_type, "interactive");
   assert.equal(d.bodies[0].card.header.title.content, "MR 待审核｜demo !12");
@@ -293,14 +309,15 @@ test("mr-notify：配置了凭据的渠道都发送，飞书用 Markdown、其�
       return out;
     } };
     const events = new Set(["delivered"]);
+    const noAssignees = async () => [];
     const env1 = { FEISHU_WEBHOOK: "https://f/x", DINGDING_WEBHOOK: "https://d/x",
       EMAIL_USER: "bot@example.com", EMAIL_PASS: "p", EMAIL_TO: "a@example.com, b@example.com" };
-    await notifyBinding(row, "delivered", { key: 12 }, { env: env1, kit, events });
+    await notifyBinding(row, "delivered", { key: 12 }, { env: env1, kit, events, fetchAssignees: noAssignees });
     const firstChannels = calls.map(c => c.ch);
     // 后来新增 Telegram：已发送过的渠道不重复，只发新渠道
     const env2 = { ...env1, TELEGRAM_BOT_TOKEN: "t", TELEGRAM_CHAT_ID: "c" };
-    await notifyBinding(row, "delivered", { key: 12 }, { env: env2, kit, events });
-    const again = notifyBinding(row, "delivered", { key: 12 }, { env: env2, kit, events });
+    await notifyBinding(row, "delivered", { key: 12 }, { env: env2, kit, events, fetchAssignees: noAssignees });
+    const again = notifyBinding(row, "delivered", { key: 12 }, { env: env2, kit, events, fetchAssignees: noAssignees });
     const by = Object.fromEntries(calls.map(c => [c.ch, c.msg]));
     console.log(JSON.stringify({ firstChannels, allChannels: calls.map(c => c.ch), again, by,
       rows: dbAll("SELECT channel, status, code FROM notifications ORDER BY id") }));
@@ -336,4 +353,52 @@ test("mr-notify：没有任何渠道凭据时不写记录", () => {
     console.log(JSON.stringify({ r, n: dbAll("SELECT 1 FROM notifications").length }));
   `);
   assert.deepEqual(d, { r: null, n: 0 });
+});
+
+test("mr-notify：全部模板在有负责人时展示负责人行、无负责人时隐藏；实时查询失败不阻断通知发送", () => {
+  const d = run(`
+    import { initDb, dbRun, dbGet } from "./src/db.ts";
+    import { BUILTIN_TEMPLATES, buildContext, notifyBinding, renderVariants } from "./src/mr-notify.ts";
+    initDb();
+    ${ROW_SQL}
+    const row = insertRow();
+    const withAssignee = {};
+    const withoutAssignee = {};
+    for (const event of Object.keys(BUILTIN_TEMPLATES)) {
+      const ctxOn = buildContext(row, event, { key: 1, assignee: "hubert_x、alice" });
+      const ctxOff = buildContext(row, event, { key: 1 });
+      withAssignee[event] = renderVariants(BUILTIN_TEMPLATES[event], ctxOn.raw, ctxOn.urls, ctxOn.flags);
+      withoutAssignee[event] = renderVariants(BUILTIN_TEMPLATES[event], ctxOff.raw, ctxOff.urls, ctxOff.flags);
+    }
+
+    const sent = [];
+    const kit = {
+      async pushMessage(factory) {
+        sent.push(await factory("feishu"));
+        return [{ channel: "feishu", status: "accepted" }];
+      },
+    };
+    const env = { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/x" };
+    const events = new Set(["delivered", "failed"]);
+    await notifyBinding(row, "delivered", { key: "a1" }, {
+      env, kit, events,
+      fetchAssignees: async () => ["hubert", "alice"],
+    });
+    await notifyBinding(row, "failed", { key: "a2" }, {
+      env, kit, events,
+      fetchAssignees: async () => { throw new Error("plane down"); },
+    });
+    console.log(JSON.stringify({ withAssignee, withoutAssignee, sent }));
+  `);
+  for (const [event, msg] of Object.entries<any>(d.withAssignee)) {
+    assert.ok(msg.markdown.includes("负责人：hubert\\_x、alice"), `${event} md: ${msg.markdown}`);
+    assert.ok(msg.plain.includes("负责人：hubert_x、alice"), `${event} plain: ${msg.plain}`);
+  }
+  for (const [event, msg] of Object.entries<any>(d.withoutAssignee)) {
+    assert.ok(!msg.markdown.includes("负责人："), `${event} should hide assignee: ${msg.markdown}`);
+    assert.ok(!msg.plain.includes("负责人："), `${event} should hide assignee: ${msg.plain}`);
+  }
+  assert.equal(d.sent.length, 2);
+  assert.ok(d.sent[0].content.includes("负责人：hubert、alice"), d.sent[0].content);
+  assert.ok(!d.sent[1].content.includes("负责人："), d.sent[1].content);
 });

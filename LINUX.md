@@ -37,7 +37,7 @@ hc 终端的环境来自 herdr-core 进程，传给 `hc run` 的环境变量不�
 
 ## Agent 的 MCP
 
-守护进程拉起的 Agent 可以直接用 Plane 和 Playwright 两个 MCP，部署文件在 [`mcp/host/`](mcp/host/README.md)：Plane 装成宿主命令，Playwright 的浏览器放在容器里，各 Agent 的配置只引用两个入口命令（`/usr/local/bin/plane-mcp`、`/usr/local/bin/playwright-mcp`）。安装步骤、Agent 配置写法和需要处理的三个坑见该目录的 README。Plane MCP 的 workspace 要与守护进程处理的一致。
+守护进程拉起的 Agent 可以直接用 Plane、Playwright 和 OpenDesign 三个 MCP，部署文件在 [`mcp/host/`](mcp/host/README.md)：Plane 装成宿主命令，Playwright 的浏览器和 OpenDesign 的 daemon 各自跑在容器里，各 Agent 的配置只引用三个入口命令（`/usr/local/bin/plane-mcp`、`/usr/local/bin/playwright-mcp`、`/usr/local/bin/open-design-mcp`）。安装步骤、Agent 配置写法和需要处理的三个坑见该目录的 README。Plane MCP 的 workspace 要与守护进程处理的一致。
 
 ## 安装与启动
 

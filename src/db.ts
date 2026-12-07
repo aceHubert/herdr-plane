@@ -55,7 +55,8 @@ export function initDb(): void {
       note TEXT NOT NULL,
       note_url TEXT NOT NULL DEFAULT '',
       created_at REAL NOT NULL,
-      handled INTEGER NOT NULL DEFAULT 0
+      handled INTEGER NOT NULL DEFAULT 0,
+      gitlab_note_id INTEGER
     )`);
 
   // 通知去重与结果（src/mr-notify.ts）：同一去重键在同一渠道只领取一次。
@@ -99,6 +100,14 @@ export function initDb(): void {
       WHERE status = 'running'
     `);
     db.exec("PRAGMA user_version = 1");
+  }
+  if (ver < 2) {
+    try { db.exec("ALTER TABLE review_notes ADD COLUMN gitlab_note_id INTEGER"); } catch { /* 列已存在 */ }
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_review_notes_gitlab_note_id "
+      + "ON review_notes(gitlab_note_id) WHERE gitlab_note_id IS NOT NULL",
+    );
+    db.exec("PRAGMA user_version = 2");
   }
 }
 

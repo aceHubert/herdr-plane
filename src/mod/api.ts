@@ -289,6 +289,7 @@ export interface LoopState {
     started_at?: number | null;
     ready_at?: number | null;
     head_sha?: string | null;
+    history?: unknown[] | null;
   } | null;
   last_passed_sha: string;
   has_resume_context: boolean;

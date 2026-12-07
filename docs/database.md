@@ -10,7 +10,7 @@ work_bindings.id
 └── notifications.binding_id  一条绑定可产生多条状态通知
 ```
 
-`work_bindings`、`review_notes` 两张表的 `id` 都是 `INTEGER PRIMARY KEY AUTOINCREMENT`。`binding_id` 由应用代码关联 `work_bindings.id`。这两张表的 DDL 未声明外键、`CHECK`、业务唯一约束或显式二级索引。[建表与迁移](../src/db.ts)
+`work_bindings`、`review_notes` 两张表的 `id` 都是 `INTEGER PRIMARY KEY AUTOINCREMENT`。`binding_id` 由应用代码关联 `work_bindings.id`。`work_bindings` 未声明外键、`CHECK` 或业务唯一约束；`review_notes` 在非空 `gitlab_note_id` 上建有部分唯一索引用于 Webhook 与轮询去重。[建表与迁移](../src/db.ts)
 
 下表的 `—` 表示字段未声明默认值。所有 `*_at` 字段使用 Unix 秒，可带小数。
 
@@ -65,6 +65,7 @@ work_bindings.id
 | `note_url` | `TEXT` | `NOT NULL` | `''` | 评论链接 |
 | `created_at` | `REAL` | `NOT NULL` | — | 评论记录的创建时间 |
 | `handled` | `INTEGER` | `NOT NULL` | `0` | `0` 待处理，`1` 已处理 |
+| `gitlab_note_id` | `INTEGER` | 可空，非空唯一索引 | — | GitLab Note ID，用于 Webhook 与主动轮询幂等去重 |
 
 ## `notifications` 状态通知
 
@@ -86,6 +87,6 @@ work_bindings.id
 
 ## 版本和第二阶段计划
 
-- 当前初始化后的 `PRAGMA user_version` 为 `1`。从低版本迁移时补齐 `work_bindings` 的新增字段，将旧状态 `running` 改为 `working`，并以原有 `working_started_at`、`started_at`、`created_at` 的顺序确定处理阶段起点。[初始化与迁移](../src/db.ts)
+- 当前初始化后的 `PRAGMA user_version` 为 `2`。从低版本迁移时，v1 补齐 `work_bindings` 的新增字段并将旧状态 `running` 改为 `working`，v2 为 `review_notes` 补齐 `gitlab_note_id` 列及部分唯一索引 `idx_review_notes_gitlab_note_id`。[初始化与迁移](../src/db.ts)
 - 按 `orchestrator-driven-review-loop.md` 的第二阶段计划，新库不再创建 `review_rounds` 及其索引。旧本地库即使已有该表也可继续使用。Agent 保存逐轮报告及执行记录，应用不再读写 `review_rounds` 和 `work_bindings` 的 `review_round`、`review_error_count`、`verdict_path`，也无需执行删表或删列迁移。
 - 主会话、MR、交付状态和人工评审标记继续保存在 `work_bindings`，人工 MR 评论继续使用 `review_notes`。Web 从 Herdr 获取终端 `address` 和 `parent` 生成实时会话树。

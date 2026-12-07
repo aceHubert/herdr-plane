@@ -25,8 +25,20 @@
  *
  * 多 workspace：环境变量 PLANE_WORKSPACES（JSON），见 config.ts。
  */
-import { ENV_FILES, GITLAB_URL, GITLAB_WEBHOOK_TOKEN, HC, HOST, PATROL_INTERVAL_MS, PLANE_URL, PORT, WORKSPACES } from "./config";
+import {
+  ENV_FILES,
+  GITLAB_POLL_INTERVAL_SEC,
+  GITLAB_URL,
+  GITLAB_WEBHOOK_TOKEN,
+  HC,
+  HOST,
+  PATROL_INTERVAL_MS,
+  PLANE_URL,
+  PORT,
+  WORKSPACES,
+} from "./config";
 import { initDb } from "./db";
+import { pollGitlabOnce } from "./gitlab";
 import { log } from "./log";
 import { reportStaleNotifications } from "./mr-notify";
 import { patrolOnce } from "./patrol";
@@ -42,7 +54,7 @@ function main(): void {
     missing.push("PLANE_WORKSPACES（或旧版 PLANE_WORKSPACE + PLANE_API_KEY + PLANE_WEBHOOK_SECRET）");
   }
   if (!GITLAB_URL) missing.push("GITLAB_URL");
-  if (!GITLAB_WEBHOOK_TOKEN) missing.push("GITLAB_WEBHOOK_TOKEN");
+  if (!GITLAB_WEBHOOK_TOKEN && GITLAB_POLL_INTERVAL_SEC <= 0) missing.push("GITLAB_WEBHOOK_TOKEN");
   if (missing.length) {
     log(`[warn] 以下环境变量尚未配置：${missing.join(", ")}（服务照常启动，但相应链路不可用）`);
   }
@@ -57,6 +69,11 @@ function main(): void {
     setTimeout(() => { void patrolOnce(); }, 15_000);   // 启动 15s 后先扫一轮，覆盖断线漏单
     setInterval(() => { void patrolOnce(); }, PATROL_INTERVAL_MS);
     log(`[patrol] 兜底巡检已启用：启动 15s 后首轮，此后每 ${PATROL_INTERVAL_MS / 60_000} 分钟`);
+  }
+  if (GITLAB_POLL_INTERVAL_SEC > 0) {
+    setTimeout(() => { void pollGitlabOnce(); }, 10_000);
+    setInterval(() => { void pollGitlabOnce(); }, GITLAB_POLL_INTERVAL_SEC * 1000);
+    log(`[gitlab-poll] GitLab 活跃 MR 主动拉取已启用：启动 10s 后首轮，此后每 ${GITLAB_POLL_INTERVAL_SEC} 秒`);
   }
   const statusWs = createStatusWs({ parse: parseStatusQuery, snapshot: statusSnapshot });
   Bun.serve({
