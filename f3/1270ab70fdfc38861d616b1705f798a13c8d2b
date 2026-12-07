@@ -1,0 +1,136 @@
+mcp/host/playwright-mcp/Dockerfile
+  s_ce39b389804904::t_4fffebe1d2beaf 16-22
+README.md
+  s_76a1e977f4b5ed::t_0b18da4c83c65d 151
+src/gitlab.ts
+  s_76a1e977f4b5ed::t_efd39ba146b030 366,426,533-534,538,545,599-600,604,612,628-655,862,909,936-937,1036
+  s_76a1e977f4b5ed::t_af90724144c1cf 363-365
+  s_76a1e977f4b5ed::t_0a2edb0c9f3b96 367
+  s_76a1e977f4b5ed::t_32e6f2321cafb1 424-425
+  s_76a1e977f4b5ed::t_5943f47938cd67 427-428
+  s_76a1e977f4b5ed::t_9b810e930d98f1 530-532
+  s_76a1e977f4b5ed::t_ee7f2a9ed27a46 535-537
+  s_76a1e977f4b5ed::t_e3b2cf16e567cd 539-544
+  s_76a1e977f4b5ed::t_5dac247149236b 546
+  s_76a1e977f4b5ed::t_e34df79a5d8d8c 656
+  s_76a1e977f4b5ed::t_571a9659a70765 859-861
+  s_76a1e977f4b5ed::t_334905a355c823 863-865,906-908
+  s_76a1e977f4b5ed::t_a3ee127e6ccd38 910
+  s_76a1e977f4b5ed::t_02eaf8e4aa59ac 933-935
+  s_76a1e977f4b5ed::t_a85c377d08be27 938-940,1033-1035
+  s_76a1e977f4b5ed::t_04a25f6804e79c 1037-1039
+src/orchestrator.ts
+  s_76a1e977f4b5ed::t_e38eae1cd3155d 260
+docs/histories/2026-12/20261204-1617-open-design-mcp.md
+  s_76a1e977f4b5ed::t_6777bac1b85447 1-24,26-30,32-49
+  s_76a1e977f4b5ed::t_46668c8613d546 25
+  s_76a1e977f4b5ed::t_fb0fba660d5ced 31
+mcp/host/bin/playwright-mcp-debug
+  s_ce39b389804904::t_1aa7438a1b0f25 1-40
+docs/histories/2026-12/20261204-1534-playwright-mcp-cdp-debug.md
+  s_ce39b389804904::t_4552b1a62fe49b 35-39
+  s_ce39b389804904::t_2f8c6facea881e 1-6,8-34,40-67
+  s_ce39b389804904::t_cb59a20ffd02ed 7
+docs/exec-plans/active/browser-view-on-task-record.md
+  s_ce39b389804904::t_7aa44b362d693b 1-38,40-91
+  s_ce39b389804904::t_78c6ea35832781 39
+mcp/host/bin/open-design-mcp
+  s_76a1e977f4b5ed::t_05ba7ef69fee1f 1-10
+docs/histories/2026-12/20261204-1500-herdr-ctl-mr-comment.md
+  s_76a1e977f4b5ed::t_17300321ca5c81 1-18,20-26,29-37,40-41,44-53,55-63
+  s_76a1e977f4b5ed::t_fe596033120e1d 19
+  s_76a1e977f4b5ed::t_8b9a1544cbf23d 38-39,42-43
+  s_76a1e977f4b5ed::t_ff89530ba7f4e5 64
+  s_76a1e977f4b5ed::t_56798c86dbb215 27-28
+  s_76a1e977f4b5ed::t_8e5fa423fa48d6 54
+tests/mr-comment-cli.test.ts
+  s_76a1e977f4b5ed::t_f03325b9e17bad 1-125,127-146
+  s_76a1e977f4b5ed::t_d90620542f05b3 126
+bin/herdr-ctl.ts
+  s_76a1e977f4b5ed::t_45e76834371727 646
+  s_76a1e977f4b5ed::t_4add34ca1af0ce 687,698,707
+  s_76a1e977f4b5ed::t_1757c5453f8357 16-18
+  s_76a1e977f4b5ed::t_f5831240bfc133 626-645,647-686
+  s_76a1e977f4b5ed::t_891b6862f9958b 29
+mcp/host/README.md
+  s_76a1e977f4b5ed::t_65262136db6c9a 1,3
+  s_76a1e977f4b5ed::t_382c94ac89b6d8 12
+  s_ce39b389804904::t_615565eeccd9a6 43
+  s_ce39b389804904::t_749598b3032e31 52-71
+  s_76a1e977f4b5ed::t_79611e8eb7da08 73-92
+  s_76a1e977f4b5ed::t_4bb6ba54ebb259 116-121,130-131,143-144,150,155,160
+  s_ce39b389804904::t_38cc678f361216 11
+LINUX.md
+  s_76a1e977f4b5ed::t_e8cac61a86c920 40
+templates/herdr/plane-worker.md
+  s_76a1e977f4b5ed::t_e42df41c34e123 108
+  s_76a1e977f4b5ed::t_e20f187dfc784d 145
+tests/mr-notify.test.ts
+  s_76a1e977f4b5ed::t_aed853b9ea01b4 227-238,380
+  s_76a1e977f4b5ed::t_c1dc4947e34af8 262,266
+  s_76a1e977f4b5ed::t_e12ea8b39ddd26 377-379
+  s_76a1e977f4b5ed::t_3bc12ee8bc6a3a 381-383
+.env.example
+  s_3d649b24d09bea::t_43e5ac8f5ea504 66-68
+docs/database.md
+  s_3d649b24d09bea::t_0a207a3c581c32 13,68,90
+docs/exec-plans/completed/gitlab-active-mr-polling.md
+  s_3d649b24d09bea::t_2f89c03b15fc9a 1-132
+docs/histories/2026-12/20261204-1425-gitlab-active-mr-polling.md
+  s_3d649b24d09bea::t_eb649bdabab857 1-64
+docs/histories/2026-12/20261204-1516-notify-plane-assignee.md
+  s_3d649b24d09bea::t_9a0b038aae0ea8 1-63
+src/config.ts
+  s_3d649b24d09bea::t_7125c0def9691b 68-69
+src/db.ts
+  s_3d649b24d09bea::t_4b00635d91f673 58-59,104-111
+src/main.ts
+  s_3d649b24d09bea::t_2191ffd4486bf6 28-39,41,57,73-77
+src/mr-notify.ts
+  s_3d649b24d09bea::t_7e3eef71b93170 12,123-124,148,153,178,202,246-258,261
+src/plane.ts
+  s_3d649b24d09bea::t_d0f099bab5c13b 11,16,33-145
+tests/db.test.ts
+  s_3d649b24d09bea::t_232795ed654d0b 33,67-68,74-75
+tests/gitlab-poll.test.ts
+  s_3d649b24d09bea::t_a667e55ba92eb1 1-283
+tests/orchestrator.test.ts
+  s_3d649b24d09bea::t_31637f62d97c01 210,402
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f31270ab70fdfc38861d616b1705f798a13c8d2b",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_3d649b24d09bea": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2375f-34b8-7742-a234-8ede8b8fa0a0",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_76a1e977f4b5ed": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_76274f8f-e764-4187-b427-8d225a28c9f8",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_ce39b389804904": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_a9765059-132b-48e6-8c65-167564a68859",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
