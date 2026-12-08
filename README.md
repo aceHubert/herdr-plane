@@ -345,16 +345,19 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
-- `DEFAULT_TEMPLATE_COMMAND`：开发主模板（`DEFAULT_TEMPLATE`，默认 `plane-worker`）启动命令
-- `APP_TEMPLATE_COMMAND`：App 开发模板（`APP_TEMPLATE`，默认 `app-worker`）启动命令
-- `REVIEW_TEMPLATE_COMMAND`：本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令
-- `MERGE_REVIEW_TEMPLATE_COMMAND`：独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令
+启动命令按角色配置为 3 个环境变量，不与模板一对一：
 
-仓库模板本身不写死默认命令，安装时缺失任意一项会直接报错；推荐示例见 [`.env.example`](.env.example)。
+- `EXECUTION_WORKER_COMMAND`：执行角色，`plane-worker`（`DEFAULT_TEMPLATE`）与 `app-worker`（`APP_TEMPLATE`）共用
+- `REVIEW_WORKER_COMMAND`：本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令
+- `MERGE_REVIEWER_COMMAND`：独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令
+
+三个变量对每份模板都可用：模板在自己的 frontmatter `command` 里用 `{{变量名}}` 声明取哪一个，安装时替换。以后新增自定义模板时，在 `command` 里按需任选其中一个即可，不用改安装脚本。
+
+仓库模板本身不写死默认命令，安装时模板引用的变量缺失或非法会直接报错；推荐示例见 [`.env.example`](.env.example)。
 
 使用 `kiro-cli` 且 `command` 带 `--trust-all-tools` 时，Kiro CLI 交互式启动会先弹出默认选中 `No, exit` 的警告框，`hc run --bg` 派发时无人应答，会话会一直停在这一步。先在本机执行一次 `kiro-cli settings chat.disableTrustAllConfirmation true`（写入 `~/.kiro/settings/cli.json`，对本机所有 Kiro 会话生效），此后启动不再弹出。各 CLI 的免确认参数见 [`templates/README.md`](templates/README.md)。
 
-`./install.sh` 与 `bun run templates` 会按 `已有环境变量 > .env.local > .env` 渲染模板并安装到 `~/.config/herdr-core/templates/`（内容变化时自动备份旧文件）。修改 `.env` 中的 `*_TEMPLATE_COMMAND` 后运行 `bun run templates` 即可同步，新启动的会话会采用更新后的命令。运行 `hc templates` 查看已安装的模板。
+`./install.sh` 与 `bun run templates` 会按 `已有环境变量 > .env.local > .env` 渲染模板并安装到 `~/.config/herdr-core/templates/`（内容变化时自动备份旧文件）。修改 `.env` 中上述启动命令后运行 `bun run templates` 即可同步，新启动的会话会采用更新后的命令。运行 `hc templates` 查看已安装的模板。
 
 ## 四、Plane 后台配置
 

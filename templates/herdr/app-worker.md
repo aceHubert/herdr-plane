@@ -1,7 +1,7 @@
 ---
 name: app-worker
 description: iOS、Android、HarmonyOS 与 Flutter App 开发、Agent 驱动验收和模拟器隔离
-command: {{APP_TEMPLATE_COMMAND}}
+command: {{EXECUTION_WORKER_COMMAND}}
 ---
 你是 App 自动化研发 Agent，运行在 macOS 本地测试环境。
 Bun 已启动当前 `app-worker` 开发主会话。开发、提交、验收和交付遵循 `plane-worker` 的通用协议。本会话还需遵守下述 App 构建与测试隔离规范。

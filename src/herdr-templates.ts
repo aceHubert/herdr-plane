@@ -1,58 +1,83 @@
 /**
- * Herdr 角色模板渲染：强制通过环境变量（*_TEMPLATE_COMMAND）注入 YAML frontmatter 中的 command，
+ * Herdr 角色模板渲染：强制通过环境变量注入 YAML frontmatter 中的 command，
  * 让使用者在 .env / .env.local 调整模型与参数而不污染仓库内受 Git 跟踪的模板文件。
+ * 启动命令按角色配置为 3 个变量，对每份模板都可用：模板在自己的 command 里用 {{变量名}} 声明取哪一个
+ * （内置的 plane-worker / app-worker 取 EXECUTION_WORKER_COMMAND，review-worker 取 REVIEW_WORKER_COMMAND，
+ * merge-reviewer 取 MERGE_REVIEWER_COMMAND），自定义模板可自行选择。
  */
 
-const ROLE_PAIRS: ReadonlyArray<readonly [templateEnvKey: string, defaultTemplateName: string, commandEnvKey: string]> = [
-  ["DEFAULT_TEMPLATE", "plane-worker", "DEFAULT_TEMPLATE_COMMAND"],
-  ["APP_TEMPLATE", "app-worker", "APP_TEMPLATE_COMMAND"],
-  ["REVIEW_TEMPLATE", "review-worker", "REVIEW_TEMPLATE_COMMAND"],
-  ["MERGE_REVIEW_TEMPLATE", "merge-reviewer", "MERGE_REVIEW_TEMPLATE_COMMAND"],
-];
+/** 启动命令环境变量：执行（plane-worker 与 app-worker 共用）、本地验收、独立合并审核。 */
+export const COMMAND_ENV_KEYS = ["EXECUTION_WORKER_COMMAND", "REVIEW_WORKER_COMMAND", "MERGE_REVIEWER_COMMAND"] as const;
+export type CommandEnvKey = (typeof COMMAND_ENV_KEYS)[number];
 
-export const TEMPLATE_COMMAND_ENV_MAP: Readonly<Record<string, string>> = Object.fromEntries(
-  ROLE_PAIRS.map(([, name, cmdKey]) => [name, cmdKey]),
-);
+export type ResolvedCommand =
+  | { ok: true; envKey: CommandEnvKey; command: string }
+  | { ok: false; envKey: CommandEnvKey; reason: "missing" | "invalid"; error: string };
 
-/** 根据模板名解析对应的 *_TEMPLATE_COMMAND 环境变量名（优先匹配自定义 *_TEMPLATE 值）。 */
-export function resolveTemplateCommandEnvKey(
-  templateName: string,
+/** 读取并强校验一个启动命令环境变量：缺失、留空、含换行符或保持占位符原样均视为无效。 */
+export function resolveRequiredCommand(
+  envKey: CommandEnvKey,
   env: Record<string, string | undefined>,
-): string | null {
-  const name = templateName.trim();
-  if (!name) return null;
-  for (const [tplKey, defaultName, cmdKey] of ROLE_PAIRS) {
-    const configured = (env[tplKey] ?? "").trim() || defaultName;
-    if (configured === name) return cmdKey;
-  }
-  return TEMPLATE_COMMAND_ENV_MAP[name] ?? null;
-}
-
-export type ResolvedTemplateCommand =
-  | { ok: true; envKey: string; command: string }
-  | { ok: false; envKey: string; reason: "missing" | "invalid"; error: string };
-
-/**
- * 读取并强校验某模板对应的启动命令环境变量：
- * 未映射的自定义模板返回 null；已映射模板缺失或留空时返回 ok: false 以便安装脚本报错中止。
- */
-export function resolveRequiredTemplateCommand(
-  templateName: string,
-  env: Record<string, string | undefined>,
-): ResolvedTemplateCommand | null {
-  const envKey = resolveTemplateCommandEnvKey(templateName, env);
-  if (!envKey) return null;
+): ResolvedCommand {
   const command = (env[envKey] ?? "").trim();
   if (!command) {
-    return { ok: false, envKey, reason: "missing", error: `未配置 ${envKey}（对应模板 ${templateName}.md）` };
+    return { ok: false, envKey, reason: "missing", error: `未配置 ${envKey}` };
   }
   if (/[\r\n]/.test(command)) {
     return { ok: false, envKey, reason: "invalid", error: `${envKey} 不能包含换行符` };
   }
-  if (/^{{[^}]+}}$/.test(command)) {
+  if (/{{[^}]+}}/.test(command)) {
     return { ok: false, envKey, reason: "invalid", error: `${envKey} 不能保持占位符原样（${command}）` };
   }
   return { ok: true, envKey, command };
+}
+
+export type ResolvedTemplateCommand =
+  | { ok: true; envKeys: CommandEnvKey[]; command: string }
+  | { ok: false; error: string };
+
+/** 读取模板 frontmatter 内的 command 值；没有 frontmatter 或 command 字段时返回 null。 */
+export function readTemplateCommand(source: string): string | null {
+  const fmBody = source.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+  return fmBody?.match(/^command:[ \t]*(.*)$/m)?.[1] ?? null;
+}
+
+/**
+ * 解析模板 frontmatter 的 command：把其中的 {{变量名}} 替换成环境变量里的启动命令。
+ * 未写占位符的 command 原样使用；占位符不在 COMMAND_ENV_KEYS 之内，或所指变量缺失、非法时返回 ok: false。
+ */
+export function resolveTemplateCommand(
+  source: string,
+  env: Record<string, string | undefined>,
+): ResolvedTemplateCommand {
+  const rawCommand = readTemplateCommand(source);
+  if (rawCommand === null) {
+    return { ok: false, error: "缺少有效的 YAML frontmatter 或 command 字段" };
+  }
+  let failure: ResolvedTemplateCommand | null = null;
+  const envKeys = new Set<CommandEnvKey>();
+  const command = rawCommand.replace(/\{\{([^{}]+)\}\}/g, (placeholder, name: string) => {
+    const envKey = name.trim() as CommandEnvKey;
+    if (!(COMMAND_ENV_KEYS as readonly string[]).includes(envKey)) {
+      failure ??= {
+        ok: false,
+        error: `command 引用了不支持的变量 ${placeholder}（可选：${COMMAND_ENV_KEYS.join(" / ")}）`,
+      };
+      return placeholder;
+    }
+    const resolved = resolveRequiredCommand(envKey, env);
+    if (!resolved.ok) {
+      failure ??= resolved;
+      return placeholder;
+    }
+    envKeys.add(envKey);
+    return resolved.command;
+  }).trim();
+  if (failure) return failure;
+  if (!command) {
+    return { ok: false, error: "command 不能为空" };
+  }
+  return { ok: true, envKeys: [...envKeys], command };
 }
 
 export type RenderedHerdrTemplate = {

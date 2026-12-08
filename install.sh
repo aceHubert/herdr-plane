@@ -3,7 +3,8 @@
 # 依赖：bun（如未装见 README「前置条件」：curl -fsSL https://bun.sh/install | bash）。
 # 用法：./install.sh          正常安装（已存在的同名模板内容变化时备份为 *.bak.*）
 #       FORCE=1 ./install.sh  直接覆盖，不备份
-# 各角色 Agent 启动命令通过 .env / .env.local 中的 *_TEMPLATE_COMMAND 配置（见 .env.example）。
+# 各角色 Agent 启动命令通过 .env / .env.local 中的 EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND / MERGE_REVIEWER_COMMAND 配置
+# （模板 frontmatter 的 command 用 {{变量名}} 引用，见 .env.example）。
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -22,20 +23,35 @@ fi
 OS="$(uname -s)"
 mkdir -p "$HOME/bin" "$HOME/.local/bin" "$HOME/.config/herdr-core/templates" "$HOME/.local/share/herdr-queue"
 
-# 安装依赖（dotenv 等），随后打包进 bundle
-(cd "$SRC" && bun install --frozen-lockfile >/dev/null) && echo "依赖已就绪"
+# 以下每一步失败都必须中止：写在 && 链里时 set -e 不会因左侧命令失败而退出，
+# 脚本会带着缺失的产物继续往下走并打印「安装完成」（如旧版 bun 读不了 bun.lock 时）。
+if (cd "$SRC" && bun install --frozen-lockfile >/dev/null); then
+  echo "依赖已就绪"
+else
+  echo "依赖安装失败（bun install --frozen-lockfile）。请检查 bun 版本能否解析 bun.lock（当前 $(bun --version)）" >&2
+  exit 1
+fi
 
 # daemon 实现在 src/ 多模块（入口 src/main.ts），安装时打包成单文件 bundle（顺带完成语法校验）
-bun build --target=bun "$SRC/src/main.ts" --outfile "$HOME/bin/herdr_mac_daemon.js" >/dev/null \
-  && echo "已安装(bundle): $HOME/bin/herdr_mac_daemon.js"
+if bun build --target=bun "$SRC/src/main.ts" --outfile "$HOME/bin/herdr_mac_daemon.js" >/dev/null; then
+  echo "已安装(bundle): $HOME/bin/herdr_mac_daemon.js"
+else
+  echo "daemon 打包失败（bun build src/main.ts），未安装任何 bundle" >&2
+  exit 1
+fi
 rm -f "$HOME/bin/herdr_mac_daemon.ts"   # 旧版单文件安装副本，由 bundle 取代
 # herdr-ctl 引用 src/，同样打包安装（入口首行 shebang 会保留，输出仍可直接执行）
-bun build --target=bun "$SRC/bin/herdr-ctl.ts" --outfile "$HOME/bin/herdr-ctl" >/dev/null \
-  && chmod 755 "$HOME/bin/herdr-ctl" && echo "已安装(bundle): $HOME/bin/herdr-ctl"
-ln -sf "$HOME/bin/herdr-ctl" "$HOME/.local/bin/herdr-ctl" \
-  && echo "已链接到 PATH: $HOME/.local/bin/herdr-ctl -> $HOME/bin/herdr-ctl"
-# Herdr 角色模板：按 .env / .env.local 中的 *_TEMPLATE_COMMAND 渲染后安装到 ~/.config/herdr-core/templates/
-# （缺失任意 *_TEMPLATE_COMMAND 时直接报错中止）
+if bun build --target=bun "$SRC/bin/herdr-ctl.ts" --outfile "$HOME/bin/herdr-ctl" >/dev/null; then
+  chmod 755 "$HOME/bin/herdr-ctl"
+  echo "已安装(bundle): $HOME/bin/herdr-ctl"
+else
+  echo "herdr-ctl 打包失败（bun build bin/herdr-ctl.ts），未安装 herdr-ctl，脚本中止" >&2
+  exit 1
+fi
+ln -sf "$HOME/bin/herdr-ctl" "$HOME/.local/bin/herdr-ctl"
+echo "已链接到 PATH: $HOME/.local/bin/herdr-ctl -> $HOME/bin/herdr-ctl"
+# Herdr 角色模板：command 中的 {{变量名}} 按 .env / .env.local 里对应的启动命令替换后安装到 ~/.config/herdr-core/templates/
+# （所指变量缺失或非法时直接报错中止）
 FORCE="$FORCE" bun --no-env-file "$SRC/scripts/install-herdr-templates.ts" --env "$SRC/.env"
 
 # 服务配置由脚本生成（macOS：LaunchAgent plist；Linux：systemd unit），只注入 PATH、HOME 与 HERDR_ENV_FILE（指向本仓库 .env）

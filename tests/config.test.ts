@@ -27,10 +27,9 @@ console.log(JSON.stringify({
   APP_TEMPLATE: cfg.APP_TEMPLATE,
   REVIEW_TEMPLATE: cfg.REVIEW_TEMPLATE,
   MERGE_REVIEW_TEMPLATE: cfg.MERGE_REVIEW_TEMPLATE,
-  DEFAULT_TEMPLATE_COMMAND: cfg.DEFAULT_TEMPLATE_COMMAND,
-  APP_TEMPLATE_COMMAND: cfg.APP_TEMPLATE_COMMAND,
-  REVIEW_TEMPLATE_COMMAND: cfg.REVIEW_TEMPLATE_COMMAND,
-  MERGE_REVIEW_TEMPLATE_COMMAND: cfg.MERGE_REVIEW_TEMPLATE_COMMAND,
+  EXECUTION_WORKER_COMMAND: cfg.EXECUTION_WORKER_COMMAND,
+  REVIEW_WORKER_COMMAND: cfg.REVIEW_WORKER_COMMAND,
+  MERGE_REVIEWER_COMMAND: cfg.MERGE_REVIEWER_COMMAND,
   MAX_APP_CONCURRENT: cfg.MAX_APP_CONCURRENT,
   MAX_GENERAL_CONCURRENT: cfg.MAX_GENERAL_CONCURRENT,
   MAX_WORKING_SECONDS: cfg.MAX_WORKING_SECONDS,
@@ -79,6 +78,9 @@ test("config：空环境下的所有默认值与路径展开规则", () => {
     assert.equal(cfg.APP_TEMPLATE, "app-worker");
     assert.equal(cfg.REVIEW_TEMPLATE, "review-worker");
     assert.equal(cfg.MERGE_REVIEW_TEMPLATE, "merge-reviewer");
+    assert.equal(cfg.EXECUTION_WORKER_COMMAND, "");
+    assert.equal(cfg.REVIEW_WORKER_COMMAND, "");
+    assert.equal(cfg.MERGE_REVIEWER_COMMAND, "");
     assert.equal(cfg.MAX_APP_CONCURRENT, 1);
     assert.equal(cfg.MAX_GENERAL_CONCURRENT, 3);
     assert.equal(cfg.MAX_WORKING_SECONDS, 3600);
@@ -132,10 +134,12 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
       LOG_RAW_PAYLOAD: "0",
       PATROL_INTERVAL_MIN: "-1",
       HC_BIN: "/custom/bin/hc",
+      EXECUTION_WORKER_COMMAND: "  kiro-cli chat --trust-all-tools  ",
     });
     assert.equal(res.exitCode, 0, res.stderr);
     const cfg = res.json();
 
+    assert.equal(cfg.EXECUTION_WORKER_COMMAND, "kiro-cli chat --trust-all-tools");
     assert.equal(cfg.DB_PATH, path.join(home, "custom-db/q.db"));
     assert.equal(cfg.ARTIFACTS_ROOT, path.join(home, "custom-db/artifacts"));
     assert.equal(cfg.WORKSPACE_ROOT, home);

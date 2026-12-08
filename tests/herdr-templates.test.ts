@@ -3,174 +3,249 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  COMMAND_ENV_KEYS,
+  readTemplateCommand,
   renderHerdrTemplate,
-  resolveRequiredTemplateCommand,
-  resolveTemplateCommandEnvKey,
+  resolveRequiredCommand,
+  resolveTemplateCommand,
 } from "../src/herdr-templates.ts";
 import { withTempDir } from "./_helpers.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const INSTALL_SCRIPT = path.join(REPO_ROOT, "scripts", "install-herdr-templates.ts");
+const TEMPLATES_DIR = path.join(REPO_ROOT, "templates", "herdr");
 
-test("herdr-templates：角色映射、强校验报错与 frontmatter 精确替换（不误改正文）", () => {
-  assert.equal(resolveTemplateCommandEnvKey("plane-worker", {}), "DEFAULT_TEMPLATE_COMMAND");
-  assert.equal(resolveTemplateCommandEnvKey("app-worker", {}), "APP_TEMPLATE_COMMAND");
-  assert.equal(resolveTemplateCommandEnvKey("review-worker", {}), "REVIEW_TEMPLATE_COMMAND");
-  assert.equal(resolveTemplateCommandEnvKey("merge-reviewer", {}), "MERGE_REVIEW_TEMPLATE_COMMAND");
-  assert.equal(
-    resolveTemplateCommandEnvKey("custom-dev", { DEFAULT_TEMPLATE: "custom-dev" }),
-    "DEFAULT_TEMPLATE_COMMAND",
+const EXEC_CMD = "codex --no-daemon -m gpt-6.2-sol";
+const REVIEW_CMD = "codex --no-daemon -m gpt-6.2-astra";
+const MERGE_CMD = "claude --dangerously-skip-permissions --model claude-fable-5-2 --effort high";
+const ALL_COMMANDS: Record<string, string> = {
+  EXECUTION_WORKER_COMMAND: EXEC_CMD,
+  REVIEW_WORKER_COMMAND: REVIEW_CMD,
+  MERGE_REVIEWER_COMMAND: MERGE_CMD,
+};
+
+type MaybeError = { ok: true } | { ok: false; error: string };
+
+/** 断言解析失败并返回错误信息。 */
+function errorOf(result: MaybeError): string {
+  if (result.ok) throw new Error("预期解析失败，实际成功");
+  return result.error;
+}
+
+/** 构造一份最小 Herdr 模板。 */
+function tpl(command: string, body = "正文说明"): string {
+  return ["---", "name: custom", `command: ${command}`, "---", body, ""].join("\n");
+}
+
+test("herdr-templates：内置模板按 command 占位符取各自的启动命令变量（plane-worker 与 app-worker 共用执行命令）", () => {
+  assert.deepEqual(COMMAND_ENV_KEYS, ["EXECUTION_WORKER_COMMAND", "REVIEW_WORKER_COMMAND", "MERGE_REVIEWER_COMMAND"]);
+
+  const expected: Record<string, [string, string]> = {
+    "plane-worker.md": ["EXECUTION_WORKER_COMMAND", EXEC_CMD],
+    "app-worker.md": ["EXECUTION_WORKER_COMMAND", EXEC_CMD],
+    "review-worker.md": ["REVIEW_WORKER_COMMAND", REVIEW_CMD],
+    "merge-reviewer.md": ["MERGE_REVIEWER_COMMAND", MERGE_CMD],
+  };
+  for (const [file, [envKey, command]] of Object.entries(expected)) {
+    const resolved = resolveTemplateCommand(fs.readFileSync(path.join(TEMPLATES_DIR, file), "utf8"), ALL_COMMANDS);
+    assert.ok(resolved.ok, `${file}: ${resolved.ok ? "" : resolved.error}`);
+    assert.deepEqual(resolved.envKeys, [envKey], file);
+    assert.equal(resolved.command, command, file);
+  }
+});
+
+test("herdr-templates：三个变量对每份模板都可用，自定义模板任选其一；字面 command 原样使用", () => {
+  for (const envKey of COMMAND_ENV_KEYS) {
+    const picked = resolveTemplateCommand(tpl(`{{${envKey}}}`), ALL_COMMANDS);
+    assert.ok(picked.ok);
+    assert.deepEqual(picked.envKeys, [envKey]);
+    assert.equal(picked.command, ALL_COMMANDS[envKey]);
+  }
+
+  // 占位符可以和其他参数组合
+  const combined = resolveTemplateCommand(tpl("env FOO=1 {{EXECUTION_WORKER_COMMAND}} --verbose"), ALL_COMMANDS);
+  assert.ok(combined.ok);
+  assert.deepEqual(combined.envKeys, ["EXECUTION_WORKER_COMMAND"]);
+  assert.equal(combined.command, "env FOO=1 codex --no-daemon -m gpt-6.2-sol --verbose");
+
+  // 不写占位符的 command 原样使用，不依赖任何变量
+  assert.deepEqual(resolveTemplateCommand(tpl("agy --yolo"), {}), { ok: true, envKeys: [], command: "agy --yolo" });
+
+  // 三个变量之外的占位符（含旧键名）不支持
+  assert.match(
+    errorOf(resolveTemplateCommand(tpl("{{REVIEW_TEMPLATE_COMMAND}}"), ALL_COMMANDS)),
+    /不支持的变量 \{\{REVIEW_TEMPLATE_COMMAND\}\}.*MERGE_REVIEWER_COMMAND/s,
   );
-  assert.equal(resolveTemplateCommandEnvKey("unknown-tpl", {}), null);
+  assert.match(errorOf(resolveTemplateCommand(tpl("{{NOT_A_COMMAND}}"), ALL_COMMANDS)), /不支持的变量/);
 
-  // 缺失、占位符原样、换行均拒绝
-  const missing = resolveRequiredTemplateCommand("plane-worker", {});
-  assert.ok(missing && !missing.ok && missing.reason === "missing");
-  const placeholder = resolveRequiredTemplateCommand("plane-worker", {
-    DEFAULT_TEMPLATE_COMMAND: "{{DEFAULT_TEMPLATE_COMMAND}}",
-  });
-  assert.ok(placeholder && !placeholder.ok && placeholder.reason === "invalid");
-  const multiline = resolveRequiredTemplateCommand("review-worker", {
-    REVIEW_TEMPLATE_COMMAND: "agy\nrm -rf /",
-  });
-  assert.ok(multiline && !multiline.ok && multiline.reason === "invalid");
+  // 缺少 frontmatter / command 字段，或替换后为空
+  assert.match(errorOf(resolveTemplateCommand("没有 frontmatter 的正文", ALL_COMMANDS)), /frontmatter/);
+  assert.match(errorOf(resolveTemplateCommand("---\nname: x\n---\n正文", ALL_COMMANDS)), /command 字段/);
+  assert.deepEqual(errorOf(resolveTemplateCommand(tpl("   "), ALL_COMMANDS)), "command 不能为空");
 
-  // 仅替换 frontmatter 的 command，正文示例原样保留
+  // frontmatter 没有 command 时，不会误取正文里以 command: 开头的行
+  assert.equal(readTemplateCommand("---\nname: x\n---\ncommand: in-body\n"), null);
+});
+
+test("herdr-templates：启动命令变量缺失、占位符原样、换行均拒绝，报错指明变量名", () => {
+  assert.deepEqual(resolveRequiredCommand("EXECUTION_WORKER_COMMAND", {}), {
+    ok: false,
+    envKey: "EXECUTION_WORKER_COMMAND",
+    reason: "missing",
+    error: "未配置 EXECUTION_WORKER_COMMAND",
+  });
+  assert.equal(
+    errorOf(resolveRequiredCommand("EXECUTION_WORKER_COMMAND", { EXECUTION_WORKER_COMMAND: "{{REVIEW_WORKER_COMMAND}}" })),
+    "EXECUTION_WORKER_COMMAND 不能保持占位符原样（{{REVIEW_WORKER_COMMAND}}）",
+  );
+  assert.match(
+    errorOf(resolveRequiredCommand("REVIEW_WORKER_COMMAND", { REVIEW_WORKER_COMMAND: "agy\nrm -rf /" })),
+    /REVIEW_WORKER_COMMAND 不能包含换行符/,
+  );
+  assert.deepEqual(resolveRequiredCommand("MERGE_REVIEWER_COMMAND", { MERGE_REVIEWER_COMMAND: `  ${MERGE_CMD}  ` }), {
+    ok: true,
+    envKey: "MERGE_REVIEWER_COMMAND",
+    command: MERGE_CMD,
+  });
+
+  // 模板引用的变量缺失时，错误带上所指变量
+  assert.equal(errorOf(resolveTemplateCommand(tpl("{{EXECUTION_WORKER_COMMAND}}"), {})), "未配置 EXECUTION_WORKER_COMMAND");
+});
+
+test("herdr-templates：仅替换 frontmatter 的 command，正文示例原样保留", () => {
   const src = [
     "---",
     "name: plane-worker",
     "description: test",
-    "command: {{DEFAULT_TEMPLATE_COMMAND}}",
+    "command: {{EXECUTION_WORKER_COMMAND}}",
     "---",
     "正文说明：",
     "```yaml",
-    "command: example-in-body-must-stay",
+    "command: {{EXECUTION_WORKER_COMMAND}}",
     "```",
     "",
   ].join("\n");
-  const rendered = renderHerdrTemplate(
-    src,
-    'codex --no-daemon -m gpt-6.2-sol -c model_reasoning_effort="high"',
-  );
+  const rendered = renderHerdrTemplate(src, 'codex --no-daemon -m gpt-6.2-sol -c model_reasoning_effort="high"');
   assert.equal(rendered.command, 'codex --no-daemon -m gpt-6.2-sol -c model_reasoning_effort="high"');
   assert.ok(rendered.content.includes('command: codex --no-daemon -m gpt-6.2-sol -c model_reasoning_effort="high"'));
-  assert.ok(rendered.content.includes("command: example-in-body-must-stay"));
+  assert.ok(rendered.content.includes("command: {{EXECUTION_WORKER_COMMAND}}"));
+  assert.equal(readTemplateCommand(rendered.content), 'codex --no-daemon -m gpt-6.2-sol -c model_reasoning_effort="high"');
   assert.throws(() => renderHerdrTemplate(src, "   "), /不能为空/);
 });
 
-test("install-herdr-templates：缺少任意 *_TEMPLATE_COMMAND 时报错中止且不写入半成品", () => {
-  withTempDir("herdr-tpl-missing-", (root) => {
-    const envPath = path.join(root, ".env");
-    const outDir = path.join(root, "out");
-    fs.writeFileSync(
-      envPath,
-      [
-        "DEFAULT_TEMPLATE_COMMAND='codex --no-daemon -m gpt-6.2-sol'",
-        "APP_TEMPLATE_COMMAND='codex --no-daemon -m gpt-6.2-sol'",
-        "",
-      ].join("\n"),
-    );
+function runInstall(root: string, outDir: string, extraEnv: Record<string, string> = {}, srcDir?: string) {
+  const args = [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", path.join(root, ".env"), "--out", outDir];
+  if (srcDir) args.push("--src", srcDir);
+  return Bun.spawnSync(args, {
+    cwd: REPO_ROOT,
+    env: { PATH: process.env.PATH ?? "", HOME: root, ...extraEnv },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+}
 
-    const p = Bun.spawnSync(
-      [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", envPath, "--out", outDir],
-      {
-        cwd: REPO_ROOT,
-        env: { PATH: process.env.PATH ?? "", HOME: root },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    const stderr = new TextDecoder().decode(p.stderr);
-    assert.equal(p.exitCode, 1);
-    assert.match(stderr, /REVIEW_TEMPLATE_COMMAND/);
-    assert.match(stderr, /MERGE_REVIEW_TEMPLATE_COMMAND/);
+test("install-herdr-templates：模板引用的启动命令缺失时报错中止且不写入半成品", () => {
+  withTempDir("herdr-tpl-missing-", (root) => {
+    const outDir = path.join(root, "out");
+
+    // 只配了执行命令：验收与合并审核两份模板各报一条
+    fs.writeFileSync(path.join(root, ".env"), `EXECUTION_WORKER_COMMAND='${EXEC_CMD}'\n`);
+    const partial = runInstall(root, outDir);
+    const stderr = new TextDecoder().decode(partial.stderr);
+    assert.equal(partial.exitCode, 1);
+    assert.match(stderr, /review-worker\.md：未配置 REVIEW_WORKER_COMMAND/);
+    assert.match(stderr, /merge-reviewer\.md：未配置 MERGE_REVIEWER_COMMAND/);
+    assert.doesNotMatch(stderr, /plane-worker\.md：|app-worker\.md：/);
+    assert.equal(fs.existsSync(outDir), false);
+
+    // 全部未配置（如仍只用旧键名的 .env）：plane-worker 与 app-worker 都指向同一个执行命令变量
+    fs.writeFileSync(path.join(root, ".env"), "DEFAULT_TEMPLATE_COMMAND='codex'\nAPP_TEMPLATE_COMMAND='codex'\n");
+    const none = runInstall(root, outDir);
+    const noneErr = new TextDecoder().decode(none.stderr);
+    assert.equal(none.exitCode, 1);
+    assert.match(noneErr, /plane-worker\.md：未配置 EXECUTION_WORKER_COMMAND/);
+    assert.match(noneErr, /app-worker\.md：未配置 EXECUTION_WORKER_COMMAND/);
+    assert.match(noneErr, /补齐对应启动命令（EXECUTION_WORKER_COMMAND \/ REVIEW_WORKER_COMMAND \/ MERGE_REVIEWER_COMMAND/);
     assert.equal(fs.existsSync(outDir), false);
   });
 });
 
 test("install-herdr-templates：按 进程环境变量 > .env.local > .env 渲染安装，内容变化时自动备份", () => {
   withTempDir("herdr-tpl-ok-", (root) => {
-    const envPath = path.join(root, ".env");
-    const envLocalPath = path.join(root, ".env.local");
     const outDir = path.join(root, "out");
 
     fs.writeFileSync(
-      envPath,
+      path.join(root, ".env"),
       [
-        "DEFAULT_TEMPLATE_COMMAND='codex --no-daemon -m gpt-6.2-sol'",
-        "APP_TEMPLATE_COMMAND='codex --no-daemon -m gpt-6.2-sol'",
-        "REVIEW_TEMPLATE_COMMAND='codex --no-daemon -m gpt-6.2-astra'",
-        "MERGE_REVIEW_TEMPLATE_COMMAND='claude --dangerously-skip-permissions --model claude-fable-5-2 --effort high'",
+        `EXECUTION_WORKER_COMMAND='${EXEC_CMD}'`,
+        `REVIEW_WORKER_COMMAND='${REVIEW_CMD}'`,
+        `MERGE_REVIEWER_COMMAND='${MERGE_CMD}'`,
         "",
       ].join("\n"),
     );
     fs.writeFileSync(
-      envLocalPath,
-      "REVIEW_TEMPLATE_COMMAND='agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high'\n",
+      path.join(root, ".env.local"),
+      "REVIEW_WORKER_COMMAND='agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high'\n",
     );
 
-    // 首次安装：进程环境变量覆盖 MERGE_REVIEW_TEMPLATE_COMMAND
-    const run1 = Bun.spawnSync(
-      [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", envPath, "--out", outDir],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: root,
-          MERGE_REVIEW_TEMPLATE_COMMAND: "agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high",
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    // 首次安装：进程环境变量覆盖 MERGE_REVIEWER_COMMAND
+    const procMerge = "agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high";
+    const run1 = runInstall(root, outDir, { MERGE_REVIEWER_COMMAND: procMerge });
     assert.equal(run1.exitCode, 0, new TextDecoder().decode(run1.stderr));
+    const read = (name: string) => fs.readFileSync(path.join(outDir, name), "utf8");
+    assert.match(read("plane-worker.md"), /^command: codex --no-daemon -m gpt-6\.2-sol$/m);
+    assert.match(read("app-worker.md"), /^command: codex --no-daemon -m gpt-6\.2-sol$/m);
     assert.match(
-      fs.readFileSync(path.join(outDir, "plane-worker.md"), "utf8"),
-      /^command: codex --no-daemon -m gpt-6\.2-sol$/m,
-    );
-    assert.match(
-      fs.readFileSync(path.join(outDir, "review-worker.md"), "utf8"),
+      read("review-worker.md"),
       /^command: agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high$/m,
     );
-    assert.match(
-      fs.readFileSync(path.join(outDir, "merge-reviewer.md"), "utf8"),
-      /^command: agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high$/m,
-    );
+    assert.match(read("merge-reviewer.md"), /^command: agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high$/m);
 
     // 二次安装且内容未变：不产生多余 .bak
-    const run2 = Bun.spawnSync(
-      [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", envPath, "--out", outDir],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: root,
-          MERGE_REVIEW_TEMPLATE_COMMAND: "agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high",
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    const run2 = runInstall(root, outDir, { MERGE_REVIEWER_COMMAND: procMerge });
     assert.equal(run2.exitCode, 0);
     assert.equal(fs.readdirSync(outDir).filter(f => f.includes(".bak.")).length, 0);
 
-    // 三次安装修改 MERGE_REVIEW_TEMPLATE_COMMAND：仅备份有变更的 merge-reviewer.md
-    const run3 = Bun.spawnSync(
-      [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", envPath, "--out", outDir],
-      {
-        cwd: REPO_ROOT,
-        env: { PATH: process.env.PATH ?? "", HOME: root },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    // 三次安装修改 MERGE_REVIEWER_COMMAND：仅备份有变更的 merge-reviewer.md
+    const run3 = runInstall(root, outDir);
     assert.equal(run3.exitCode, 0);
     assert.match(
-      fs.readFileSync(path.join(outDir, "merge-reviewer.md"), "utf8"),
+      read("merge-reviewer.md"),
       /^command: claude --dangerously-skip-permissions --model claude-fable-5-2 --effort high$/m,
     );
     const baks = fs.readdirSync(outDir).filter(f => f.includes(".bak."));
     assert.equal(baks.length, 1);
     assert.ok(baks[0].startsWith("merge-reviewer.md.bak."));
+  });
+});
+
+test("install-herdr-templates：自定义模板在 command 里自选用哪个启动命令变量，也可直接写字面命令", () => {
+  withTempDir("herdr-tpl-custom-", (root) => {
+    const srcDir = path.join(root, "src");
+    const outDir = path.join(root, "out");
+    fs.mkdirSync(srcDir);
+    for (const file of fs.readdirSync(TEMPLATES_DIR)) fs.copyFileSync(path.join(TEMPLATES_DIR, file), path.join(srcDir, file));
+    fs.writeFileSync(
+      path.join(srcDir, "custom-dev.md"),
+      tpl("{{REVIEW_WORKER_COMMAND}}", "自定义开发模板，借用了验收角色的命令"),
+    );
+    fs.writeFileSync(path.join(srcDir, "literal.md"), tpl("gemini --yolo", "字面命令的自定义模板"));
+    fs.writeFileSync(path.join(root, ".env"), Object.entries(ALL_COMMANDS).map(([k, v]) => `${k}='${v}'`).join("\n") + "\n");
+
+    const run = runInstall(root, outDir, {}, srcDir);
+    const stdout = new TextDecoder().decode(run.stdout);
+    assert.equal(run.exitCode, 0, new TextDecoder().decode(run.stderr));
+    assert.match(fs.readFileSync(path.join(outDir, "custom-dev.md"), "utf8"), /^command: codex --no-daemon -m gpt-6\.2-astra$/m);
+    assert.match(fs.readFileSync(path.join(outDir, "literal.md"), "utf8"), /^command: gemini --yolo$/m);
+    assert.match(stdout, /custom-dev\.md（REVIEW_WORKER_COMMAND: /);
+    assert.match(stdout, /literal\.md（模板内置: gemini --yolo）/);
+
+    // 引用不支持的占位符：报错中止，不留半成品
+    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.writeFileSync(path.join(srcDir, "bad.md"), tpl("{{APP_TEMPLATE_COMMAND}}"));
+    const bad = runInstall(root, outDir, {}, srcDir);
+    assert.equal(bad.exitCode, 1);
+    assert.match(new TextDecoder().decode(bad.stderr), /bad\.md：command 引用了不支持的变量 \{\{APP_TEMPLATE_COMMAND\}\}/);
+    assert.equal(fs.existsSync(outDir), false);
   });
 });

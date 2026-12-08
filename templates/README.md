@@ -2,21 +2,22 @@
 
 本目录包含两类模板：
 
-- `herdr/`：Herdr Agent 角色模板（`plane-worker.md`、`app-worker.md`、`review-worker.md`、`merge-reviewer.md`）。模板头部只保留占位符，执行 `bun run install-local`（即 `./install.sh`）或 `bun run templates` 时，会按 `.env` / `.env.local` 中的 `*_TEMPLATE_COMMAND` 渲染后安装到 `~/.config/herdr-core/templates/`；任一项未配置将报错中止。
+- `herdr/`：Herdr Agent 角色模板（`plane-worker.md`、`app-worker.md`、`review-worker.md`、`merge-reviewer.md`）。模板头部的 `command` 只保留占位符，执行 `bun run install-local`（即 `./install.sh`）或 `bun run templates` 时，会按 `.env` / `.env.local` 中对应的启动命令变量渲染后安装到 `~/.config/herdr-core/templates/`；模板引用的变量未配置将报错中止。
 - `notify/`：多渠道消息通知模板（`delivered.md`、`fix_done.md`、`fix_needs_human.md`、`failed.md`、`blocked.md`、`merged.md`、`closed.md`、`auto_merge_needs_human.md`）。守护进程原地读取，修改后即时生效，无需重装。
 
 ---
 
 ## 切换 Herdr Agent `command`
 
-四个角色模板的正文与具体 Agent CLI 完全解耦，**无需修改仓库内的 `templates/herdr/*.md`（不会产生 Git 变更）**。在 `.env`（或 `.env.local`）中配置以下 4 个环境变量（示例见仓库根目录 `.env.example`），然后执行 `bun run templates`（或 `bun run install-local`）同步即可：
+四个角色模板的正文与具体 Agent CLI 完全解耦，**无需修改仓库内的 `templates/herdr/*.md`（不会产生 Git 变更）**。在 `.env`（或 `.env.local`）中配置以下 3 个环境变量（示例见仓库根目录 `.env.example`），然后执行 `bun run templates`（或 `bun run install-local`）同步即可。启动命令按角色配置，不与模板一对一：
 
-- `DEFAULT_TEMPLATE_COMMAND` → 渲染 `plane-worker.md`（或自定义 `DEFAULT_TEMPLATE`）
-- `APP_TEMPLATE_COMMAND` → 渲染 `app-worker.md`（或自定义 `APP_TEMPLATE`）
-- `REVIEW_TEMPLATE_COMMAND` → 渲染 `review-worker.md`（或自定义 `REVIEW_TEMPLATE`）
-- `MERGE_REVIEW_TEMPLATE_COMMAND` → 渲染 `merge-reviewer.md`（或自定义 `MERGE_REVIEW_TEMPLATE`）
+- `EXECUTION_WORKER_COMMAND` → 执行角色，内置的 `plane-worker.md` 与 `app-worker.md` 共用
+- `REVIEW_WORKER_COMMAND` → 本地验收角色，内置的 `review-worker.md` 使用
+- `MERGE_REVIEWER_COMMAND` → 独立合并审核角色，内置的 `merge-reviewer.md` 使用
 
-优先级与守护进程一致：`已有进程环境变量 > .env.local > .env`。缺失任意一项时安装脚本会直接报错中止。
+三个变量对每份模板都可用：模板在自己的 frontmatter `command` 里用 `{{变量名}}` 声明取哪一个，安装时替换。以后新增自定义模板（如把 `DEFAULT_TEMPLATE` 指向自己写的模板）时，在 `command` 里按需任选其中一个即可，不用改安装脚本；`command` 也可以不写占位符而直接写完整命令，此时原样安装。
+
+优先级与守护进程一致：`已有进程环境变量 > .env.local > .env`。模板引用的变量缺失或非法时，安装脚本会直接报错中止。
 
 其中 `merge-reviewer.md` 是独立合并审核模板，建议使用独立模型；它不复用 `review-worker` 的会话或报告，写操作仅通过 `herdr-ctl mr`。
 

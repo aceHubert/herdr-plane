@@ -23,6 +23,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts } from "../src/cleanup";
 import { ARTIFACTS_ROOT, HC } from "../src/config";
+import { createTables } from "../src/db";
 import { hcLsAll } from "../src/hc";
 import {
   createMergeRequest,
@@ -63,9 +64,11 @@ const env = Bun.env;
 const DB_PATH = (env.QUEUE_DB ?? "~/.local/share/herdr-queue/jobs.db")
   .replace(/^~(?=\/|$)/, os.homedir());
 
-function openDb(): Database {
+/** 打开队列库并补建表结构（守护进程首次启动前库是空的，不建表会让 ls 等命令报 no such table）。 */
+export function openDb(): Database {
   const db = new Database(DB_PATH, { create: true });
   db.query("SELECT 1").get();
+  createTables(db);
   return db;
 }
 

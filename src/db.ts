@@ -12,10 +12,12 @@ if (DB_PATH !== ":memory:") {
 
 let db: Database;
 
-export function initDb(): void {
-  db = new Database(DB_PATH, { create: true });
-  db.exec("PRAGMA journal_mode=WAL");
-  db.exec(`
+/**
+ * 建表（幂等）：守护进程 initDb() 与 herdr-ctl 的 openDb() 共用，避免两处 schema 漂移。
+ * 只建首版结构；旧库补列与 user_version 迁移仍只由 initDb() 执行。
+ */
+export function createTables(target: Database): void {
+  target.exec(`
     CREATE TABLE IF NOT EXISTS work_bindings (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       work_item_id TEXT NOT NULL,
@@ -46,7 +48,7 @@ export function initDb(): void {
       pushed_at REAL,
       working_started_at REAL
     )`);
-  db.exec(`
+  target.exec(`
     CREATE TABLE IF NOT EXISTS review_notes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       binding_id INTEGER NOT NULL,
@@ -60,7 +62,7 @@ export function initDb(): void {
     )`);
 
   // 通知去重与结果（src/mr-notify.ts）：同一去重键在同一渠道只领取一次。
-  db.exec(`
+  target.exec(`
     CREATE TABLE IF NOT EXISTS notifications (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       binding_id INTEGER NOT NULL,
@@ -73,6 +75,12 @@ export function initDb(): void {
       finished_at REAL,
       UNIQUE (dedup_key, channel)
     )`);
+}
+
+export function initDb(): void {
+  db = new Database(DB_PATH, { create: true });
+  db.exec("PRAGMA journal_mode=WAL");
+  createTables(db);
 
   const ver = (db.query("PRAGMA user_version").get() as any)?.user_version ?? 0;
   if (ver < 1) {

@@ -73,10 +73,11 @@ export const APP_TEMPLATE = env.APP_TEMPLATE ?? "app-worker";
 export const REVIEW_TEMPLATE = env.REVIEW_TEMPLATE ?? "review-worker";
 export const MERGE_REVIEW_TEMPLATE = env.MERGE_REVIEW_TEMPLATE ?? "merge-reviewer";
 
-export const DEFAULT_TEMPLATE_COMMAND = (env.DEFAULT_TEMPLATE_COMMAND ?? "").trim();
-export const APP_TEMPLATE_COMMAND = (env.APP_TEMPLATE_COMMAND ?? "").trim();
-export const REVIEW_TEMPLATE_COMMAND = (env.REVIEW_TEMPLATE_COMMAND ?? "").trim();
-export const MERGE_REVIEW_TEMPLATE_COMMAND = (env.MERGE_REVIEW_TEMPLATE_COMMAND ?? "").trim();
+// 启动命令按角色配置，不与模板一对一：plane-worker 与 app-worker 共用 EXECUTION_WORKER_COMMAND。
+// 模板在自己的 command 里用 {{变量名}} 引用，安装时由 scripts/install-herdr-templates.ts 替换。
+export const EXECUTION_WORKER_COMMAND = (env.EXECUTION_WORKER_COMMAND ?? "").trim();
+export const REVIEW_WORKER_COMMAND = (env.REVIEW_WORKER_COMMAND ?? "").trim();
+export const MERGE_REVIEWER_COMMAND = (env.MERGE_REVIEWER_COMMAND ?? "").trim();
 
 export const MAX_APP_CONCURRENT = intEnv("MAX_APP_CONCURRENT", 1);
 export const MAX_GENERAL_CONCURRENT = intEnv("MAX_GENERAL_CONCURRENT", 3);

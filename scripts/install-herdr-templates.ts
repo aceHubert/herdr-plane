@@ -3,14 +3,15 @@
  * 渲染并安装 Herdr 角色模板到 ~/.config/herdr-core/templates/（由 install.sh 或 `bun run templates` 调用）。
  * 用法：bun scripts/install-herdr-templates.ts [--env <.env 路径>] [--src <模板源目录>] [--out <安装目录>] [--force]
  * 环境变量优先级与 daemon 一致：已有进程环境变量 > 同目录 .env.local > .env。
- * 四个内置角色模板对应的 *_TEMPLATE_COMMAND 为必填项，缺失时直接报错退出，不写入占位模板。
+ * 模板 frontmatter 的 command 用 {{变量名}} 引用启动命令（EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND /
+ * MERGE_REVIEWER_COMMAND，三个变量对每份模板都可用），所指变量缺失或非法时直接报错退出，不写入占位模板。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
 import { envFileChain } from "../src/env-file";
-import { renderHerdrTemplate, resolveRequiredTemplateCommand } from "../src/herdr-templates";
+import { COMMAND_ENV_KEYS, renderHerdrTemplate, resolveTemplateCommand } from "../src/herdr-templates";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const HOME = os.homedir();
@@ -61,31 +62,25 @@ const files = fs.readdirSync(srcDir).filter(f => f.endsWith(".md")).sort();
 
 // 先全量校验与渲染，任意一项缺失/非法时一次性报错中止，不产生半成品安装。
 const errors: string[] = [];
-const plan: Array<{ file: string; dstPath: string; envKey: string; content: string; command: string }> = [];
+const plan: Array<{ file: string; dstPath: string; source: string; content: string; command: string }> = [];
 
 for (const file of files) {
-  const templateName = path.basename(file, ".md");
-  const srcPath = path.join(srcDir, file);
   const dstPath = path.join(outDir, file);
-  const raw = fs.readFileSync(srcPath, "utf8");
-  const resolved = resolveRequiredTemplateCommand(templateName, vars);
-  if (!resolved) {
-    // 非内置角色映射的额外模板直接原样校验（不允许含未渲染的 {{...}} 占位符）
-    const fmCmd = raw.match(/^---\r?\n[\s\S]*?^command:[ \t]*(.*)$/m)?.[1]?.trim() ?? "";
-    if (!fmCmd || /^{{[^}]+}}$/.test(fmCmd)) {
-      errors.push(`模板 ${file} 缺少有效 command`);
-      continue;
-    }
-    plan.push({ file, dstPath, envKey: "模板内置", content: raw, command: fmCmd });
-    continue;
-  }
+  const raw = fs.readFileSync(path.join(srcDir, file), "utf8");
+  const resolved = resolveTemplateCommand(raw, vars);
   if (!resolved.ok) {
-    errors.push(resolved.error);
+    errors.push(`模板 ${file}：${resolved.error}`);
     continue;
   }
   try {
     const rendered = renderHerdrTemplate(raw, resolved.command);
-    plan.push({ file, dstPath, envKey: resolved.envKey, content: rendered.content, command: rendered.command });
+    plan.push({
+      file,
+      dstPath,
+      source: resolved.envKeys.join(" + ") || "模板内置",
+      content: rendered.content,
+      command: rendered.command,
+    });
   } catch (e) {
     errors.push(`渲染 ${file} 失败: ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -94,7 +89,7 @@ for (const file of files) {
 if (errors.length) {
   console.error("安装 Herdr 模板失败，缺少或存在无效的启动命令配置：");
   for (const err of errors) console.error(`  - ${err}`);
-  console.error(`请在 ${envFile}（或同目录 .env.local）中补齐对应 *_TEMPLATE_COMMAND（示例见 .env.example）。`);
+  console.error(`请在 ${envFile}（或同目录 .env.local）中补齐对应启动命令（${COMMAND_ENV_KEYS.join(" / ")}，示例见 .env.example）。`);
   process.exit(1);
 }
 
@@ -110,5 +105,5 @@ for (const item of plan) {
   const tmp = `${item.dstPath}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, item.content, { mode: 0o644 });
   fs.renameSync(tmp, item.dstPath);
-  console.log(`已安装: ${item.dstPath}（${item.envKey}: ${item.command}）`);
+  console.log(`已安装: ${item.dstPath}（${item.source}: ${item.command}）`);
 }
