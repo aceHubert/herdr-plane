@@ -1,0 +1,83 @@
+bin/herdr-ctl.ts
+  s_4855cb2dd0b1d5::t_d3e01926275fe9 26
+  s_4855cb2dd0b1d5::t_1ae092c0b94a98 67-68
+  s_4855cb2dd0b1d5::t_c30040e6accf4d 71
+src/herdr-templates.ts
+  s_01b2c609e2448b::t_4da215e60b75ca 2,4-6,9-11,13-15,17-19,21-27,29-32,36-40,42-43,46-47,49-50,52-55,57-78,80
+  s_01b2c609e2448b::t_ea011b4a64014f 41
+templates/herdr/plane-worker.md
+  s_01b2c609e2448b::t_d4fbad419d984e 4
+templates/herdr/app-worker.md
+  s_01b2c609e2448b::t_f24fa963378680 4
+templates/herdr/merge-reviewer.md
+  s_01b2c609e2448b::t_6eb71a890bb727 4
+templates/README.md
+  s_01b2c609e2448b::t_98f13964b89b4c 5
+  s_01b2c609e2448b::t_5e0abbf53f0854 12,14-16,18-20
+tests/herdr-templates.test.ts
+  s_01b2c609e2448b::t_8a046114c6f821 213
+  s_01b2c609e2448b::t_a0d78836259474 6-7,9-10,16,18-77,79-84,86-95,97-108,111-115,120,124,128,131-132,136-147,151-157,159-168,178,180-182,187-188,191-193,195-197,199,202,205,209-210,221-251
+  s_01b2c609e2448b::t_30a3b0540c2fa0 158
+scripts/install-herdr-templates.ts
+  s_01b2c609e2448b::t_ddfb82d71f3cb2 65,69-70,72,77-83,92
+  s_01b2c609e2448b::t_c5885fd201c9c9 108
+  s_01b2c609e2448b::t_2c04dbd19befed 6-7,14
+docs/histories/2026-12/20261207-2135-template-commands-by-role.md
+  s_01b2c609e2448b::t_a2f63a88cdfc69 1-79
+src/db.ts
+  s_4855cb2dd0b1d5::t_b369acbf06d681 15-20,51,65,78-83
+tests/herdr-ctl-db.test.ts
+  s_4855cb2dd0b1d5::t_3fdace7307f0de 1-72
+docs/histories/2026-12/20261207-1922-install-script-and-ctl-db-failures.md
+  s_4855cb2dd0b1d5::t_4f226a01fadf14 1-53
+tests/config.test.ts
+  s_01b2c609e2448b::t_3f1b7d8462ef2a 137,142
+  s_01b2c609e2448b::t_897b43d5cd3ac0 81-83
+  s_01b2c609e2448b::t_78824788d11092 30-32
+templates/herdr/review-worker.md
+  s_01b2c609e2448b::t_2466afb6c291f9 4
+install.sh
+  s_01b2c609e2448b::t_43d0b5bf9a2788 53-54
+  s_4855cb2dd0b1d5::t_48df02732e4601 48
+  s_01b2c609e2448b::t_e2eec2a33d8a88 6-7
+  s_4855cb2dd0b1d5::t_18c222587e04e7 26-33,36-41,44-47,49-50
+  s_4855cb2dd0b1d5::t_27b692aaece8b8 51-52
+.env.example
+  s_01b2c609e2448b::t_247c4be20f7bb7 71-73,78-83
+README.md
+  s_01b2c609e2448b::t_d28928860be16a 360
+  s_01b2c609e2448b::t_ea086a481be2eb 348,350-356
+tests/install-script.test.ts
+  s_4855cb2dd0b1d5::t_e14bc7e3516fec 1-88
+src/config.ts
+  s_01b2c609e2448b::t_601dc8d150d921 76-80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fcae08a07dbc99dfe6c060d6f72200d37669ea48",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_01b2c609e2448b": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_f23add16-d502-49c0-a338-94f1aeea1d7f",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_4855cb2dd0b1d5": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_f6ed99be-6fc6-4d24-8c24-898047a3625f",
+        "model": "codebuddy-cn/minimax-m4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
