@@ -381,6 +381,21 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 3. **命名约定**：仓库解析优先级为 `repo:xxx` 标签（单条覆盖）→ 项目 description 中首个
    `repo:group/name` 声明（项目级默认，推荐写在这里，新单只打 agent-ready）→ Plane Project 名。
    取到的末段必须与 GitLab 仓库 Path 完全一致（仅 `a-z 0-9 . _ -`），否则 clone 不到。
+4. **新项目授权**：Plane 的项目权限不继承 workspace 角色，守护进程的机器人账号必须是项目成员才能读写工单，
+   否则处理该项目工单会 403。机器人账号在网页的成员管理里不显示，MCP 的 `add_to_project` 在 v1.5.x 上也不可用。
+   新建项目后由项目管理员在仓库目录下执行一次 [`scripts/plane-add-bot.ts`](scripts/plane-add-bot.ts)：
+
+   ```bash
+   bun scripts/plane-add-bot.ts --api-key <管理员令牌> <项目标识或 UUID>
+   bun scripts/plane-add-bot.ts --api-key <管理员令牌> --workspace <slug> <项目标识或 UUID>    # 配置了多个 workspace 时
+   ```
+
+   这是给管理员的独立工具，不属于守护进程。令牌是项目管理员本人的个人访问令牌，只在命令里传入
+   （`--api-key -` 时从标准输入读），不从环境变量读取。Plane 地址与 workspace 复用环境变量 `PLANE_URL`、
+   `PLANE_WORKSPACE`（在仓库目录下运行时取自 `.env`；`PLANE_WORKSPACES` 只配一个时取它，配了多个时必须用
+   `--workspace` 指定），也可以用 `--url`、`--workspace` 覆盖。
+   `--all` 处理 workspace 内全部未归档项目，`--dry-run` 只检查不修改，已在项目里的自动跳过。
+   默认授予项目管理员角色，与已有项目一致，`--role member|guest` 可收紧。
 
 ## 五、GitLab 后台配置
 
