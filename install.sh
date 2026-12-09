@@ -65,7 +65,7 @@ if [ "$OS" != "Darwin" ]; then
   cat <<NEXT
 
 安装完成。剩余手动步骤（详见 LINUX.md）：
-  1. 确认仓库 .env 已无 CHANGEME，之后改 .env 只需 bun run start 重启服务
+  1. 确认仓库 .env 已无 CHANGEME，之后改 .env 只需 bun run restart 重启服务
   2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
   3. sudo loginctl enable-linger $(id -un)     # 保留 /run/user/$(id -u)，hc 的 socket 不随 SSH 退出被删除
   4. sudo systemctl link $UNIT && sudo systemctl enable --now plane-herdr
@@ -82,7 +82,7 @@ cat <<'NEXT'
 
 安装完成。剩余手动步骤（详见 README.md）：
   1. 确认仓库 .env 已无 CHANGEME（多 workspace 用 PLANE_WORKSPACES JSON；单 workspace 用 PLANE_WORKSPACE 三件套），
-     之后改 .env 只需 bun run start 重启服务
+     之后改 .env 只需 bun run restart 重启服务
   2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
   3. sudo pmset -c sleep 0                       # 插电不休眠（防止漏 Webhook、中断模拟器）
   4. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist

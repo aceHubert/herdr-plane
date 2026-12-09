@@ -50,7 +50,7 @@ sudo systemctl enable --now plane-herdr
 curl -fsS http://127.0.0.1:8901/healthz   # 预期 ok
 ```
 
-日常运维：`bun run start` 重启（先 `daemon-reload`），`bun run status` 看状态，`bun run logs` 跟踪 journald 日志（等价于 `journalctl -u plane-herdr -f`）。卸载：`sudo systemctl disable --now plane-herdr`，再删除 `/etc/systemd/system/plane-herdr.service` 链接。
+日常运维：`bun run start` 启动、`bun run stop` 停止、`bun run restart` 重启（先 `daemon-reload`），`bun run status` 看状态，`bun run logs` 跟踪 journald 日志（等价于 `journalctl -u plane-herdr -f`）。卸载：运行 `./uninstall.sh`（或 `bun run uninstall-local`；默认保留队列数据与 Herdr 模板，加 `--purge` 一并清理队列数据）。
 
 ## 与 macOS 的差异
 

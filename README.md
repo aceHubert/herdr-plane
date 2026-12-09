@@ -256,8 +256,8 @@ src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 ```
 
 常用命令（见 `package.json`）：`bun run dev`（前台 --watch 开发）、`bun run check`（构建校验）、
-`bun run start`（重启服务）、`bun run status`（服务状态）、`bun run logs`（跟踪日志）、`bun run ls`（队列）、
-`bun run mods`（编译并安装 Herdr 面板）。
+`bun run start`（启动服务）、`bun run stop`（停止服务）、`bun run restart`（重启服务）、`bun run status`（服务状态）、`bun run logs`（跟踪日志）、`bun run ls`（队列）、
+`bun run mods`（编译并安装 Herdr 面板）、`bun run uninstall-local`（卸载本机服务与产物，加 `--purge` 一并清理队列数据）。
 
 ## 前置条件
 
@@ -281,7 +281,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.pli
 
 然后手动完成：
 
-1. **编辑 `.env`**。把所有 `CHANGEME` 换成真实地址与密钥。生成的 plist `PATH` 已包含 bun、hc 所在目录及常用 bin 目录，Agent CLI 在其他目录时用 `EXTRA_PATH` 追加，再重跑 `./install.sh`（或 `bun run plist`）。
+1. **编辑 `.env`**。把所有 `CHANGEME` 换成真实地址与密钥。生成的 plist `PATH` 已包含 bun、hc 所在目录及常用 bin 目录，Agent CLI 在其他目录时用 `EXTRA_PATH` 追加，再重跑 `./install.sh`。
 2. **防休眠**：`sudo pmset -c sleep 0`（插电不休眠，防漏 Webhook、防中断模拟器）。
 3. **启动**：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist`
    验证：`launchctl print gui/$(id -u)/com.herdr.mac-daemon | grep state` 为 running，
@@ -377,7 +377,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
    - Events 勾选 **Work items**（创建与更新）
    - 社区版没有按项目或标签的筛选，workspace 内所有工单事件都会投递；只处理部分项目时配置
      `PLANE_WEBHOOK_FILTER`（见「二、Workspace 配置」）
-   - Secret key（`plane_wh_...`）填回 `.env` 并 `bun run start`
+   - Secret key（`plane_wh_...`）填回 `.env` 并 `bun run restart`
 3. **命名约定**：仓库解析优先级为 `repo:xxx` 标签（单条覆盖）→ 项目 description 中首个
    `repo:group/name` 声明（项目级默认，推荐写在这里，新单只打 agent-ready）→ Plane Project 名。
    取到的末段必须与 GitLab 仓库 Path 完全一致（仅 `a-z 0-9 . _ -`），否则 clone 不到。
@@ -436,7 +436,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 完整配置及注释见 [`.env.example`](.env.example)。新增或调整 [`src/config.ts`](src/config.ts) 的环境变量时，同步更新该示例。
 
-守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist（Linux 为 systemd unit）读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run start` 重启即可生效。plist 与 unit 由 `scripts/gen-service.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh` 或 `bun run service`：macOS 再重新 bootstrap，Linux 的 `bun run start` 会先执行 `systemctl daemon-reload`。
+守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist（Linux 为 systemd unit）读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run restart` 重启即可生效。plist 与 unit 由 `scripts/gen-service.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh`：macOS 执行 `bun run stop && bun run start` 重新加载 plist，Linux 的 `bun run restart` 会先执行 `systemctl daemon-reload`。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
