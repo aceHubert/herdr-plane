@@ -1,0 +1,136 @@
+src/mod/panel.ts
+  s_9babcb47468ce4::t_d13185e381b21f 507,509
+  s_9babcb47468ce4::t_8fde9a1d1f4ce0 678
+  s_9babcb47468ce4::t_1c13721e021442 25
+tests/orchestrator.test.ts
+  s_9babcb47468ce4::t_79d5b9fe9114d7 487-493
+  s_9babcb47468ce4::t_3baca8da724378 525
+  s_9babcb47468ce4::t_2cd604dac3136d 579-580
+  s_9babcb47468ce4::t_0e8e3d4127a2ac 516
+  s_9babcb47468ce4::t_bd1d84ea9c743e 474
+  s_9babcb47468ce4::t_9285f613043c25 476-486,499
+  s_9babcb47468ce4::t_5ec149257e662b 544-571
+  s_9babcb47468ce4::t_a4fa0690e9f31f 530
+  s_9babcb47468ce4::t_75081f86f66868 471-473
+  s_9babcb47468ce4::t_00f738b22bd5af 475
+  s_9babcb47468ce4::t_5aa854cca019b3 494-498
+  s_9babcb47468ce4::t_3a72eff0e917dc 500-502,513-515
+  s_9babcb47468ce4::t_838081e6f4826f 517-519,522-524
+  s_9babcb47468ce4::t_d66e8016a8ee55 526-529
+  s_9babcb47468ce4::t_c0532ac7178e91 531-533,541-543
+  s_9babcb47468ce4::t_4aff70a6c23bb2 572-574,576-578
+  s_9babcb47468ce4::t_ae5bfc911d6e10 581-583
+docs/histories/2026-12/20261208-2241-stall-aware-working-timeout.md
+  s_9babcb47468ce4::t_a1db83e4c3308b 56-57,79
+  s_9babcb47468ce4::t_89dfc627c44bf4 1-31,33-55,58-78,80-107,109-112
+  s_9babcb47468ce4::t_521651cb138439 32
+  s_9babcb47468ce4::t_0648ac8747deee 108
+docs/exec-plans/completed/stall-aware-working-timeout.md
+  s_9babcb47468ce4::t_3bf755afd5c41c 68
+  s_9babcb47468ce4::t_0a6b21e406994b 65-67
+  s_9babcb47468ce4::t_0763e32401ecb4 69-71
+src/web/dashboard.ts
+  s_9babcb47468ce4::t_d04f1b53ec7d3b 125
+  s_9babcb47468ce4::t_00f05513b0dc27 40
+  s_9babcb47468ce4::t_322121cee505ea 84-88
+tests/herdr-mod.test.ts
+  s_9babcb47468ce4::t_2c0907607a3dbc 7
+  s_9babcb47468ce4::t_b5f7fe21118e52 279,281-282,286,290-304
+src/patrol.ts
+  s_9babcb47468ce4::t_787c4c22f8531e 41
+  s_9babcb47468ce4::t_036671b669a15f 184,190
+  s_9babcb47468ce4::t_05a88c3eaa1e5f 10
+  s_9babcb47468ce4::t_a929840472ed57 45-51,59-61
+  s_9babcb47468ce4::t_d85435e15cbdc8 102-105,115,121-122,124
+tests/stall.test.ts
+  s_9babcb47468ce4::t_f96828ec51319b 1-48
+src/web/dashboard.html
+  s_9babcb47468ce4::t_10a15eda3390df 533-536,539
+  s_9babcb47468ce4::t_28ad3e483eca4b 530
+  s_9babcb47468ce4::t_282a9413915ace 518
+  s_9babcb47468ce4::t_c98c534d222160 415-418
+src/db.ts
+  s_9babcb47468ce4::t_26c14c4e1d2007 49-51
+  s_9babcb47468ce4::t_0e5d7a0abcd2b3 122-128
+docs/notify.md
+  s_9babcb47468ce4::t_d89921c0913c89 54-55
+.env.example
+  s_9babcb47468ce4::t_a919a87b465fe5 106-107
+  s_9babcb47468ce4::t_84017e880244d8 126-129
+src/orchestrator.ts
+  s_9babcb47468ce4::t_98770080dce1e1 547,563
+  s_9babcb47468ce4::t_be9056cfac0b2d 800-802
+  s_9babcb47468ce4::t_2a304d52df90a9 637-638,642-645,654,657-659,668-669,686-687,692-693,695
+  s_9babcb47468ce4::t_5253d8059e17d1 891
+  s_9babcb47468ce4::t_02dbf81437a6ba 970
+  s_9babcb47468ce4::t_8e4c031e40385f 186-211
+  s_9babcb47468ce4::t_f00da50a70eeea 334
+  s_9babcb47468ce4::t_d5b60fdfd3e8db 387
+  s_9babcb47468ce4::t_c41f71c8298e98 308-311
+  s_9babcb47468ce4::t_cabc9a93000c69 694
+  s_9babcb47468ce4::t_3c96caec2a584f 416-417,419-420
+  s_9babcb47468ce4::t_70181a5e942f0a 91
+  s_9babcb47468ce4::t_b28a992cb2f48f 611-612
+  s_9babcb47468ce4::t_d2d2507b6985d4 610,613
+  s_9babcb47468ce4::t_f8ccc861cbed76 772
+  s_9babcb47468ce4::t_1c252f0cd7012d 121-122
+  s_9babcb47468ce4::t_1f1d470e166d42 26,28
+docs/exec-plans/tech-debt-tracker.md
+  s_5c5eecf3b142a3::t_744aa9738d3f98 15
+  s_5c5eecf3b142a3::t_209821f561a716 16-18
+src/stall.ts
+  s_9babcb47468ce4::t_15ddb78a19b31e 1-43
+tests/herdr-ctl-db.test.ts
+  s_9babcb47468ce4::t_32f3cf56acb4b1 70
+README.md
+  s_9babcb47468ce4::t_dc2915c078b560 434-436
+  s_9babcb47468ce4::t_cfc508fe3c4ae9 48,58
+  s_9babcb47468ce4::t_0bad49bfd2f6d9 175
+src/mod/api.ts
+  s_9babcb47468ce4::t_061c6e9c88f539 554
+  s_9babcb47468ce4::t_357bf2597ce7c4 321-323
+  s_9babcb47468ce4::t_6e991e682a7563 516-519,527-528,542,549,553,555,560-563
+  s_9babcb47468ce4::t_baa0801b3f1ddf 564-565
+docs/database.md
+  s_9babcb47468ce4::t_0092e608f1046c 50-54
+src/config.ts
+  s_9babcb47468ce4::t_e19b9bca1d6a85 84,94-95
+tests/db.test.ts
+  s_9babcb47468ce4::t_35f2b0814cf5ed 33
+  s_9babcb47468ce4::t_54bda42db9bc83 66,74,79-80,87-132
+  s_9babcb47468ce4::t_11d58ebe3b2fc5 133-135
+tests/config.test.ts
+  s_9babcb47468ce4::t_aba255f5c9f9ef 169-170
+  s_9babcb47468ce4::t_a5f659f6753ad4 135-136
+  s_9babcb47468ce4::t_cde0c2195a4f05 40-41
+  s_9babcb47468ce4::t_4427d9eb828d3d 87,92-93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0fd5278b4031f056cdb71f2e0349eddcc106a9f5",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_5c5eecf3b142a3": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_5db40129-f86e-4d29-b668-3b65f5a4e629",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_9babcb47468ce4": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_b7fd44a9-9230-4aa6-b0b6-1336367027c4",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
