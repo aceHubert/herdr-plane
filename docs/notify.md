@@ -51,6 +51,8 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 
 `NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。
 
+提醒之后终端保持存活：停摆期间工单的执行时限暂停，持续满 `STALL_RELEASE_SEC`（默认 `300` 秒）就不再占用并发槽，恢复 `working` 后重新占用。单次停摆超过 `STALL_MAX_SECONDS`（默认 `21600` 秒）才按超时收口，此时走 `failed` 或 `fix_needs_human` 事件。
+
 **渠道与正文**：渠道凭据见下文「渠道与配置」。飞书和 Server 酱收到 Markdown 正文；钉钉、企业微信、Telegram、PushPlus 和邮件收到纯文本，模板中的链接写成「文字 地址」，粗体和行内代码标记去掉。邮件发往 `EMAIL_TO`（逗号分隔），未设置时邮件记为 `failed / INVALID_MESSAGE`。某个渠道凭据不全（例如只配了 `TELEGRAM_BOT_TOKEN`）时该渠道记为 `failed / CONFIG_MISSING`，不影响其他渠道。
 
 **去重**：每次发送前按渠道在 `notifications` 表领取 `<event>:<binding_id>:<事件内标识>`，该渠道已有记录则不再发送。各渠道独立去重：之后新增渠道，只会给新渠道补发此后发生的事件，已发过的渠道不重复。交付可能先后由 Webhook 和调度对账确认，只会发送一次。`herdr-ctl retry` 会清除该绑定的通知记录。发送在后台进行，调用方不等待；结果写回表中，并在日志输出 `[notify] event=… binding=… status=…`。

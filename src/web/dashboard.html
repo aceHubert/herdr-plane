@@ -412,7 +412,10 @@ function rowHtml(r) {
       `<span class="mono" data-review-elapsed="${reviewStarted}" data-review-timeout="${timeout}"></span>` +
       `<span class="runbar"><i data-review-bar></i></span></div>`;
   } else if (isWorking && started) {
-    timeHtml = `<div class="run-cell"><span class="mono" data-elapsed="${started}"></span>` +
+    // 停摆期间执行时限暂停：扣除已累计的停摆，以及进行中的停摆（起点 stall_since）
+    const stalled = r.stall_since != null;
+    timeHtml = `<div class="run-cell"${stalled ? ' title="会话树无 Agent 工作，执行时限暂停"' : ""}>` +
+               `<span class="mono" data-elapsed="${started}" data-paused="${r.stalled_seconds || 0}" data-stall-since="${stalled ? r.stall_since : ""}"></span>` +
                `<span class="runbar"><i></i></span></div>`;
   } else {
     timeHtml = `<span class="muted nowrap" data-rel="${r.created_at}"></span>`;
@@ -512,7 +515,7 @@ function renderFooter() {
   const maxMin = Math.round(((snap.maxWorkingSec || snap.maxRunSec || 0) / 60));
   $("footer").innerHTML =
     `守护进程已运行 <b data-boot></b> · hc 会话快照 ${hcAgo === null ? "—" : `<span class="numw">${hcAgo}</span> 秒前`} · ` +
-    `调度轮询 ${snap.pollIntervalSec}s · 单工单上限 ${maxMin} 分钟 · ` +
+    `调度轮询 ${snap.pollIntervalSec}s · 单工单执行上限 ${maxMin} 分钟（停摆不计） · ` +
     `本页 ${snap.bindings.length} · 共 ${snap.total ?? snap.bindings.length} 条 · workspaces: <b>${esc((snap.workspaces || []).join(", ") || "—")}</b>`;
   updateBoot();
 }
@@ -524,13 +527,16 @@ function updateBoot() {
 
 function updateTimes() {
   if (!snap) return;
-  const maxSec = snap.maxWorkingSec || snap.maxRunSec || 3600;
+  const maxSec = snap.maxWorkingSec || snap.maxRunSec || 10800;
   for (const el of document.querySelectorAll("[data-elapsed]")) {
     const started = Number(el.dataset.elapsed);
-    el.textContent = fmtDur(nowS() - started);
+    const paused = Number(el.dataset.paused || 0)
+      + (el.dataset.stallSince ? Math.max(0, nowS() - Number(el.dataset.stallSince)) : 0);
+    const elapsed = Math.max(0, nowS() - started - paused);
+    el.textContent = fmtDur(elapsed);
     const bar = el.closest(".run-cell")?.querySelector("i");
     if (bar) {
-      const pct = Math.min(100, ((nowS() - started) / maxSec) * 100);
+      const pct = Math.min(100, (elapsed / maxSec) * 100);
       bar.style.width = pct.toFixed(1) + "%";
       bar.classList.toggle("warn", pct > 80);
     }

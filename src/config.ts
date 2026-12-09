@@ -81,17 +81,18 @@ export const MERGE_REVIEWER_COMMAND = (env.MERGE_REVIEWER_COMMAND ?? "").trim();
 
 export const MAX_APP_CONCURRENT = intEnv("MAX_APP_CONCURRENT", 1);
 export const MAX_GENERAL_CONCURRENT = intEnv("MAX_GENERAL_CONCURRENT", 3);
-export const MAX_WORKING_SECONDS = intEnv("MAX_WORKING_SECONDS", 3600);      // 整个工单处理上限（含返修）
+export const MAX_WORKING_SECONDS = intEnv("MAX_WORKING_SECONDS", 10800);     // 工单执行时限（含返修）：只计会话树有 Agent 处于 working 的时间，停摆期间暂停
 export const WORKER_IDLE_TIMEOUT_SECONDS = Math.max(0, intEnv("WORKER_IDLE_TIMEOUT_SECONDS", 900)); // MR 交付后主会话空闲保留窗口（0=立即回收）
 export const MAX_REVIEW_SECONDS = intEnv("MAX_REVIEW_SECONDS", 900);         // 单轮验收上限
 export const MAX_REVIEW_ROUNDS = intEnv("MAX_REVIEW_ROUNDS", 3);             // 1 次初始 + 2 次返修
 export const MAX_REVIEW_ERRORS = intEnv("MAX_REVIEW_ERRORS", 2);             // 验收异常重拉上限，不占轮次
-export const MAX_RUN_SECONDS = intEnv("MAX_RUN_SECONDS", MAX_WORKING_SECONDS); // 兼容过渡期旧引用
 export const BOOT_GRACE_SEC = intEnv("BOOT_GRACE_SEC", 30);            // 启动宽限期，防误判死亡
 export const REVIEW_TRIGGER_KEYWORD = env.REVIEW_TRIGGER_KEYWORD ?? "@plane";
 export const REVIEW_DEBOUNCE_SEC = intEnv("REVIEW_DEBOUNCE_SEC", 15);
 export const POLL_INTERVAL = intEnv("POLL_INTERVAL", 10);
 export const STALL_NOTIFY_DELAY_SEC = Math.max(0, intEnv("STALL_NOTIFY_DELAY_SEC", 30));
+export const STALL_RELEASE_SEC = Math.max(0, intEnv("STALL_RELEASE_SEC", 300)); // 停摆持续多久后 working 绑定不再占用并发槽（0=立即释放）
+export const STALL_MAX_SECONDS = Math.max(0, intEnv("STALL_MAX_SECONDS", 21600)); // 单次停摆多久后按超时收口，应长于额度限制的恢复窗口（0=不收口）
 
 // 独立合并审核（auto-merge-review）：纯全局开关，默认关闭；逐轮状态只写 state.json。
 export const AUTO_MERGE_ENABLED = (env.AUTO_MERGE_ENABLED ?? "0") === "1";

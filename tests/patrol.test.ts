@@ -156,3 +156,84 @@ test("reapUnrecycledTerminalBindings：补回收已 merged/closed 未标记 recy
     assert.equal(d.recycledAt, 5000);
   });
 });
+
+test("reapTimeoutBindings：执行时限扣除停摆时长，停摆超限按 stall_timeout 收口", () => {
+  withTempDir("herdr-patrol-timeout-", (root) => {
+    const callsLog = path.join(root, "hc.log");
+    const mockHc = writeExecutableScript(
+      root,
+      "mock-hc",
+      `#!/bin/sh
+echo "$@" >> "${callsLog}"
+exit 0
+`,
+    );
+
+    const res = runIsolated(
+      `
+      import { initDb, dbRun, dbGet } from "./src/db.ts";
+      import { reapTimeoutBindings } from "./src/patrol.ts";
+      import { bindingArtifactDir, initLoopState, readLoopState, startMrFixBatch } from "./src/review_protocol.ts";
+
+      initDb();
+      const ins = (ident, extra = {}) => {
+        const r = dbRun(
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, started_at, working_started_at, created_at, stalled_seconds, stall_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", 0, 1, 20, "working", 1000, 1000, 1000, extra.stalledSeconds ?? 0, extra.stallSince ?? null
+        );
+        const id = Number(r.lastInsertRowid);
+        const dir = bindingArtifactDir(id);
+        initLoopState(dir, {
+          bindingId: id, ident, trunk: "main", branch: "feat/" + ident,
+          worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        });
+        startMrFixBatch(dir, { batchId: "b-" + ident, noteIds: [1], mode: "reuse", workerTerminalId: "t-" + ident, now: 1000 });
+        return id;
+      };
+      // run-1：墙钟里停摆过 400s；stall-2：从 t=1000 起一直停摆
+      const idRun = ins("run-1", { stalledSeconds: 400 });
+      const idStall = ins("stall-2", { stallSince: 1000 });
+      const terminals = [
+        { address: "t-run-1", name: "plane-run-1", parent: null, state: "live", status: "working" },
+        { address: "t-stall-2", name: "plane-stall-2", parent: null, state: "live", status: "blocked" },
+      ];
+
+      // MAX_WORKING_SECONDS=600，STALL_MAX_SECONDS=2000
+      const at1700 = await reapTimeoutBindings(terminals, { now: 1700 });
+      const at2005 = await reapTimeoutBindings(terminals, { now: 2005 });
+      const at2999 = await reapTimeoutBindings(terminals, { now: 2999 });
+      const at3005 = await reapTimeoutBindings(terminals, { now: 3005 });
+      console.log(JSON.stringify({
+        at1700, at2005, at2999, at3005,
+        runRow: dbGet("SELECT status, needs_human, fail_reason FROM work_bindings WHERE id = ?", idRun),
+        stallRow: dbGet("SELECT status, needs_human, fail_reason FROM work_bindings WHERE id = ?", idStall),
+        runBatch: readLoopState(bindingArtifactDir(idRun))?.mr_fix?.status ?? null,
+        stallBatch: readLoopState(bindingArtifactDir(idStall))?.mr_fix?.status ?? null,
+      }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+        MAX_WORKING_SECONDS: "600",
+        STALL_MAX_SECONDS: "2000",
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const d = res.json();
+    // 墙钟 700s 但有效时长只有 300s；stall-2 停摆 700s
+    assert.equal(d.at1700, 0);
+    // run-1 有效时长 605s -> fix_timeout；stall-2 停摆 1005s 仍未超限
+    assert.equal(d.at2005, 1);
+    // stall-2 停摆 1999s 未超、2005s 超 -> stall_timeout
+    assert.equal(d.at2999, 0);
+    assert.equal(d.at3005, 1);
+    assert.deepEqual(d.runRow, { status: "mr_open", needs_human: 1, fail_reason: "mr_fix_needs_human:fix_timeout" });
+    assert.deepEqual(d.stallRow, { status: "mr_open", needs_human: 1, fail_reason: "mr_fix_needs_human:stall_timeout" });
+    assert.equal(d.runBatch, "needs_human");
+    assert.equal(d.stallBatch, "needs_human");
+    const hcCalls = fs.readFileSync(callsLog, "utf8");
+    assert.match(hcCalls, /kill t-run-1/);
+    assert.match(hcCalls, /kill t-stall-2/);
+  });
+});

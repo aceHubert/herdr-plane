@@ -47,7 +47,11 @@ work_bindings.id
 | `needs_human` | `INTEGER` | `NOT NULL` | `0` | `1` 表示需要人工评审，会阻止自动关闭 Plane 工单 |
 | `mr_url` | `TEXT` | `NOT NULL` | `''` | MR 链接 |
 | `pushed_at` | `REAL` | 可空 | — | 分支推送时间 |
-| `working_started_at` | `REAL` | 可空 | — | 当前处理阶段的起点，用于计算总超时 |
+| `working_started_at` | `REAL` | 可空 | — | 当前处理阶段的起点，用于计算执行时限 |
+| `stalled_seconds` | `REAL` | `NOT NULL` | `0` | 本阶段内已结束的停摆总时长（秒），计算执行时限时扣除 |
+| `stall_since` | `REAL` | 可空 | — | 进行中的停摆起点（`NULL` 表示未停摆），此时执行时限暂停 |
+
+停摆指任务未结束而整棵会话树没有 Agent 处于 `working`，例如 Agent 因 429 或额度用尽进入 `blocked`。停摆持续满 `STALL_RELEASE_SEC` 的 `working` 绑定不再占用并发槽，单次停摆超过 `STALL_MAX_SECONDS` 则按超时收口（`fail_reason` 以 `stall_timeout` 开头）。两列在绑定每次进入 `working` 时重置。
 
 活跃状态为 `queued`、`working`、`publishing` 和 `mr_open`。MR 合并后绑定转为 `merged`，直接关闭后转为 `closed`。处理失败或超时分别记录为 `failed` 和 `timeout`。Plane 工单的 `completed` 由合并后的关单逻辑更新，SQLite 的 `status` 记录的是交付绑定的状态。[状态常量](../src/db.ts) · [调度流程](../src/orchestrator.ts) · [合并与关单](../src/gitlab.ts)
 

@@ -123,3 +123,57 @@ test("statusSnapshot、apiLogHandler 与 apiReportsHandler：分页、过滤、�
     assert.equal(d.repOkBody.reviewNotes.length, 1);
   });
 });
+
+test("statusSnapshot：停摆满 STALL_RELEASE_SEC 的 working 绑定不计入并发池，并带出停摆计时字段", async () => {
+  // 网页的时长单元格带上停摆字段，前端据此扣除
+  assert.match(await dashboardPage().text(), /data-paused="\$\{r\.stalled_seconds \|\| 0\}"/);
+
+  withTempDir("herdr-dash-stall-", (root) => {
+    const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
+    const res = runIsolated(
+      `
+      import { initDb, dbRun } from "./src/db.ts";
+      import { statusSnapshot } from "./src/web/dashboard.ts";
+
+      initDb();
+      const now = Date.now() / 1000;
+      const ins = (ident, isApp, stallSince, stalledSeconds) => {
+        const r = dbRun(
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, status, created_at, working_started_at, stalled_seconds, stall_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", "ws", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", isApp, "working", 1000, now - 1000, stalledSeconds, stallSince
+        );
+        return Number(r.lastInsertRowid);
+      };
+      // stalled-1 已停摆 301s；running-2 一直在干活；short-3 只停摆了 10s
+      const idStalled = ins("stalled-1", 0, now - 301, 120);
+      ins("running-2", 0, null, 0);
+      ins("short-3", 1, now - 10, 0);
+      const terminals = [
+        { address: "t1", name: "plane-stalled-1", parent: null, state: "live", status: "blocked" },
+        { address: "t2", name: "plane-running-2", parent: null, state: "live", status: "working" },
+        { address: "t3", name: "plane-short-3", parent: null, state: "live", status: "blocked" },
+      ];
+      const snap = statusSnapshot({}, terminals);
+      const stalled = snap.bindings.find(b => b.id === idStalled);
+      console.log(JSON.stringify({
+        pools: snap.pools,
+        stalled: { stalled_seconds: stalled.stalled_seconds, stall_since: stalled.stall_since },
+      }));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+        MAX_APP_CONCURRENT: "2",
+        MAX_GENERAL_CONCURRENT: "4",
+        STALL_RELEASE_SEC: "300",
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const d = res.json();
+    // 普通池只剩 running-2；App 池的 short-3 停摆未满 300s，仍然占用
+    assert.deepEqual(d.pools, { app: { used: 1, max: 2 }, general: { used: 1, max: 4 }, mergeReview: { used: 0, max: 1 } });
+    assert.equal(d.stalled.stalled_seconds, 120);
+    assert.ok(Math.abs(d.stalled.stall_since - (Date.now() / 1000 - 301)) < 5, String(d.stalled.stall_since));
+  });
+});

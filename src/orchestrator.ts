@@ -23,7 +23,9 @@ import {
   POLL_INTERVAL,
   REVIEW_DEBOUNCE_SEC,
   REVIEW_TEMPLATE,
+  STALL_MAX_SECONDS,
   STALL_NOTIFY_DELAY_SEC,
+  STALL_RELEASE_SEC,
   WORKER_IDLE_TIMEOUT_SECONDS,
 } from "./config";
 import { dbAll, dbGet, dbRun } from "./db";
@@ -86,6 +88,7 @@ import {
   type ReviewLoopState,
 } from "./review_protocol";
 import { sh } from "./sh";
+import { slotReleased, workingTimeoutKind, type WorkingTimeoutKind } from "./stall";
 import { trustDirForAgents } from "./trust";
 import { sleepWake, wakeNow } from "./wake";
 
@@ -115,6 +118,8 @@ export type ReconcileOpts = {
 
 const STALL_SINCE = new Map<number, number>();
 const STALL_HANDLED_KEY = new Map<number, string>();
+/** 已为哪一次停摆（绑定 → 停摆起点）记过释放并发槽的日志，恢复工作或离开 working 时清除。 */
+const STALL_RELEASED = new Map<number, number>();
 const MR_OPEN_BLOCKED_SINCE = new Map<number, number>();
 const AUTO_REVIEW_POLL_AT = new Map<number, number>();
 const AUTO_REVIEW_STALL_NOTIFIED = new Map<number, string>();
@@ -178,6 +183,32 @@ function inspectWorkingStall(
 function clearStallTracking(bindingId: number): void {
   STALL_SINCE.delete(bindingId);
   STALL_HANDLED_KEY.delete(bindingId);
+  STALL_RELEASED.delete(bindingId);
+}
+
+/** 停摆记账，须先于超时判定：会话树无 Agent 工作时记下本轮停摆起点（显式 blocked/error 或 phase=needs_human
+ * 立即记，其余过启动宽限期后记），恢复工作后把这段停摆累加进 stalled_seconds，执行时限只计有效执行时长。
+ * 返回带上最新停摆字段的行；停摆满 STALL_RELEASE_SEC 释放并发槽、以及其后恢复时各记一条日志。 */
+function syncStall(r: any, stall: WorkingStallInfo | null, wallElapsed: number, now: number): any {
+  const counted = Boolean(stall) && (stall!.hasExplicitBlock || stall!.immediate || wallElapsed >= BOOT_GRACE_SEC);
+  if (!counted) {
+    if (r.stall_since == null) return r;
+    const stalledSeconds = Number(r.stalled_seconds ?? 0) + Math.max(0, now - r.stall_since);
+    dbRun("UPDATE work_bindings SET stalled_seconds = ?, stall_since = NULL WHERE id = ?", stalledSeconds, r.id);
+    if (STALL_RELEASED.delete(r.id)) {
+      log(`[stall-resume] binding=${r.id} ${r.ident} 停摆 ${Math.round(now - r.stall_since)}s 后恢复工作，重新占用并发槽`);
+    }
+    return { ...r, stalled_seconds: stalledSeconds, stall_since: null };
+  }
+  if (r.stall_since != null) {
+    if (now - r.stall_since >= STALL_RELEASE_SEC && STALL_RELEASED.get(r.id) !== r.stall_since) {
+      STALL_RELEASED.set(r.id, r.stall_since);
+      log(`[stall-release] binding=${r.id} ${r.ident} 停摆已满 ${Math.round(now - r.stall_since)}s（${stall!.reason}），不再占用并发槽`);
+    }
+    return r;
+  }
+  dbRun("UPDATE work_bindings SET stall_since = ? WHERE id = ?", now, r.id);
+  return { ...r, stall_since: now };
 }
 
 function buildDevPrompt(row: any, artifactDir: string): string {
@@ -274,8 +305,10 @@ function spawnHc(sessionName: string, template: string, cwd: string, prompt: str
   return { ok: false, err: r.stderr.slice(0, 300) };
 }
 
-function allowedPools(active: Set<string>): number[] {
-  const rows = dbAll("SELECT is_app, hc_session FROM work_bindings WHERE status = 'working'");
+/** 并发池剩余可派发的类型：停摆满 STALL_RELEASE_SEC 的 working 绑定已释放并发槽，不计入占用。 */
+function allowedPools(active: Set<string>, now = Date.now() / 1000): number[] {
+  const rows = dbAll("SELECT is_app, hc_session, stall_since FROM work_bindings WHERE status = 'working'")
+    .filter(r => !slotReleased(r, now));
   const appCnt = rows.filter(r => r.is_app && active.has(r.hc_session)).length;
   const genCnt = rows.filter(r => !r.is_app && active.has(r.hc_session)).length;
   const pools: number[] = [];
@@ -298,7 +331,7 @@ export async function dispatchWorking(): Promise<boolean> {
   }
   queued = dbAll("SELECT * FROM work_bindings WHERE status = 'queued' ORDER BY id ASC LIMIT 8");
 
-  const pools = allowedPools(active);
+  const pools = allowedPools(active, Date.now() / 1000);
   for (const row of queued) {
     if (row.is_app === null || !pools.includes(row.is_app)) continue;
     if (active.has(row.hc_session)) {
@@ -351,7 +384,7 @@ export async function dispatchWorking(): Promise<boolean> {
     const now = Date.now() / 1000;
     dbRun(
       "UPDATE work_bindings SET status = 'working', started_at = ?, working_started_at = ?, "
-      + "fail_reason = '', needs_human = 0 WHERE id = ?",
+      + "fail_reason = '', needs_human = 0, stalled_seconds = 0, stall_since = NULL WHERE id = ?",
       now, now, row.id,
     );
     const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id);
@@ -380,9 +413,11 @@ function notifyFailed(bindingId: number): void {
   if (row) notifyBinding(row, "failed", { key: `${row.working_started_at ?? row.created_at}:${row.fail_reason}` });
 }
 
-function deriveFailReason(isTimeout: boolean, state: ReviewLoopState | null, rootReason?: string | null): string {
+/** 未产出 MR 的失败原因：区分有效执行超时、停摆超时与会话退出。 */
+function deriveFailReason(timeoutKind: WorkingTimeoutKind | null, state: ReviewLoopState | null, rootReason?: string | null): string {
   const phase = state?.phase ?? "developing";
-  if (isTimeout) return `working_timeout:${phase}`;
+  if (timeoutKind === "stall") return `stall_timeout:${phase}`;
+  if (timeoutKind === "working") return `working_timeout:${phase}`;
   if (state?.phase === "needs_human" && state.last_error) return `needs_human:${state.last_error}`;
   if (rootReason) return `worker_exited:${phase}:${rootReason}`;
   return `worker_exited:${phase}`;
@@ -509,6 +544,7 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
   const workingIds = new Set(rows.map(r => r.id));
   for (const id of STALL_SINCE.keys()) if (!workingIds.has(id)) STALL_SINCE.delete(id);
   for (const id of STALL_HANDLED_KEY.keys()) if (!workingIds.has(id)) STALL_HANDLED_KEY.delete(id);
+  for (const id of STALL_RELEASED.keys()) if (!workingIds.has(id)) STALL_RELEASED.delete(id);
 
   for (const r of rows) {
     const dir = bindingArtifactDir(r.id);
@@ -524,9 +560,9 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
       }
     }
 
+    // elapsed 是启动以来的墙钟时长，只用于启动宽限期；超时看扣除停摆后的有效执行时长
     const started = r.working_started_at ?? r.started_at ?? r.created_at;
     const elapsed = now - started;
-    const isTimeout = elapsed > MAX_WORKING_SECONDS;
     const live = Boolean(tree && tree.state === "live");
 
     // 2a. mr_open 之后的人工 MR 评论返修（已有 mr_iid）
@@ -571,6 +607,10 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
         continue;
       }
 
+      const stall = live && tree ? inspectWorkingStall(tree, state, true) : null;
+      // 会话已退出时不动停摆字段，超时原因在等待 GitLab 对账期间保持不变
+      const timeoutKind = workingTimeoutKind(live ? syncStall(r, stall, elapsed, now) : r, now);
+
       if (!live) {
         if (elapsed < BOOT_GRACE_SEC) continue;
         if (state?.mr_fix && (state.mr_fix.status === "prepared" || state.mr_fix.status === "in_progress")) {
@@ -594,12 +634,15 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
         progressed = true;
         continue;
       }
-      if (isTimeout) {
+      if (timeoutKind) {
+        const timeoutReason = timeoutKind === "stall" ? "stall_timeout" : "fix_timeout";
         if (state?.mr_fix && (state.mr_fix.status === "prepared" || state.mr_fix.status === "in_progress")) {
           failMrFixBatch(dir, {
             batchId: state.mr_fix.batch_id,
-            reason: "fix_timeout",
-            summary: `MR 返修超过 ${MAX_WORKING_SECONDS}s，保留现场等待人工处理`,
+            reason: timeoutReason,
+            summary: timeoutKind === "stall"
+              ? `MR 返修停摆超过 ${STALL_MAX_SECONDS}s，保留现场等待人工处理`
+              : `MR 返修超过 ${MAX_WORKING_SECONDS}s，保留现场等待人工处理`,
             now,
             preservePending: true,
           });
@@ -608,12 +651,12 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
         for (const n of flattenSessionTree(tree)) {
           if (n.state === "live") hcKill(n.address);
         }
-        const failReason = `mr_fix_needs_human:fix_timeout`;
+        const failReason = `mr_fix_needs_human:${timeoutReason}`;
         dbRun("UPDATE work_bindings SET status = 'mr_open', needs_human = 1, fail_reason = ? WHERE id = ?", failReason, r.id);
         const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
-        saveBindingResumeSnapshot(fresh, { reason: "fix_timeout", recycledAt: now, terminals });
-        markIdleRecycled(dir, { reason: "fix_timeout", now });
-        log(`[timeout] binding=${r.id} MR 返修超 ${MAX_WORKING_SECONDS}s，已停用活进程、标 needs_human=1 并保留现场`);
+        saveBindingResumeSnapshot(fresh, { reason: timeoutReason, recycledAt: now, terminals });
+        markIdleRecycled(dir, { reason: timeoutReason, now });
+        log(`[timeout] binding=${r.id} MR 返修${timeoutKind === "stall" ? `停摆超 ${STALL_MAX_SECONDS}s` : `超 ${MAX_WORKING_SECONDS}s`}，已停用活进程、标 needs_human=1 并保留现场`);
         notifyBinding(fresh, "fix_needs_human", { key: state?.mr_fix?.batch_id ?? `${failReason}:${r.working_started_at ?? ""}` }, opts.notifyDeps);
         if (r.is_app) cleanupTempSimulators(r.ident);
         clearStallTracking(r.id);
@@ -622,11 +665,8 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
       }
 
       // 返修仍在进行但整棵会话树无任何 Agent 处于 working：防抖后发一次 blocked 提醒
-      if (tree) {
-        const stall = inspectWorkingStall(tree, state, true);
-        if (!stall) {
-          STALL_SINCE.delete(r.id);
-        } else if (stall.hasExplicitBlock || elapsed >= BOOT_GRACE_SEC) {
+      if (stall) {
+        if (stall.hasExplicitBlock || elapsed >= BOOT_GRACE_SEC) {
           const since = STALL_SINCE.get(r.id) ?? now;
           STALL_SINCE.set(r.id, since);
           if (now - since >= stallDelaySec) {
@@ -643,15 +683,19 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
             }
           }
         }
+      } else {
+        STALL_SINCE.delete(r.id);
       }
       continue;
     }
 
-    // 2b. 新工单交付对账：主会话已准备交付 / 已退出 / 已超总时限
+    // 2b. 新工单交付对账：主会话已准备交付 / 已退出 / 已超时
+    const stall = live && tree ? inspectWorkingStall(tree, state, false) : null;
+    const timeoutKind = workingTimeoutKind(live ? syncStall(r, stall, elapsed, now) : r, now);
+    const isTimeout = timeoutKind !== null;
     const shouldCheckDelivery = Boolean(state?.delivery) || (!live && elapsed >= BOOT_GRACE_SEC) || isTimeout;
     if (!shouldCheckDelivery) {
       if (!live || !tree) continue;
-      const stall = inspectWorkingStall(tree, state, false);
       if (!stall) {
         STALL_SINCE.delete(r.id);
         continue;
@@ -725,7 +769,7 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
 
     archiveBindingSessionLogs(r, terminals);
     if (live && tree) hcKill(tree.address);
-    const failReason = deriveFailReason(isTimeout, state, tree?.reason);
+    const failReason = deriveFailReason(timeoutKind, state, tree?.reason);
     const nextStatus = isTimeout ? "timeout" : "failed";
     dbRun(
       "UPDATE work_bindings SET status = ?, fail_reason = ?, needs_human = 1 WHERE id = ?",
@@ -753,8 +797,9 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
   const idleTimeoutSec = opts.idleTimeoutSec ?? WORKER_IDLE_TIMEOUT_SECONDS;
   const now = opts.now ?? (Date.now() / 1000);
 
-  // 仅统计正在 working 且主终端存活的任务占用（空闲中的 mr_open 主会话不占并发槽）
-  const workingRows = dbAll("SELECT is_app, hc_session FROM work_bindings WHERE status = 'working'");
+  // 仅统计正在 working 且主终端存活的任务占用（空闲中的 mr_open 主会话不占并发槽，停摆已释放的也不占）
+  const workingRows = dbAll("SELECT is_app, hc_session, stall_since FROM work_bindings WHERE status = 'working'")
+    .filter(r => !slotReleased(r, now));
   let appUsed = workingRows.filter(r => r.is_app && activeSet.has(r.hc_session)).length;
   let genUsed = workingRows.filter(r => !r.is_app && activeSet.has(r.hc_session)).length;
 
@@ -843,7 +888,7 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
         if (hcSend(tree.address, prompt)) {
           activateMrFixBatch(dir, { batchId, workerTerminalId: tree.address, now });
           for (const n of notes) dbRun("UPDATE review_notes SET handled = 1 WHERE id = ?", n.id);
-          dbRun("UPDATE work_bindings SET status = 'working', fail_reason = '', started_at = ?, working_started_at = ? WHERE id = ?", now, now, r.id);
+          dbRun("UPDATE work_bindings SET status = 'working', fail_reason = '', started_at = ?, working_started_at = ?, stalled_seconds = 0, stall_since = NULL WHERE id = ?", now, now, r.id);
           if (r.is_app) appUsed++;
           else genUsed++;
           log(`[review-reuse] binding=${r.id} 复用主终端 ${tree.address} 启动批次 ${batchId}（${notes.length} 条评论）`);
@@ -922,7 +967,7 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
       const workerId = spawned.address || r.hc_session;
       activateMrFixBatch(dir, { batchId, workerTerminalId: workerId, now });
       for (const n of notes) dbRun("UPDATE review_notes SET handled = 1 WHERE id = ?", n.id);
-      dbRun("UPDATE work_bindings SET status = 'working', fail_reason = '', started_at = ?, working_started_at = ? WHERE id = ?", now, now, r.id);
+      dbRun("UPDATE work_bindings SET status = 'working', fail_reason = '', started_at = ?, working_started_at = ?, stalled_seconds = 0, stall_since = NULL WHERE id = ?", now, now, r.id);
       if (r.is_app) appUsed++;
       else genUsed++;
       log(`[review-respawn] binding=${r.id} 从原 worktree 重启主终端 ${workerId} 启动批次 ${batchId}（${notes.length} 条评论）`);

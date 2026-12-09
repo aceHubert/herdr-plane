@@ -7,6 +7,7 @@ import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulato
 import {
   HC,
   MAX_WORKING_SECONDS,
+  STALL_MAX_SECONDS,
   TARGET_LABEL,
   WORKER_IDLE_TIMEOUT_SECONDS,
   WORKSPACES,
@@ -37,12 +38,17 @@ import {
   openIdleWindow,
   readLoopState,
 } from "./review_protocol";
+import { workingTimeoutKind } from "./stall";
 
 let patrolBusy = false;
 
-/** 兜底扫描超时的 working 绑定：先向 GitLab 对账 MR，确认未交付再归档并保留现场交人工。 */
-export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | null): Promise<number> {
-  const now = Date.now() / 1000;
+/** 兜底扫描超时的 working 绑定：先向 GitLab 对账 MR，确认未交付再归档并保留现场交人工。
+ * 超时判定与调度循环共用：执行时限只计有效执行时长，停摆另有上限。 */
+export async function reapTimeoutBindings(
+  injectedTerminals?: HcTerminal[] | null,
+  opts?: { now?: number },
+): Promise<number> {
+  const now = opts?.now ?? Date.now() / 1000;
   const rows = dbAll("SELECT * FROM work_bindings WHERE status = 'working'");
   if (!rows.length) return 0;
 
@@ -50,8 +56,9 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
   let reaped = 0;
 
   for (const r of rows) {
-    const started = r.working_started_at ?? r.started_at ?? r.created_at;
-    if (now - started <= MAX_WORKING_SECONDS) continue;
+    const timeoutKind = workingTimeoutKind(r, now);
+    if (!timeoutKind) continue;
+    const timeoutReason = timeoutKind === "stall" ? "stall_timeout" : "fix_timeout";
 
     if (r.mr_iid) {
       const dir = bindingArtifactDir(r.id);
@@ -92,8 +99,10 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
       if (state?.mr_fix && (state.mr_fix.status === "prepared" || state.mr_fix.status === "in_progress")) {
         failMrFixBatch(dir, {
           batchId: state.mr_fix.batch_id,
-          reason: "fix_timeout",
-          summary: `MR 返修超过 ${MAX_WORKING_SECONDS}s，保留现场等待人工处理`,
+          reason: timeoutReason,
+          summary: timeoutKind === "stall"
+            ? `MR 返修停摆超过 ${STALL_MAX_SECONDS}s，保留现场等待人工处理`
+            : `MR 返修超过 ${MAX_WORKING_SECONDS}s，保留现场等待人工处理`,
           now,
           preservePending: true,
         });
@@ -103,16 +112,16 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
       for (const n of flattenSessionTree(tree)) {
         if (n.state === "live") hcKill(n.address);
       }
-      const reasonDetail = state?.mr_fix?.last_error || "fix_timeout";
+      const reasonDetail = state?.mr_fix?.last_error || timeoutReason;
       dbRun(
         "UPDATE work_bindings SET status = 'mr_open', needs_human = 1, fail_reason = ? WHERE id = ?",
         `mr_fix_needs_human:${reasonDetail}`, r.id,
       );
       const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
-      saveBindingResumeSnapshot(fresh, { reason: "fix_timeout", recycledAt: now, terminals });
-      markIdleRecycled(dir, { reason: "fix_timeout", now });
+      saveBindingResumeSnapshot(fresh, { reason: timeoutReason, recycledAt: now, terminals });
+      markIdleRecycled(dir, { reason: timeoutReason, now });
       if (r.is_app) cleanupTempSimulators(r.ident);
-      log(`[patrol-timeout] binding=${r.id} MR 返修超时 ${MAX_WORKING_SECONDS}s，已停用活进程、标 needs_human=1 并保留批次与续接现场`);
+      log(`[patrol-timeout] binding=${r.id} MR 返修${timeoutKind === "stall" ? `停摆超 ${STALL_MAX_SECONDS}s` : `超 ${MAX_WORKING_SECONDS}s`}，已停用活进程、标 needs_human=1 并保留批次与续接现场`);
       reaped++;
       continue;
     }
@@ -172,13 +181,13 @@ export async function reapTimeoutBindings(injectedTerminals?: HcTerminal[] | nul
     if (tree && tree.state === "live") hcKill(tree.address);
     else hcKill(r.hc_session);
 
-    const failReason = `working_timeout:${state?.phase ?? "developing"}`;
+    const failReason = `${timeoutKind === "stall" ? "stall_timeout" : "working_timeout"}:${state?.phase ?? "developing"}`;
     dbRun(
       "UPDATE work_bindings SET status = 'timeout', fail_reason = ?, needs_human = 1 WHERE id = ?",
       failReason, r.id,
     );
     if (r.is_app) cleanupTempSimulators(r.ident);
-    log(`[patrol-timeout] binding=${r.id} ${r.ident} 超时 ${MAX_WORKING_SECONDS}s 且无 MR，已归档日志并标 timeout`);
+    log(`[patrol-timeout] binding=${r.id} ${r.ident} ${timeoutKind === "stall" ? `停摆超 ${STALL_MAX_SECONDS}s` : `超时 ${MAX_WORKING_SECONDS}s`}且无 MR，已归档日志并标 timeout`);
     reaped++;
   }
   return reaped;

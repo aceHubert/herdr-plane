@@ -318,6 +318,9 @@ export interface Binding {
   working_started_at: number | null;
   started_at: number | null;
   created_at: number | null;
+  /** 本轮 working 内已结束的停摆总秒数，以及进行中停摆的起点（秒）。旧守护进程不下发，按没有停摆处理。 */
+  stalled_seconds?: number | null;
+  stall_since?: number | null;
   pending_notes: number;
   session_tree: SessionNode | null;
   auto_review_tree: SessionNode | null;
@@ -510,6 +513,10 @@ export function reportsText(data: ReportsResponse): string {
 export interface Timing {
   startedSec: number;
   limitSec: number;
+  /** 已累计的停摆秒数；处理中的工单停摆期间执行时限暂停。 */
+  pausedSec: number;
+  /** 进行中的停摆起点（秒），没有则为 null，之后的时间同样不计入。 */
+  stallSinceSec: number | null;
 }
 
 /** timingOf 用到的工单字段。 */
@@ -517,6 +524,8 @@ export interface TimedRow {
   status: string;
   working_started_at?: number | null;
   started_at?: number | null;
+  stalled_seconds?: number | null;
+  stall_since?: number | null;
   loop_state?: { auto_review?: { status?: string; started_at?: number | null; ready_at?: number | null } | null } | null;
 }
 
@@ -530,20 +539,28 @@ export interface TimingConfig {
 
 /**
  * 一行工单的计时。没有要计时的东西时返回 null。
- * 规则与 Web 控制台一致：处理中的工单从开始运行计时，上限是单次运行时限；
+ * 规则与 Web 控制台一致：处理中的工单从开始运行计时，上限是单次运行时限，停摆期间暂停；
  * 合并审核进行中的 MR 待审工单从审核启动计时，上限是审核超时。
  */
 export function timingOf(row: TimedRow, snap: TimingConfig): Timing | null {
   const review = row.loop_state?.auto_review;
   if (snap.autoMergeEnabled && row.status === "mr_open" && review?.status === "running") {
     const started = review.started_at || review.ready_at || 0;
-    return started ? { startedSec: started, limitSec: snap.autoMergeReviewTimeoutSec || 0 } : null;
+    return started ? { startedSec: started, limitSec: snap.autoMergeReviewTimeoutSec || 0, pausedSec: 0, stallSinceSec: null } : null;
   }
   if (row.status === "working") {
     const started = row.working_started_at || row.started_at;
-    return started ? { startedSec: started, limitSec: snap.maxWorkingSec || snap.maxRunSec || 3600 } : null;
+    return started
+      ? { startedSec: started, limitSec: snap.maxWorkingSec || snap.maxRunSec || 10800, pausedSec: Number(row.stalled_seconds ?? 0), stallSinceSec: row.stall_since ?? null }
+      : null;
   }
   return null;
+}
+
+/** 一段计时到 nowSec 的已运行秒数：扣掉暂停的时段，进行中的停摆从起点起不计。 */
+export function elapsedOf(timing: Timing, nowSec: number): number {
+  const paused = timing.pausedSec + (timing.stallSinceSec !== null ? Math.max(0, nowSec - timing.stallSinceSec) : 0);
+  return Math.max(0, nowSec - timing.startedSec - paused);
 }
 
 /** 时长：m:ss 或 h:mm:ss，与 Web 控制台一致。 */

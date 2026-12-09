@@ -46,7 +46,9 @@ export function createTables(target: Database): void {
       needs_human INTEGER NOT NULL DEFAULT 0,
       mr_url TEXT NOT NULL DEFAULT '',
       pushed_at REAL,
-      working_started_at REAL
+      working_started_at REAL,
+      stalled_seconds REAL NOT NULL DEFAULT 0,
+      stall_since REAL
     )`);
   target.exec(`
     CREATE TABLE IF NOT EXISTS review_notes (
@@ -116,6 +118,13 @@ export function initDb(): void {
       + "ON review_notes(gitlab_note_id) WHERE gitlab_note_id IS NOT NULL",
     );
     db.exec("PRAGMA user_version = 2");
+  }
+  if (ver < 3) {
+    try {
+      db.exec("ALTER TABLE work_bindings ADD COLUMN stalled_seconds REAL NOT NULL DEFAULT 0");
+      db.exec("ALTER TABLE work_bindings ADD COLUMN stall_since REAL");
+    } catch { /* 列已存在 */ }
+    db.exec("PRAGMA user_version = 3");
   }
 }
 

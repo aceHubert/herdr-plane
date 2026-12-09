@@ -37,7 +37,8 @@ console.log(JSON.stringify({
   MAX_REVIEW_SECONDS: cfg.MAX_REVIEW_SECONDS,
   MAX_REVIEW_ROUNDS: cfg.MAX_REVIEW_ROUNDS,
   MAX_REVIEW_ERRORS: cfg.MAX_REVIEW_ERRORS,
-  MAX_RUN_SECONDS: cfg.MAX_RUN_SECONDS,
+  STALL_RELEASE_SEC: cfg.STALL_RELEASE_SEC,
+  STALL_MAX_SECONDS: cfg.STALL_MAX_SECONDS,
   BOOT_GRACE_SEC: cfg.BOOT_GRACE_SEC,
   REVIEW_TRIGGER_KEYWORD: cfg.REVIEW_TRIGGER_KEYWORD,
   REVIEW_DEBOUNCE_SEC: cfg.REVIEW_DEBOUNCE_SEC,
@@ -83,12 +84,13 @@ test("config：空环境下的所有默认值与路径展开规则", () => {
     assert.equal(cfg.MERGE_REVIEWER_COMMAND, "");
     assert.equal(cfg.MAX_APP_CONCURRENT, 1);
     assert.equal(cfg.MAX_GENERAL_CONCURRENT, 3);
-    assert.equal(cfg.MAX_WORKING_SECONDS, 3600);
+    assert.equal(cfg.MAX_WORKING_SECONDS, 10800);
     assert.equal(cfg.WORKER_IDLE_TIMEOUT_SECONDS, 900);
     assert.equal(cfg.MAX_REVIEW_SECONDS, 900);
     assert.equal(cfg.MAX_REVIEW_ROUNDS, 3);
     assert.equal(cfg.MAX_REVIEW_ERRORS, 2);
-    assert.equal(cfg.MAX_RUN_SECONDS, 3600);
+    assert.equal(cfg.STALL_RELEASE_SEC, 300);
+    assert.equal(cfg.STALL_MAX_SECONDS, 21600);
     assert.equal(cfg.BOOT_GRACE_SEC, 30);
     assert.equal(cfg.REVIEW_TRIGGER_KEYWORD, "@plane");
     assert.equal(cfg.REVIEW_DEBOUNCE_SEC, 15);
@@ -130,6 +132,8 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
       MAX_MERGE_REVIEW_CONCURRENT: "2",
       AUTO_MERGE_DELETE_SOURCE_BRANCH: "0",
       MAX_WORKING_SECONDS: "1800",
+      STALL_RELEASE_SEC: "120",
+      STALL_MAX_SECONDS: "-5",
       WORKER_IDLE_TIMEOUT_SECONDS: "-50",
       LOG_RAW_PAYLOAD: "0",
       PATROL_INTERVAL_MIN: "-1",
@@ -162,7 +166,8 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
     assert.equal(cfg.MAX_MERGE_REVIEW_CONCURRENT, 2);
     assert.equal(cfg.AUTO_MERGE_DELETE_SOURCE_BRANCH, false);
     assert.equal(cfg.MAX_WORKING_SECONDS, 1800);
-    assert.equal(cfg.MAX_RUN_SECONDS, 1800);
+    assert.equal(cfg.STALL_RELEASE_SEC, 120);
+    assert.equal(cfg.STALL_MAX_SECONDS, 0);
     assert.equal(cfg.WORKER_IDLE_TIMEOUT_SECONDS, 0);
     assert.equal(cfg.LOG_RAW_PAYLOAD, false);
     assert.equal(cfg.PATROL_INTERVAL_MS, 0);

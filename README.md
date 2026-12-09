@@ -45,7 +45,7 @@ stateDiagram-v2
     merged --> Done : 该工单全部绑定终结<br/>调 Plane API 置 Done
 
     running --> failed : Reaper：会话死亡且未提 MR
-    running --> timeout : 超时 45min，hc kill
+    running --> timeout : 有效执行超 MAX_WORKING_SECONDS<br/>或停摆超 STALL_MAX_SECONDS，hc kill
     running --> mr_open : 会话死亡但已有 MR
     mr_open --> closed : MR 被 close / herdr-ctl clean
 
@@ -55,6 +55,7 @@ stateDiagram-v2
     note right of running
         Reaper 每轮巡检：
         · hc status = blocked → 告警等人工
+        · 停摆满 STALL_RELEASE_SEC → 释放并发槽，执行时限暂停
         · 会话不在 hc ls → 判定退出
         · app 任务额外回收 ci- 临时模拟器
     end note
@@ -171,7 +172,7 @@ flowchart TD
 - **实时刷新**：`/api/events` SSE 推送，内容有变化才推一帧（运行时长/倒计时由前端本地走秒）；
   SSE 断流 10s 后自动降级为 3s 轮询 `/api/status`，右上角指示灯区分 实时/轮询/离线。
 - **内容**：状态计数与过滤（活跃/全部/各状态）、并发池占用（App 池/普通池）、最近 50 条绑定
-  （仓库、平台、MR、待处理评审数、blocked 需人工、运行时长与超时进度条，>80% 变橙）。
+  （仓库、平台、MR、待处理评审数、blocked 需人工、有效运行时长与超时进度条，停摆期间计时暂停，>80% 变橙）。
 - **会话状态**：running 行的存活/退出/blocked 来自 Reaper 每轮的 `hc ls` / `hc get` 快照，
   页脚显示快照时间（随 10s 调度轮询刷新）。
 - **日志弹窗**：点「日志」调 `/api/log/:id`（即 `hc read <会话> --lines 200`，已去 ANSI），
@@ -430,7 +431,9 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `SEARCH_MAX_DEPTH` | 3 | 搜索最大下钻深度（遇 `.git` 即停不进仓库内部，跳过 node_modules 等目录，命中取最浅） |
 | `MAX_APP_CONCURRENT` | 1 | iOS/Android/鸿蒙仓并发（模拟器内存上限，串行最稳） |
 | `MAX_GENERAL_CONCURRENT` | 3 | 普通前后端仓并发 |
-| `MAX_WORKING_SECONDS` | 3600 | 工单处理时限（秒，含返修） |
+| `MAX_WORKING_SECONDS` | 10800 | 工单执行时限（秒，含返修）。只计会话树里有 Agent 处于 `working` 的时间，停摆期间暂停 |
+| `STALL_RELEASE_SEC` | 300 | 停摆持续多久后该工单不再占用并发槽（秒），恢复工作后重新占用；`0` 表示立即释放 |
+| `STALL_MAX_SECONDS` | 21600 | 单次停摆持续多久后按超时收口（秒），需长于额度限制的恢复窗口；`0` 表示不因停摆收口 |
 | `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | MR 交付或返修后的主会话空闲保留时间（秒），`0` 表示立即回收 |
 | `BOOT_GRACE_SEC` | 30 | 启动宽限期，防误判死亡 |
 | `REVIEW_TRIGGER_KEYWORD` | @plane | MR 评论触发词；留空则响应所有非系统评论 |

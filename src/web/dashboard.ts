@@ -37,6 +37,7 @@ import {
   readArchivedLog,
   readLoopState,
 } from "../review_protocol";
+import { slotReleased } from "../stall";
 
 const BOOT_AT = Date.now();
 
@@ -80,10 +81,11 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     liveSet.add(t.address);
   }
 
-  const workingRows = dbAll("SELECT is_app, hc_session FROM work_bindings WHERE status = 'working'");
-  const pooled = (r: any) => (injectedTerminals !== undefined || HC_SNAPSHOT.at > 0)
-    ? liveSet.has(r.hc_session)
-    : true;
+  // 与调度器一致：停摆满 STALL_RELEASE_SEC 的 working 绑定已释放并发槽，不计入占用
+  const workingRows = dbAll("SELECT is_app, hc_session, stall_since FROM work_bindings WHERE status = 'working'");
+  const pooled = (r: any) => (
+    (injectedTerminals !== undefined || HC_SNAPSHOT.at > 0) ? liveSet.has(r.hc_session) : true
+  ) && !slotReleased(r, Date.now() / 1000);
   const pools = {
     app: { used: workingRows.filter(r => r.is_app && pooled(r)).length, max: MAX_APP_CONCURRENT },
     general: { used: workingRows.filter(r => !r.is_app && pooled(r)).length, max: MAX_GENERAL_CONCURRENT },
@@ -120,6 +122,7 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     SELECT wb.id, wb.ident, wb.repo_name, wb.plane_workspace AS ws, wb.status, wb.mr_iid, wb.mr_url,
            wb.is_app, wb.platform_hint, wb.prompt_title, wb.hc_session, wb.trunk, wb.worktree_path,
            wb.fail_reason, wb.needs_human, wb.working_started_at, wb.started_at, wb.created_at,
+           wb.stalled_seconds, wb.stall_since,
            (SELECT COUNT(*) FROM review_notes rn WHERE rn.binding_id = wb.id AND rn.handled = 0) AS pending_notes
     FROM work_bindings wb ${where} ORDER BY wb.id DESC LIMIT ? OFFSET ?`,
     ...args, pageSize, (curPage - 1) * pageSize);

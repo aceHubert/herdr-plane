@@ -67,6 +67,6 @@ test("herdr-ctl openDb：不改动已有库里的数据", () => {
     const data = res.json();
     assert.deepEqual(data.rows, [{ id: seed.json().id, ident: "demo-1", status: "queued" }]);
     // 建表是幂等的：已有的 user_version 迁移结果不被 herdr-ctl 回退
-    assert.equal(data.ver.user_version, 2);
+    assert.equal(data.ver.user_version, 3);
   });
 });

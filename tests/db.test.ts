@@ -30,7 +30,7 @@ test("db：initDb 建表及 dbRun/dbGet/dbAll 基本读写", () => {
   assert.deepEqual(d.notes, [{ author: "alice", note: "@plane fix", handled: 0 }]);
 });
 
-test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 user_version=2", () => {
+test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 user_version=3", () => {
   withTempDir("herdr-db-mig-", (dir) => {
     const dbPath = path.join(dir, "legacy.db");
     const legacy = new Database(dbPath, { create: true });
@@ -63,7 +63,7 @@ test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 
       import { initDb, dbGet } from "./src/db.ts";
       initDb();
       const ver = dbGet("PRAGMA user_version").user_version;
-      const row = dbGet("SELECT status, working_started_at, platform_hint, trunk, needs_human FROM work_bindings WHERE work_item_id = 'wi-old'");
+      const row = dbGet("SELECT status, working_started_at, stalled_seconds, stall_since, platform_hint, trunk, needs_human FROM work_bindings WHERE work_item_id = 'wi-old'");
       const noteCols = dbGet("SELECT COUNT(*) AS c FROM pragma_table_info('review_notes') WHERE name = 'gitlab_note_id'").c;
       console.log(JSON.stringify({ ver, row, noteCols }));
       `,
@@ -71,14 +71,65 @@ test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 
     );
     assert.equal(res.exitCode, 0, res.stderr);
     const d = res.json();
-    assert.equal(d.ver, 2);
+    assert.equal(d.ver, 3);
     assert.equal(d.noteCols, 1);
     assert.deepEqual(d.row, {
       status: "working",
       working_started_at: 500,
+      stalled_seconds: 0,
+      stall_since: null,
       platform_hint: "General",
       trunk: "",
       needs_human: 0,
+    });
+  });
+});
+
+test("db：user_version=2 的库升级后补上停摆计时两列，已有绑定按没有停摆处理", () => {
+  withTempDir("herdr-db-stall-", (dir) => {
+    const dbPath = path.join(dir, "v2.db");
+    const seed = runIsolated(
+      `
+      import { initDb, dbRun } from "./src/db.ts";
+      initDb();
+      dbRun(
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "wi-v2", "p1", "v2-1", "demo", "/r", "/w", "feat/v2-1", "plane-v2-1", "plane-worker", "working", 500
+      );
+      `,
+      { QUEUE_DB: dbPath },
+    );
+    assert.equal(seed.exitCode, 0, seed.stderr);
+
+    // 退回升级前的形状：没有停摆两列，版本号停在 2
+    const legacy = new Database(dbPath);
+    legacy.exec(`
+      ALTER TABLE work_bindings DROP COLUMN stalled_seconds;
+      ALTER TABLE work_bindings DROP COLUMN stall_since;
+      PRAGMA user_version = 2;
+    `);
+    const colsBefore = legacy
+      .query("SELECT COUNT(*) AS c FROM pragma_table_info('work_bindings') WHERE name IN ('stalled_seconds', 'stall_since')")
+      .get() as any;
+    legacy.close();
+    assert.equal(colsBefore.c, 0);
+
+    const res = runIsolated(
+      `
+      import { initDb, dbGet, dbRun } from "./src/db.ts";
+      initDb();
+      dbRun("UPDATE work_bindings SET stall_since = ? WHERE work_item_id = 'wi-v2'", 600);
+      console.log(JSON.stringify({
+        ver: dbGet("PRAGMA user_version").user_version,
+        row: dbGet("SELECT status, stalled_seconds, stall_since FROM work_bindings WHERE work_item_id = 'wi-v2'"),
+      }));
+      `,
+      { QUEUE_DB: dbPath },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    assert.deepEqual(res.json(), {
+      ver: 3,
+      row: { status: "working", stalled_seconds: 0, stall_since: 600 },
     });
   });
 });

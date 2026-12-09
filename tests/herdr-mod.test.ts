@@ -4,6 +4,7 @@ import {
   DEFAULT_URL,
   RequestError,
   type SetTimer,
+  elapsedOf,
   fetchStatus,
   formatDuration,
   formatRelative,
@@ -275,18 +276,32 @@ test("messageOf：取出任何异常的文本", () => {
   assert.equal(messageOf(null), "未知错误");
 });
 
-test("timingOf：处理中的工单和合并审核中的 MR 待审工单才计时", () => {
+test("timingOf / elapsedOf：处理中的工单和合并审核中的 MR 待审工单才计时，停摆的时间不计入", () => {
   const snap = { autoMergeEnabled: true, autoMergeReviewTimeoutSec: 900, maxWorkingSec: 7200 };
-  assert.deepEqual(timingOf({ status: "working", working_started_at: 100 }, snap), { startedSec: 100, limitSec: 7200 });
-  assert.deepEqual(timingOf({ status: "working", started_at: 50 }, snap), { startedSec: 50, limitSec: 7200 });
+  assert.deepEqual(timingOf({ status: "working", working_started_at: 100 }, snap), { startedSec: 100, limitSec: 7200, pausedSec: 0, stallSinceSec: null });
+  assert.deepEqual(timingOf({ status: "working", started_at: 50 }, snap), { startedSec: 50, limitSec: 7200, pausedSec: 0, stallSinceSec: null });
   assert.equal(timingOf({ status: "working" }, snap), null);
   assert.equal(timingOf({ status: "queued", working_started_at: 100 }, snap), null);
   const reviewing = { status: "mr_open", loop_state: { auto_review: { status: "running", started_at: 300 } } };
-  assert.deepEqual(timingOf(reviewing, snap), { startedSec: 300, limitSec: 900 });
+  assert.deepEqual(timingOf(reviewing, snap), { startedSec: 300, limitSec: 900, pausedSec: 0, stallSinceSec: null });
   assert.equal(timingOf(reviewing, { ...snap, autoMergeEnabled: false }), null);
   assert.equal(timingOf({ status: "mr_open", loop_state: { auto_review: { status: "done", started_at: 300 } } }, snap), null);
   // 没有运行时限配置时沿用 Web 控制台的兜底值
-  assert.deepEqual(timingOf({ status: "working", working_started_at: 1 }, { autoMergeEnabled: false }), { startedSec: 1, limitSec: 3600 });
+  assert.deepEqual(timingOf({ status: "working", working_started_at: 1 }, { autoMergeEnabled: false }), { startedSec: 1, limitSec: 10800, pausedSec: 0, stallSinceSec: null });
+  // 旧守护进程不下发停摆字段时按没有停摆处理
+  assert.deepEqual(
+    timingOf({ status: "working", working_started_at: 1000, stalled_seconds: 400, stall_since: 1600 }, snap),
+    { startedSec: 1000, limitSec: 7200, pausedSec: 400, stallSinceSec: 1600 },
+  );
+
+  // 没有停摆：已运行就是墙钟时长
+  assert.equal(elapsedOf(timingOf({ status: "working", working_started_at: 1000 }, snap)!, 1600), 600);
+  // 已结束的停摆 400s 与进行中的停摆（1600 起）都不计：2000 - 1000 - 400 - 400
+  const stalled = timingOf({ status: "working", working_started_at: 1000, stalled_seconds: 400, stall_since: 1600 }, snap)!;
+  assert.equal(elapsedOf(stalled, 2000), 200);
+  assert.equal(elapsedOf(stalled, 2400), 200);
+  // 合并审核的计时没有暂停
+  assert.equal(elapsedOf(timingOf(reviewing, snap)!, 450), 150);
 });
 
 test("时间格式化：与 Web 控制台一致", () => {

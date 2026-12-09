@@ -12,3 +12,7 @@
 | 2026-12-01 | `src/web/dashboard.ts` | `sseHandler` 定时循环缺少可控时钟注入，难以做确定性帧推送单测 | 本次仅补测试、不重构接口 | 为 `sseHandler` 增加可选时钟/轮询间隔注入并补充 SSE 帧推送单测 |
 | 2026-12-02 | `auto-merge-review` | 真实 E2E（test-pr-19 / MR !38）已发现并修复无匹配 job 时 `skipped` Pipeline 导致 waiting(R0) 卡死；完整合并、打回返修、超限与人工 merge/close kill 链路仍需在真实测试项目复验 | 真实环境已具备测试工单，但本轮仅修复 CI 终态门禁；其余链路以隔离单测覆盖 | 用 test-pr-19 / MR !38 复验 skipped/manual 放行与 `ci_must_pass` 拦截，并按 README「端到端联调清单」补齐合并、打回、超限和人工抢占 kill |
 | 2026-12-03 | `herdr-mod-dashboard` | 本机窗口交互、日志/报告滚动条与 `TPR-20` 全链路已验收通过；仅余 2 项外部部署场景未在真实环境复验：经反向代理的 `https / wss`、远程守护进程地址 | 当前仅在本机守护进程验证，尚未搭建反向代理或跨机环境 | 部署到远程/反向代理环境时，按 `docs/exec-plans/completed/herdr-mod-dashboard.md` 验证 `https / wss` 推送与远程地址连接 |
+| 2026-12-08 | `stall-aware-working-timeout` | 停摆释放并发槽后，如果额度限制是账号或模型级的，释放出的槽位派出的新工单可能马上再次 429 并停摆，队列会被逐个拉起成一排停摆会话 | 本次只做单工单的停摆记账与槽位释放，没有额度级别的信号 | 观察上线后同一并发池里「启动后很快停摆」的比例；必要时加池级退避（短时间内多个工单启动即停摆时暂停派发） |
+| 2026-12-08 | `stall-aware-working-timeout` | 「状态仍为 `working` 但实际挂死」（如工具调用不返回）识别不了，只能等 `MAX_WORKING_SECONDS` | 停摆判定只看 Agent 上报的状态，没有进展信号；`hc ls` 不带 `status_ms`，提交与屏幕内容要另外采集 | 用 `hc get --json` 的 `status_ms`、`turn`、`state.json` 修改时间和 worktree 的 HEAD / `git status` 做「多久没有进展」判定 |
+| 2026-12-08 | `stall-aware-working-timeout` | Agent 停摆在「已准备交付但 MR 未建」阶段时只暂停计时、释放并发槽，不发 `blocked` 提醒，要等停摆超限才有通知 | 本次不改 `blocked` 通知的触发条件 | 把停摆提醒抽成函数，在交付对账的 `not_found` 分支复用 |
+| 2026-12-08 | `stall-aware-working-timeout` | 停摆恢复时如果槽位已被新工单占用，并发池的活跃数会暂时高于上限 | 不抢占任何一方，等自然回落，调度器在此期间不派发新工单 | 需要严格上限时，对恢复后超出的绑定 `hc interrupt` 并重新排队 |

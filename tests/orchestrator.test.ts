@@ -438,3 +438,166 @@ test("reconcileAndDispatchMrOpen：空闲主会话 blocked 且有待发评论时
     assert.equal(d.notifs[0].dedup_key, "blocked:1:mr_open:t1:blocked:3");
   });
 });
+
+test("reconcileWorkingBindings：停摆暂停执行时限，停摆满 STALL_RELEASE_SEC 释放并发槽，停摆超限按 stall_timeout 收口", () => {
+  withTempDir("herdr-orch-stall-slot-", (root) => {
+    const callsLog = path.join(root, "hc.log");
+    const mockHc = writeExecutableScript(
+      root,
+      "mock-hc",
+      `#!/bin/sh
+echo "$1 $2" >> "${callsLog}"
+exit 0
+`,
+    );
+
+    const res = runIsolated(
+      `
+      import { initDb, dbRun, dbGet } from "./src/db.ts";
+      import { reconcileWorkingBindings, reconcileAndDispatchMrOpen } from "./src/orchestrator.ts";
+      import { activeElapsedSec, slotReleased } from "./src/stall.ts";
+
+      initDb();
+      const ins = (ident, status, extra = {}) => {
+        const row = {
+          work_item_id: "wi-" + ident, plane_project_id: "p1", plane_workspace: "ws", ident,
+          repo_name: "demo", repo_dir: "/r", worktree_path: "/w", branch: "feat/" + ident,
+          hc_session: "plane-" + ident, template: "plane-worker", prompt_title: "需求 " + ident,
+          is_app: 0, gitlab_project_id: 1, mr_iid: null, mr_url: "", status,
+          started_at: 1000, working_started_at: 1000, created_at: 1000, ...extra,
+        };
+        const keys = Object.keys(row);
+        const r = dbRun(\`INSERT INTO work_bindings (\${keys.join(",")}) VALUES (\${keys.map(() => "?").join(",")})\`, ...keys.map(k => row[k]));
+        return Number(r.lastInsertRowid);
+      };
+      const snap = (id) => dbGet("SELECT status, fail_reason, needs_human, stalled_seconds, stall_since FROM work_bindings WHERE id = ?", id);
+      const active = (id, now) => activeElapsedSec(dbGet("SELECT working_started_at, started_at, created_at, stalled_seconds, stall_since FROM work_bindings WHERE id = ?", id), now);
+
+      // quota-1：t=1010 起因额度限制 blocked，1320 恢复，1330 再次 blocked 直到停摆超限
+      // pause-1：1100 到 1200 停摆 100s，其余时间在干活
+      // active-1：一直在干活
+      // fix-1：mr_open，评论已就绪，等并发池有空位
+      const idQuota = ins("quota-1", "working");
+      const idPause = ins("pause-1", "working");
+      const idActive = ins("active-1", "working");
+      const idFix = ins("fix-1", "mr_open", { mr_iid: 30, mr_url: "https://git.example.com/g/demo/-/merge_requests/30", working_started_at: null });
+      dbRun("INSERT INTO review_notes (binding_id, author, note, created_at) VALUES (?,?,?,?)", idFix, "alice", "@plane fix", 900);
+
+      // 四个主终端的状态，传 undefined 表示该终端已不在
+      const term = (address, name, status) => status
+        ? [{ address, name: "plane-" + name, parent: null, state: "live", status, turn: 1 }]
+        : [];
+      const T = (quota, pause, active, fix = "idle") => [
+        ...term("t1", "quota-1", quota), ...term("t2", "pause-1", pause),
+        ...term("t3", "active-1", active), ...term("t4", "fix-1", fix),
+      ];
+      const reconcile = (terminals, now) => reconcileWorkingBindings({ terminals, now, findDeliveredMrFn: async () => ({ status: "not_found" }) });
+      const mrOpen = (terminals, now) => reconcileAndDispatchMrOpen({ terminals, now, stallDelaySec: 30 });
+      const blockedRest = () => T("blocked", "working", "working");
+      const out = {};
+
+      // t=1010：quota-1 显式 blocked，立即记停摆起点；并发池 3/3 被占，fix-1 不派发
+      let terminals = blockedRest();
+      await reconcile(terminals, 1010);
+      await mrOpen(terminals, 1010);
+      out.t1010 = { quota: snap(idQuota), fixStatus: snap(idFix).status };
+
+      // t=1100 -> 1200：pause-1 停摆 100s 后恢复，累计 100s
+      await reconcile(T("blocked", "blocked", "working"), 1100);
+      out.t1100Pause = snap(idPause);
+      await reconcile(blockedRest(), 1200);
+      out.t1200Pause = snap(idPause);
+
+      // t=1309：停摆 299s，槽位未释放
+      terminals = blockedRest();
+      await reconcile(terminals, 1309);
+      await mrOpen(terminals, 1309);
+      out.t1309 = {
+        quotaActive: active(idQuota, 1309),
+        quotaReleased: slotReleased(snap(idQuota), 1309),
+        fixStatus: snap(idFix).status,
+      };
+
+      // t=1310：停摆满 300s，释放并发槽，fix-1 被派发并带着干净的停摆字段进入 working
+      await mrOpen(terminals, 1310);
+      out.t1310 = { quotaReleased: slotReleased(snap(idQuota), 1310), fix: snap(idFix) };
+
+      // t=1320：quota-1 恢复工作，停摆 310s 入账，重新占用并发槽（fix-1 此后不再参与，已派发的返修照常进行）
+      await reconcile(T("working", "working", "working"), 1320);
+      out.t1320 = {
+        quota: snap(idQuota),
+        quotaReleased: slotReleased(snap(idQuota), 1320),
+        quotaActive: active(idQuota, 1320),
+      };
+
+      // t=1330：quota-1 再次 blocked；t=1600 active-1 有效时长 600s 未超
+      await reconcile(T("blocked", "working", "working"), 1330);
+      out.t1330Quota = snap(idQuota);
+      await reconcile(T("blocked", "working", "working"), 1600);
+      out.t1600Active = snap(idActive).status;
+
+      // t=1605：active-1 有效时长 601s -> working_timeout
+      await reconcile(T("blocked", "working", "working"), 1605);
+      out.t1605Active = snap(idActive);
+
+      // t=1695 -> 1705：pause-1 墙钟已 695s/705s，扣除 100s 停摆后分别在时限内、外
+      await reconcile(T("blocked", "working"), 1695);
+      out.t1695Pause = snap(idPause).status;
+      await reconcile(T("blocked", "working"), 1705);
+      out.t1705Pause = snap(idPause);
+
+      // t=3329 -> 3335：quota-1 第二次停摆 1999s/2005s，超过 STALL_MAX_SECONDS=2000 -> stall_timeout
+      await reconcile(T("blocked"), 3329);
+      out.t3329Quota = snap(idQuota).status;
+      await reconcile(T("blocked"), 3335);
+      out.t3335Quota = snap(idQuota);
+
+      console.log(JSON.stringify(out));
+      `,
+      {
+        QUEUE_DB: ":memory:",
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        HC_BIN: mockHc,
+        BOOT_GRACE_SEC: "30",
+        MAX_WORKING_SECONDS: "600",
+        STALL_RELEASE_SEC: "300",
+        STALL_MAX_SECONDS: "2000",
+        REVIEW_DEBOUNCE_SEC: "15",
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const d = res.json();
+
+    // 显式 blocked 立即记停摆起点，此时并发池 3/3 被占，评论不派发
+    assert.deepEqual(d.t1010, {
+      quota: { status: "working", fail_reason: "", needs_human: 0, stalled_seconds: 0, stall_since: 1010 },
+      fixStatus: "mr_open",
+    });
+    // 短暂停摆：记起点，恢复后累计时长、清空起点
+    assert.deepEqual(d.t1100Pause, { status: "working", fail_reason: "", needs_human: 0, stalled_seconds: 0, stall_since: 1100 });
+    assert.deepEqual(d.t1200Pause, { status: "working", fail_reason: "", needs_human: 0, stalled_seconds: 100, stall_since: null });
+    // 停摆 299s：墙钟 309s 里有效时长只有 10s，槽位还没释放
+    assert.deepEqual(d.t1309, { quotaActive: 10, quotaReleased: false, fixStatus: "mr_open" });
+    // 停摆满 300s：槽位释放，等待中的评论被派发
+    assert.equal(d.t1310.quotaReleased, true);
+    assert.deepEqual(d.t1310.fix, { status: "working", fail_reason: "", needs_human: 0, stalled_seconds: 0, stall_since: null });
+    // 恢复工作：停摆 310s 入账并重新占槽
+    assert.deepEqual(d.t1320.quota, { status: "working", fail_reason: "", needs_human: 0, stalled_seconds: 310, stall_since: null });
+    assert.equal(d.t1320.quotaReleased, false);
+    assert.equal(d.t1320.quotaActive, 10);
+    assert.equal(d.t1330Quota.stall_since, 1330);
+    // 有效时长 600s 未超、601s 超：working_timeout
+    assert.equal(d.t1600Active, "working");
+    assert.deepEqual(d.t1605Active, { status: "timeout", fail_reason: "working_timeout:developing", needs_human: 1, stalled_seconds: 0, stall_since: null });
+    // 墙钟 705s 但有效时长 605s 才超时：停摆的 100s 不计入
+    assert.equal(d.t1695Pause, "working");
+    assert.deepEqual(d.t1705Pause, { status: "timeout", fail_reason: "working_timeout:developing", needs_human: 1, stalled_seconds: 100, stall_since: null });
+    // 第二次停摆 1999s 未超、2005s 超：stall_timeout
+    assert.equal(d.t3329Quota, "working");
+    assert.deepEqual(d.t3335Quota, { status: "timeout", fail_reason: "stall_timeout:developing", needs_human: 1, stalled_seconds: 310, stall_since: 1330 });
+
+    const hcCalls = fs.readFileSync(callsLog, "utf8");
+    assert.match(hcCalls, /send t4/);
+    for (const t of ["t1", "t2", "t3"]) assert.match(hcCalls, new RegExp(`kill ${t}\\n`));
+  });
+});

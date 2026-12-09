@@ -22,6 +22,7 @@ import {
   fetchStatus,
   formatDuration,
   formatRelative,
+  elapsedOf,
   messageOf,
   parseSnapshot,
   testConnection,
@@ -503,9 +504,9 @@ export class Panel {
     if (r.fail_reason) notes.push(note(r.fail_reason, C.failed));
     if (r.pending_notes > 0) notes.push(note(`评审 ${r.pending_notes}`, C.mr));
     if (isWorking && r.live === false && snap.hcAt > (started || 0) * 1000) notes.push(note("主终端已退出", C.muted));
-    // 时间：处理中和审核中的工单显示已运行时长和进度条，其余显示相对时间
+    // 时间：处理中和审核中的工单显示已运行时长和进度条（停摆期间暂停），其余显示相对时间
     const timing = timingOf(r, snap);
-    const elapsed = timing ? Math.max(0, nowS - timing.startedSec) : 0;
+    const elapsed = timing ? elapsedOf(timing, nowS) : 0;
     const percent = timing && timing.limitSec > 0 ? Math.min(100, (elapsed / timing.limitSec) * 100) : 0;
     const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0 || r.loop_state !== null;
 
@@ -674,7 +675,7 @@ export class Panel {
       .child(muted("守护进程已运行 ")).child(strong(formatDuration((nowMs - snap.bootAt) / 1000)))
       .child(muted(" · hc 会话快照 ")).child(strong(hcAgo === null ? "—" : String(hcAgo))).child(muted(" 秒前"))
       .child(muted(" · 调度轮询 ")).child(strong(`${snap.pollIntervalSec}s`))
-      .child(muted(" · 单工单上限 ")).child(strong(`${maxMin} 分钟`))
+      .child(muted(" · 单工单执行上限 ")).child(strong(`${maxMin} 分钟`)).child(muted("（停摆不计）"))
       .child(muted(" · 本页 ")).child(strong(String(snap.bindings.length)))
       .child(muted(" · 共 ")).child(strong(String(snap.total)))
       .child(muted(" 条 · workspaces: "))
