@@ -1,0 +1,30 @@
+.env.example
+  h_8158b585b672a3 4
+LINUX.md
+  h_8158b585b672a3 53
+README.md
+  h_8158b585b672a3 259-260,284,380,439
+docs/histories/2026-12/20261209-1610-service-start-stop-restart.md
+  h_8158b585b672a3 1-60
+install.sh
+  h_8158b585b672a3 68,85
+package.json
+  h_8158b585b672a3 13,17-19
+scripts/service.ts
+  h_8158b585b672a3 3,6,8,11,14,16-34,36-45,49-51,53-54,63-68,70-94
+tests/service.test.ts
+  h_8158b585b672a3 1-64
+uninstall.sh
+  h_8158b585b672a3 1-87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "58267beffcf4af31c78e17a706fc2678edc87d8e",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
