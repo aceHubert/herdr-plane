@@ -1,0 +1,71 @@
+scripts/install-herdr-templates.ts
+  s_9babcb47468ce4::t_b20f9d8c26b86b 8
+  s_9babcb47468ce4::t_edc13473643eb7 62
+  s_9babcb47468ce4::t_41f0e80de634b2 78
+  s_9babcb47468ce4::t_4e199b0b3f1ae1 15
+docs/database.md
+  s_9babcb47468ce4::t_7ad516765896f0 51-52
+README.md
+  s_9babcb47468ce4::t_4a08e2d55f113c 349-354
+  s_9babcb47468ce4::t_b32b98ea9d3273 435-437
+templates/herdr/app-worker.md
+  s_9babcb47468ce4::t_e046e1e2e0ea22 9-10
+docs/notify.md
+  s_9babcb47468ce4::t_218cb8b7b7fd16 52
+install.sh
+  s_9babcb47468ce4::t_58c0557cd337ea 8
+docs/histories/2026-12/20261209-0956-tools-use-prompt.md
+  s_9babcb47468ce4::t_8929e52f1df58d 35
+  s_9babcb47468ce4::t_06e789fdda9e49 20-23
+  s_9babcb47468ce4::t_4a6b28b303f200 69
+  s_9babcb47468ce4::t_eceb9b4068c3da 61-63
+  s_9babcb47468ce4::t_f70b3f2e231c03 71,76,79
+  s_9babcb47468ce4::t_f0cfc877bc6fe7 1-19,26-28,30-33,39-52,56,59-60,64-68,70,72-75,77-78,80-85,89-90
+  s_9babcb47468ce4::t_af7ebb3d6baaa6 36
+  s_9babcb47468ce4::t_fb934c16e2874d 29
+  s_9babcb47468ce4::t_9de4bb54053cfb 86
+  s_9babcb47468ce4::t_e09c2df2f2c195 34
+  s_9babcb47468ce4::t_02e8600aa04200 57
+  s_9babcb47468ce4::t_826cd726a5f423 37-38
+  s_9babcb47468ce4::t_f0f03974a54c36 87-88
+  s_9babcb47468ce4::t_11a2524b054a81 58
+  s_9babcb47468ce4::t_1bdb9cd72bb234 24-25
+  s_9babcb47468ce4::t_6a677aff89ccff 53-55
+src/herdr-templates.ts
+  s_9babcb47468ce4::t_4f175b921d4724 7,14-23
+  s_9babcb47468ce4::t_a976e92a276f12 101-102,108
+  s_9babcb47468ce4::t_27c7b3ef398ab5 129-132
+  s_9babcb47468ce4::t_f52e22c34a73dd 24
+templates/herdr/merge-reviewer.md
+  s_9babcb47468ce4::t_03bfff2a331d9e 9-10
+templates/herdr/plane-worker.md
+  s_9babcb47468ce4::t_7ff16690785206 11-12
+templates/herdr/review-worker.md
+  s_9babcb47468ce4::t_ad820af474c0d8 9-10
+tests/herdr-templates.test.ts
+  s_9babcb47468ce4::t_de830d9fb9e774 7,12
+  s_9babcb47468ce4::t_79bee4dd2ed84f 147,154,158,165-169
+  s_9babcb47468ce4::t_d72fcaad500c3f 138-146,148-153,155-157,159-164,170-176
+  s_9babcb47468ce4::t_4994ec8ebd80bf 177-178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "773a8cd93ec57633414286cb9dd1fafd4dda5c0f",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_9babcb47468ce4": {
+      "agent_id": {
+        "tool": "zcode",
+        "id": "sess_b7fd44a9-9230-4aa6-b0b6-1336367027c4",
+        "model": "GLM-5.4"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
