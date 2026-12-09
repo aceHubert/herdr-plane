@@ -49,9 +49,7 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 | `closed` | MR 关闭未合并 | 否 |
 | `auto_merge_needs_human` | 独立合并审核超限、CI 失败/取消、MR 冲突、审核超时/异常退出或 Agent 主动升级人工 | 是 |
 
-`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。
-
-提醒之后终端保持存活：停摆期间工单的执行时限暂停，持续满 `STALL_RELEASE_SEC`（默认 `300` 秒）就不再占用并发槽，恢复 `working` 后重新占用。单次停摆超过 `STALL_MAX_SECONDS`（默认 `21600` 秒）才按超时收口，此时走 `failed` 或 `fix_needs_human` 事件。
+`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。停摆期间执行时限暂停，满 `STALL_RELEASE_SEC` 不占并发槽，超过 `STALL_MAX_SECONDS` 才按超时收口（走 `failed` 或 `fix_needs_human`）。
 
 **渠道与正文**：渠道凭据见下文「渠道与配置」。飞书和 Server 酱收到 Markdown 正文；钉钉、企业微信、Telegram、PushPlus 和邮件收到纯文本，模板中的链接写成「文字 地址」，粗体和行内代码标记去掉。邮件发往 `EMAIL_TO`（逗号分隔），未设置时邮件记为 `failed / INVALID_MESSAGE`。某个渠道凭据不全（例如只配了 `TELEGRAM_BOT_TOKEN`）时该渠道记为 `failed / CONFIG_MISSING`，不影响其他渠道。
 

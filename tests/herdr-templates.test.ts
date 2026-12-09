@@ -4,10 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   COMMAND_ENV_KEYS,
+  TOOLS_USE_PROMPT_ENV_KEY,
   readTemplateCommand,
   renderHerdrTemplate,
   resolveRequiredCommand,
   resolveTemplateCommand,
+  resolveToolsUsePrompt,
 } from "../src/herdr-templates.ts";
 import { withTempDir } from "./_helpers.ts";
 
@@ -133,6 +135,47 @@ test("herdr-templates：仅替换 frontmatter 的 command，正文示例原样�
   assert.throws(() => renderHerdrTemplate(src, "   "), /不能为空/);
 });
 
+test("herdr-templates：正文独占一行的 {{TOOLS_USE_PROMPT}} 换成配置的说明，未配置时整行剔除", () => {
+  const prompt = "## TOOLS-USE-PROMPT：本机的工具调用\n\n- 优先用 `apifox` CLI；替换专用的特殊字符 $& \\1 原样保留。";
+  assert.equal(TOOLS_USE_PROMPT_ENV_KEY, "TOOLS_USE_PROMPT");
+  // 默认为空：未配置、留空、只有空白都算没配置
+  assert.equal(resolveToolsUsePrompt({}), "");
+  assert.equal(resolveToolsUsePrompt({ TOOLS_USE_PROMPT: "  \n " }), "");
+  assert.equal(resolveToolsUsePrompt({ TOOLS_USE_PROMPT: `  ${prompt}\n` }), prompt);
+
+  const fm = ["---", "name: plane-worker", "command: {{EXECUTION_WORKER_COMMAND}}", "---"];
+  const head = ["---", "name: plane-worker", `command: ${EXEC_CMD}`, "---"];
+  const tail = ["## 一、正文", "行内出现的 {{TOOLS_USE_PROMPT}} 不动。", ""];
+  const src = [...fm, "开场说明。", "", "{{TOOLS_USE_PROMPT}}", "", ...tail].join("\n");
+
+  // 配置了：占位行换成说明内容，前后各留一个空行
+  assert.equal(
+    renderHerdrTemplate(src, EXEC_CMD, prompt).content,
+    [...head, "开场说明。", "", prompt, "", ...tail].join("\n"),
+  );
+
+  // 未配置：占位行连同多出的空行一起剔除，与没写过占位符的模板逐字相同
+  const untouched = [...head, "开场说明。", "", ...tail].join("\n");
+  for (const empty of [undefined, "", "   \n"]) {
+    assert.equal(renderHerdrTemplate(src, EXEC_CMD, empty).content, untouched);
+  }
+
+  // 占位符在文件末尾且没有换行时同样成立
+  const atEnd = [...fm, "开场说明。", "", "{{TOOLS_USE_PROMPT}}"].join("\n");
+  assert.equal(renderHerdrTemplate(atEnd, EXEC_CMD).content, [...head, "开场说明。", "", ""].join("\n"));
+  assert.equal(
+    renderHerdrTemplate(atEnd, EXEC_CMD, prompt).content,
+    [...head, "开场说明。", "", prompt, "", ""].join("\n"),
+  );
+
+  // 四份内置模板各有一处占位符，且都独占一行
+  for (const file of fs.readdirSync(TEMPLATES_DIR).filter(f => f.endsWith(".md"))) {
+    const body = fs.readFileSync(path.join(TEMPLATES_DIR, file), "utf8");
+    assert.equal((body.match(/\{\{TOOLS_USE_PROMPT\}\}/g) ?? []).length, 1, file);
+    assert.match(body, /\n\n\{\{TOOLS_USE_PROMPT\}\}\n\n## /, file);
+  }
+});
+
 function runInstall(root: string, outDir: string, extraEnv: Record<string, string> = {}, srcDir?: string) {
   const args = [process.execPath, "--no-env-file", INSTALL_SCRIPT, "--env", path.join(root, ".env"), "--out", outDir];
   if (srcDir) args.push("--src", srcDir);
@@ -247,5 +290,32 @@ test("install-herdr-templates：自定义模板在 command 里自选用哪个启
     assert.equal(bad.exitCode, 1);
     assert.match(new TextDecoder().decode(bad.stderr), /bad\.md：command 引用了不支持的变量 \{\{APP_TEMPLATE_COMMAND\}\}/);
     assert.equal(fs.existsSync(outDir), false);
+  });
+});
+
+test("install-herdr-templates：TOOLS_USE_PROMPT 写入各模板正文，未配置时安装结果不留占位符", () => {
+  withTempDir("herdr-tpl-tools-", (root) => {
+    const outDir = path.join(root, "out");
+    const writeEnv = (toolsPrompt: string) =>
+      fs.writeFileSync(path.join(root, ".env"), [...Object.entries(ALL_COMMANDS).map(([k, v]) => `${k}='${v}'`), toolsPrompt, ""].join("\n"));
+
+    // 未配置（默认为空）：四份模板都不含占位符，也没有留下多余的空行
+    writeEnv("");
+    const none = runInstall(root, outDir);
+    assert.equal(none.exitCode, 0, new TextDecoder().decode(none.stderr));
+    for (const file of fs.readdirSync(outDir)) {
+      const body = fs.readFileSync(path.join(outDir, file), "utf8");
+      assert.equal(body.includes("{{TOOLS_USE_PROMPT}}"), false, file);
+      assert.equal(/\n\n\n/.test(body), false, file);
+    }
+
+    // 配置后重新安装：换行按 \n 展开，四份模板都在第一个小节之前写入说明
+    writeEnv('TOOLS_USE_PROMPT="## TOOLS-USE-PROMPT：本机的工具调用\\n\\n- 优先用 `apifox` CLI。"');
+    const set = runInstall(root, outDir);
+    assert.equal(set.exitCode, 0, new TextDecoder().decode(set.stderr));
+    for (const file of fs.readdirSync(outDir).filter(f => f.endsWith(".md"))) {
+      const body = fs.readFileSync(path.join(outDir, file), "utf8");
+      assert.match(body, /\n\n## TOOLS-USE-PROMPT：本机的工具调用\n\n- 优先用 `apifox` CLI。\n\n## /, file);
+    }
   });
 });

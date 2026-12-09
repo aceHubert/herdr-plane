@@ -5,6 +5,7 @@
 #       FORCE=1 ./install.sh  直接覆盖，不备份
 # 各角色 Agent 启动命令通过 .env / .env.local 中的 EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND / MERGE_REVIEWER_COMMAND 配置
 # （模板 frontmatter 的 command 用 {{变量名}} 引用，见 .env.example）。
+# 各机器的工具调用说明用 TOOLS_USE_PROMPT 配置（模板正文独占一行的 {{TOOLS_USE_PROMPT}} 在安装时替换，默认为空）。
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"

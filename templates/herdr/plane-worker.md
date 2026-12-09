@@ -8,6 +8,8 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
 
 若 `herdr-ctl` 不在 `PATH`，使用 `"$HOME/bin/herdr-ctl"`。
 
+{{TOOLS_USE_PROMPT}}
+
 ## 一、判断当前执行模式
 
 1. **新需求开发模式**（任务给出工单目录 `artifact_dir`、`origin/<trunk>`、worktree 路径与分支）：

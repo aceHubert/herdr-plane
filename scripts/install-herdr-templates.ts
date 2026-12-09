@@ -5,13 +5,14 @@
  * 环境变量优先级与 daemon 一致：已有进程环境变量 > 同目录 .env.local > .env。
  * 模板 frontmatter 的 command 用 {{变量名}} 引用启动命令（EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND /
  * MERGE_REVIEWER_COMMAND，三个变量对每份模板都可用），所指变量缺失或非法时直接报错退出，不写入占位模板。
+ * 正文里独占一行的 {{TOOLS_USE_PROMPT}} 换成同一份配置里的工具调用说明，未配置（默认为空）时剔除该行。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
 import { envFileChain } from "../src/env-file";
-import { COMMAND_ENV_KEYS, renderHerdrTemplate, resolveTemplateCommand } from "../src/herdr-templates";
+import { COMMAND_ENV_KEYS, renderHerdrTemplate, resolveTemplateCommand, resolveToolsUsePrompt } from "../src/herdr-templates";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const HOME = os.homedir();
@@ -58,6 +59,7 @@ if (!fs.existsSync(srcDir)) {
 }
 
 const vars = loadMergedEnv(envFile);
+const toolsUsePrompt = resolveToolsUsePrompt(vars);
 const files = fs.readdirSync(srcDir).filter(f => f.endsWith(".md")).sort();
 
 // 先全量校验与渲染，任意一项缺失/非法时一次性报错中止，不产生半成品安装。
@@ -73,7 +75,7 @@ for (const file of files) {
     continue;
   }
   try {
-    const rendered = renderHerdrTemplate(raw, resolved.command);
+    const rendered = renderHerdrTemplate(raw, resolved.command, toolsUsePrompt);
     plan.push({
       file,
       dstPath,

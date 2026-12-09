@@ -346,11 +346,12 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
-启动命令按角色配置为 3 个环境变量，不与模板一对一：
-
-- `EXECUTION_WORKER_COMMAND`：执行角色，`plane-worker`（`DEFAULT_TEMPLATE`）与 `app-worker`（`APP_TEMPLATE`）共用
-- `REVIEW_WORKER_COMMAND`：本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令
-- `MERGE_REVIEWER_COMMAND`：独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `EXECUTION_WORKER_COMMAND` | 必填 | 执行角色，`plane-worker`（`DEFAULT_TEMPLATE`）与 `app-worker`（`APP_TEMPLATE`）共用 |
+| `REVIEW_WORKER_COMMAND` | 必填 | 本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令 |
+| `MERGE_REVIEWER_COMMAND` | 必填 | 独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令 |
+| `TOOLS_USE_PROMPT` | 空 | 各模板正文 `{{TOOLS_USE_PROMPT}}` 处的工具调用说明，按机器配置优先用 CLI 还是 MCP；未配置不报错 |
 
 三个变量对每份模板都可用：模板在自己的 frontmatter `command` 里用 `{{变量名}}` 声明取哪一个，安装时替换。以后新增自定义模板时，在 `command` 里按需任选其中一个即可，不用改安装脚本。
 
@@ -431,9 +432,9 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `SEARCH_MAX_DEPTH` | 3 | 搜索最大下钻深度（遇 `.git` 即停不进仓库内部，跳过 node_modules 等目录，命中取最浅） |
 | `MAX_APP_CONCURRENT` | 1 | iOS/Android/鸿蒙仓并发（模拟器内存上限，串行最稳） |
 | `MAX_GENERAL_CONCURRENT` | 3 | 普通前后端仓并发 |
-| `MAX_WORKING_SECONDS` | 10800 | 工单执行时限（秒，含返修）。只计会话树里有 Agent 处于 `working` 的时间，停摆期间暂停 |
-| `STALL_RELEASE_SEC` | 300 | 停摆持续多久后该工单不再占用并发槽（秒），恢复工作后重新占用；`0` 表示立即释放 |
-| `STALL_MAX_SECONDS` | 21600 | 单次停摆持续多久后按超时收口（秒），需长于额度限制的恢复窗口；`0` 表示不因停摆收口 |
+| `MAX_WORKING_SECONDS` | 10800 | 工单执行时限（秒，含返修），只计有 Agent 处于 `working` 的时间，停摆期间暂停 |
+| `STALL_RELEASE_SEC` | 300 | 停摆多久后该工单不再占用并发槽（秒），恢复工作后重新占用；`0` 表示立即释放 |
+| `STALL_MAX_SECONDS` | 21600 | 单次停摆多久后按超时收口（秒），需长于额度限制的恢复窗口；`0` 表示不因停摆收口 |
 | `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | MR 交付或返修后的主会话空闲保留时间（秒），`0` 表示立即回收 |
 | `BOOT_GRACE_SEC` | 30 | 启动宽限期，防误判死亡 |
 | `REVIEW_TRIGGER_KEYWORD` | @plane | MR 评论触发词；留空则响应所有非系统评论 |
