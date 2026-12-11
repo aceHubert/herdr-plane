@@ -1,0 +1,55 @@
+templates/notify/fix_needs_human.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+docs/histories/2026-12/20261211-1947-notification-title-emoji.md
+  s_7dd9d2b4886748::t_8f59e454ffe706 1-47
+templates/notify/merged.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+src/mod/ui.ts
+  s_7dd9d2b4886748::t_4ad1a4126958b3 118,122
+docs/histories/2026-12/20261211-1940-herdr-table-scroll.md
+  s_7dd9d2b4886748::t_c2fab2422eba12 1-41
+tests/orchestrator.test.ts
+  s_7dd9d2b4886748::t_0752d57a41c972 435
+templates/notify/closed.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+docs/notify.md
+  s_7dd9d2b4886748::t_0752d57a41c972 43,68
+templates/notify/failed.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+README.md
+  s_7dd9d2b4886748::t_4ad1a4126958b3 206-207
+src/mod/panel.ts
+  s_7dd9d2b4886748::t_4ad1a4126958b3 69-70,466,637-639
+  s_7dd9d2b4886748::t_cffdaa3da653a1 9,71-73,107,389,448,467-472,476,488-489,492,494-503,562
+templates/notify/blocked.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+templates/notify/delivered.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+templates/notify/fix_done.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+tests/mr-notify.test.ts
+  s_7dd9d2b4886748::t_0752d57a41c972 104-111,117,155,275,340
+templates/notify/auto_merge_needs_human.md
+  s_7dd9d2b4886748::t_0752d57a41c972 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "33711ea4b40a0b75e8ef5bc026df2f1efb9dca4c",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_7dd9d2b4886748": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26498-0776-7332-94e0-67804ac7a062",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
