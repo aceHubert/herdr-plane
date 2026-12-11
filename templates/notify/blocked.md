@@ -1,4 +1,4 @@
-任务需人工介入｜{{work.ident}}
+⏸️ 任务需人工介入｜{{work.ident}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

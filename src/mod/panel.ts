@@ -6,7 +6,7 @@
 //   server error（服务器连不上）—— 弹出连接设置框；
 //   ws error（服务器正常，推送连接出问题）—— 只显示推送连接的错误信息。
 import { div, type Context, type FocusHandle, type NativeElement, type Task } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Scrollbar, h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, openOverlay, window } from "herdr";
 import { connect as netConnect } from "net";
 import { WebSocket } from "websocket";
@@ -66,16 +66,11 @@ const COLS: ReadonlyArray<{ label: string; w: number }> = [
   { label: "平台", w: 78 }, { label: "状态", w: 106 }, { label: "会话树 / 阶段", w: 0 },
   { label: "MR", w: 56 }, { label: "附注", w: 156 }, { label: "时间", w: 96 }, { label: "", w: 104 },
 ];
-/** 会话树一列的最小宽度。 */
-const TREE_MIN_W = 256;
-/** 表格的最小宽度：固定列加会话树一列的最小宽度，共 1180（与网页 min-width: 1180px 一致），再窄由表格容器横向滚动。 */
-const TABLE_MIN_W = COLS.reduce((sum, col) => sum + col.w, 0) + TREE_MIN_W;
-
-/** 表格的一个单元格：上下 8、左右 12 的内边距，与网页的 th、td 相同。 */
-const cell = (w: number): NativeElement =>
-  h_flex().py(8).px(12).items_center().overflow_hidden()
-    .when(w > 0, (e) => e.w(w).flex_none())
-    .when(w === 0, (e) => e.flex_1().min_w(TREE_MIN_W));
+/** 给子节点缩进、状态和两个操作按钮预留一行空间。 */
+const TREE_MIN_W = 420;
+const FIXED_COLS_W = COLS.reduce((sum, col) => sum + col.w, 0);
+const TABLE_MIN_W = FIXED_COLS_W + TREE_MIN_W;
+const TABLE_SCROLL_ID = "ph-table-scroll";
 
 /** 设置框已经弹出来了，同一次失败里不再弹第二个。模块级变量，各副本共用。 */
 let dialogOpen = false;
@@ -109,6 +104,7 @@ function autoReviewBadge(
 }
 
 export class Panel {
+  private tableViewportWidth = 0;
   private snapshot: Snapshot | null = null;
   /** 筛选：active、all 或某个状态键。 */
   private filter = "active";
@@ -390,7 +386,7 @@ export class Panel {
     this.sync(cx, url);
     const name = config.items.find((item) => item.url === url)?.name ?? url;
     const failureBar = this.failure === null ? null : this.failureBar(this.failure);
-    return v_flex().id("plane-herdr").size_full().min_h(0).bg(C.bg).text_size(13).text_color(C.text)
+    return v_flex().id("plane-herdr").size_full().min_w(0).min_h(0).bg(C.bg).text_size(13).text_color(C.text)
       .when(this.focus !== null, (e) => e.track_focus(this.focus as FocusHandle))
       .child(this.header(fixedUrl ? `固定服务 · ${name}` : `服务 · ${name} ▾`))
       .when(failureBar !== null, (e) => e.child(failureBar as NativeElement))
@@ -449,7 +445,7 @@ export class Panel {
     const parts: NativeElement[] = [this.stats(), this.table()];
     if (snap && snap.total > snap.pageSize) parts.push(this.pager(snap));
     parts.push(this.footer());
-    return v_flex().id("ph-main").flex_1().min_h(0).overflow_y_scrollbar().px(18).pt(16).pb(40)
+    return v_flex().id("ph-main").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().px(18).pt(16).pb(40)
       .children(parts);
   }
 
@@ -467,11 +463,17 @@ export class Panel {
       ));
   }
 
-  /** 表格：表头吸在滚动区顶部不行（原生滚动区没有吸顶），所以表头跟着内容一起滚。 */
+  /** 表头和数据行共用列宽，会话树占用固定列以外的空间。 */
+  private tableCell(width: number): NativeElement {
+    return h_flex().w(width || Math.max(TREE_MIN_W, this.tableViewportWidth - FIXED_COLS_W))
+      .flex_none().py(8).px(12).items_center().overflow_hidden();
+  }
+
+  /** 滚动区直接承载整张表，滚动范围覆盖最后一列。 */
   private table(): NativeElement {
     const snap = this.snapshot;
     const head = h_flex().flex_none().h(36).bg(C.panel2).border_b(1).border_color(C.border)
-      .children(COLS.map((col) => cell(col.w).child(text(col.label, { size: 12, color: C.muted, weight: 500 }))));
+      .children(COLS.map((col) => this.tableCell(col.w).child(text(col.label, { size: 12, color: C.muted, weight: 500 }))));
     const rows = snap ? snap.bindings : [];
     const body: NativeElement[] = rows.length
       ? rows.map((r, index) => this.row(r, snap as Snapshot, index === rows.length - 1))
@@ -483,12 +485,22 @@ export class Panel {
                 : this.filter === "all" ? "队列为空：给 Plane 工单打上 agent-ready 标签试试" : "当前过滤条件下没有绑定",
           { color: C.muted },
         ))];
-    const inner = v_flex().w_full().min_w(TABLE_MIN_W)
+    const needsScroll = this.tableViewportWidth > 0 && this.tableViewportWidth < TABLE_MIN_W;
+    const inner = v_flex().flex_none().w(Math.max(TABLE_MIN_W, this.tableViewportWidth))
       .child(head)
       .children(body);
-    return div().flex_none().w_full().min_w(0).mt(14).bg(C.panel)
+    return div().relative().flex_none().w_full().min_w(0).mt(14).bg(C.panel)
       .border_1().border_color(C.border).rounded(10).overflow_hidden()
-      .child(div().id("ph-table-scroll").w_full().overflow_x_scrollbar().child(inner));
+      .child(h_flex().id(TABLE_SCROLL_ID).w_full().min_w(0).overflow_x_scroll()
+        .on_size_change(({ width }, cx) => {
+          const measured = Math.floor(width);
+          if (measured === this.tableViewportWidth) return;
+          this.tableViewportWidth = measured;
+          cx.notify();
+        })
+        .when(needsScroll, (e) => e.pb(12))
+        .child(inner))
+      .when(needsScroll, (e) => e.child(Scrollbar.horizontal(TABLE_SCROLL_ID).absolute().inset_0().mode("always")));
   }
 
   /** 一行工单，各列的内容与网页的 rowHtml 逐列相同。 */
@@ -547,7 +559,7 @@ export class Panel {
     return h_flex().id(`ph-row-${r.id}`).w_full().items_center()
       .when(!last, (e) => e.border_b(1).border_color(C.border))
       .hover((s) => s.bg(alpha(C.accent, 5)))
-      .children(COLS.map((col, index) => cell(col.w).child(contents[index])));
+      .children(COLS.map((col, index) => this.tableCell(col.w).child(contents[index])));
   }
 
   /** 「会话树 / 阶段」一列，与网页的 sessionTreeCellHtml 相同。 */
@@ -622,8 +634,9 @@ export class Panel {
   private nodeRows(binding: Binding, node: SessionNode, prefix: string, isLast: boolean): NativeElement[] {
     const connector = prefix === "" ? "" : isLast ? "└─ " : "├─ ";
     const label = node.template || node.name || node.agent || "terminal";
-    const row = h_flex().gap(6).flex_wrap().items_center()
-      .when(Boolean(prefix), (e) => e.child(text(prefix + connector, { color: C.muted, mono: true })))
+    const row = h_flex().w_full().min_w(0).gap(6).items_center()
+      .when(Boolean(prefix), (e) => e.child(text(prefix + connector, { color: C.muted, mono: true })
+        .max_w(72).truncate().text_ellipsis_start()))
       .child(cellText(node.address, { size: 12, mono: true }))
       .child(cellText(label, { size: 12, color: C.muted }))
       .child(this.nodeStatus(node))

@@ -1,4 +1,4 @@
-MR 返修需人工｜{{repo}} !{{mr.iid}}
+🆘 MR 返修需人工｜{{repo}} !{{mr.iid}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

@@ -101,14 +101,20 @@ test("mr-notify：内置模板在各事件与条件组合下都能完整渲染�
     assert.ok(!m.title.includes("{{") && !m.content.includes("{{"), `${k}: ${JSON.stringify(m)}`);
     assert.ok(!m.title.includes("\n"), k);
   }
-  assert.equal(d.out["delivered:true"].title, "MR 需人工审查｜demo !12");
-  assert.equal(d.out["delivered:false"].title, "MR 待审核｜demo !12");
+  assert.equal(d.out["delivered:true"].title, "🙋 MR 需人工审查｜demo !12");
+  assert.equal(d.out["delivered:false"].title, "👀 MR 待审核｜demo !12");
+  assert.equal(d.out["failed:false"].title, "❌ 任务失败｜demo-7");
+  assert.equal(d.out["fix_done:false"].title, "🛠️ MR 返修完成｜demo !12");
+  assert.equal(d.out["fix_needs_human:false"].title, "🆘 MR 返修需人工｜demo !12");
+  assert.equal(d.out["auto_merge_needs_human:false"].title, "🤖 独立合并审核需人工｜demo-7");
+  assert.equal(d.out["merged:false"].title, "✅ MR 已合并｜demo !12");
+  assert.equal(d.out["closed:false"].title, "🚪 MR 已关闭（未合并）｜demo !12");
   assert.ok(d.out["delivered:false"].content.includes("验收第 2 轮通过"));
   assert.ok(d.out["delivered:false"].content.includes("提交 01234567"));
   assert.ok(d.out["fix_done:false"].content.includes("已按 3 条评论返修，推送提交 fedcba98"));
   assert.ok(d.out["merged:true"].content.includes("已自动关闭"));
   assert.ok(d.out["merged:false"].content.includes("未自动关闭"));
-  assert.equal(d.out["blocked:false"].title, "任务需人工介入｜demo-7");
+  assert.equal(d.out["blocked:false"].title, "⏸️ 任务需人工介入｜demo-7");
   assert.ok(d.out["blocked:false"].content.includes("hc attach plane-demo-7"));
   assert.ok(d.out["blocked:false"].content.includes("[!12](https://git.example.com/g/demo/-/merge_requests/12)"));
   assert.equal(d.ctx.urls["work.url"], "https://plane.example.com/team-a/projects/p-1/issues/wi-1/");
@@ -146,7 +152,7 @@ test("mr-notify：未配置 Webhook 或未启用事件不写记录；同一去�
   assert.equal(d.dup, null);
   assert.equal(d.sentCount, 2);
   assert.deepEqual(d.channels, [["feishu"], ["feishu"]]);
-  assert.equal(d.title, "MR 待审核｜demo !12");
+  assert.equal(d.title, "👀 MR 待审核｜demo !12");
   assert.deepEqual(d.rows, [
     { event: "delivered", dedup_key: "delivered:1:12", channel: "feishu", status: "accepted", code: "" },
     { event: "failed", dedup_key: "failed:1:100:repo_not_found", channel: "feishu", status: "accepted", code: "" },
@@ -266,7 +272,7 @@ test("mr-notify：GitLab Webhook 重复投递同一交付只向飞书发送一�
   assert.ok(d.planeRequests >= 1, "负责人查询应被拦在本测试内，不得真实出网");
   assert.equal(d.bodies.length, 1);
   assert.equal(d.bodies[0].msg_type, "interactive");
-  assert.equal(d.bodies[0].card.header.title.content, "MR 待审核｜demo !12");
+  assert.equal(d.bodies[0].card.header.title.content, "👀 MR 待审核｜demo !12");
   assert.ok(d.bodies[0].card.elements[0].content.includes("[!12](https://git.example.com/g/demo/-/merge_requests/12)"));
   assert.deepEqual(d.rows, [{ dedup_key: "delivered:1:12", status: "accepted" }]);
 });
@@ -331,7 +337,7 @@ test("mr-notify：配置了凭据的渠道都发送，飞书用 Markdown、其�
   assert.ok(d.by.dingtalk.content.includes("MR：!12 https://git.example.com/g/demo/-/merge_requests/12"), d.by.dingtalk.content);
   assert.ok(!d.by.dingtalk.content.includes("**") && !d.by.dingtalk.content.includes("]("));
   assert.deepEqual(d.by.email.to, ["a@example.com", "b@example.com"]);
-  assert.equal(d.by.email.title, "MR 待审核｜demo !12");
+  assert.equal(d.by.email.title, "👀 MR 待审核｜demo !12");
   assert.equal(d.by.feishu.to, undefined);
   const rows = Object.fromEntries(d.rows.map((r: any) => [r.channel, r]));
   assert.deepEqual(rows.dingtalk, { channel: "dingtalk", status: "failed", code: "REJECTED" });

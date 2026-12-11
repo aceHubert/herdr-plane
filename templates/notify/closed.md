@@ -1,4 +1,4 @@
-MR 已关闭（未合并）｜{{repo}} !{{mr.iid}}
+🚪 MR 已关闭（未合并）｜{{repo}} !{{mr.iid}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

@@ -40,7 +40,7 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 
 | 事件 | 触发时机 | 默认启用 |
 | --- | --- | --- |
-| `delivered` | MR 交付并进入 `mr_open`（GitLab Webhook 或调度对账确认）；`needs_human=1` 时标题为「MR 需人工审查」 | 是 |
+| `delivered` | MR 交付并进入 `mr_open`（GitLab Webhook 或调度对账确认）；`needs_human=1` 时标题为「🙋 MR 需人工审查」 | 是 |
 | `fix_done` | MR 评论返修批次完成 | 是 |
 | `fix_needs_human` | 返修批次需人工介入、返修主会话中途退出或超时 | 是 |
 | `failed` | 未产出 MR 的失败：仓库缺失、主分支探测失败、会话启动失败、主会话退出或超时 | 是 |
@@ -65,7 +65,7 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 
 **模板**：每个事件一个文件 `templates/notify/<event>.md`。与 `.env` 一样原地使用：守护进程从 `HERDR_ENV_FILE` 所在仓库读取 `templates/notify/`，不复制。每次发送时读取，修改后无需重启或重装；文件缺失时使用打包进守护进程的默认模板。
 
-- 首行是卡片标题，按纯文本显示；其余为 Markdown 正文。
+- 首行是各渠道共用的纯文本标题。默认模板用不同的 emoji 标识事件类型，可在首行直接更改。其余行是 Markdown 正文。
 - `{{变量}}` 替换；`{{#flag}}…{{/flag}}` 在条件为真时保留，`{{^flag}}…{{/flag}}` 在条件为假时保留。独占一行的控制标记不占行。未知变量或条件使本次通知记为 `failed / INVALID_MESSAGE`，不发送。
 - Markdown 正文中的动态文本做转义，纯文本正文保持原样；`work.url`、`mr.url` 只接受 http/https，非法时为空。
 

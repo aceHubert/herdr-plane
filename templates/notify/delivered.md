@@ -1,4 +1,4 @@
-{{#needsHuman}}MR 需人工审查{{/needsHuman}}{{^needsHuman}}MR 待审核{{/needsHuman}}｜{{repo}} !{{mr.iid}}
+{{#needsHuman}}🙋 MR 需人工审查{{/needsHuman}}{{^needsHuman}}👀 MR 待审核{{/needsHuman}}｜{{repo}} !{{mr.iid}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

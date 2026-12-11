@@ -1,4 +1,4 @@
-MR 返修完成｜{{repo}} !{{mr.iid}}
+🛠️ MR 返修完成｜{{repo}} !{{mr.iid}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

@@ -432,7 +432,7 @@ test("reconcileAndDispatchMrOpen：空闲主会话 blocked 且有待发评论时
     assert.equal(res.exitCode, 0, res.stderr + res.stdout);
     const d = res.json();
     assert.equal(d.sent.length, 1);
-    assert.equal(d.sent[0].title, "任务需人工介入｜note-blk");
+    assert.equal(d.sent[0].title, "⏸️ 任务需人工介入｜note-blk");
     assert.ok(d.sent[0].content.includes("hc attach t1"), d.sent[0].content);
     assert.equal(d.notifs.length, 1);
     assert.equal(d.notifs[0].dedup_key, "blocked:1:mr_open:t1:blocked:3");

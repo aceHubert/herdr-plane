@@ -115,11 +115,11 @@ export type TagStyle = "live" | "done" | "blocked" | "error" | "finished";
 export function tag(label: string, style: TagStyle): NativeElement {
   const color = style === "live" ? C.working : style === "done" ? C.merged : style === "finished" ? C.muted : C.failed;
   const strong = style === "blocked" || style === "error";
-  return h_flex().px(6).py(0).h(18).flex_none().items_center().rounded_full()
+  return h_flex().px(6).py(0).h(18).flex_none().max_w(144).items_center().rounded_full()
     .border_1()
     .border_color(style === "error" ? alpha(C.failed, 60) : style === "blocked" ? C.failed : alpha(color, 45))
     .when(style === "error", (e) => e.bg(alpha(C.failed, 14)))
-    .child(text(label, { size: 11, color, weight: strong ? 600 : undefined }));
+    .child(cellText(label, { size: 11, color, weight: strong ? 600 : undefined }));
 }
 
 /** 「附注」一列里的描边小标签。 */

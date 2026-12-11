@@ -1,4 +1,4 @@
-任务失败｜{{work.ident}}
+❌ 任务失败｜{{work.ident}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}

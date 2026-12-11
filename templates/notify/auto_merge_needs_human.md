@@ -1,4 +1,4 @@
-独立合并审核需人工｜{{work.ident}}
+🤖 独立合并审核需人工｜{{work.ident}}
 **{{work.title}}**
 {{#hasAssignee}}
 负责人：{{work.assignee}}
