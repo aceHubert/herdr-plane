@@ -72,6 +72,11 @@ export function text(value: string, options: TextOptions = {}): NativeElement {
   return el.child(value);
 }
 
+/** 按容器的实际宽度省略，悬停时仍能看到完整值。 */
+export function cellText(value: string, options: TextOptions = {}): NativeElement {
+  return text(value, options).min_w(0).max_w_full().truncate().tooltip(value);
+}
+
 /** 圆点。pulse 为真时呼吸闪烁（网页里处理中的状态徽标）。 */
 export function dot(color: Color, size = 7, pulse = false): NativeElement {
   return div().size(size).flex_none().rounded_full().bg(color)
@@ -119,9 +124,9 @@ export function tag(label: string, style: TagStyle): NativeElement {
 
 /** 「附注」一列里的描边小标签。 */
 export function note(label: string, color: Color): NativeElement {
-  return h_flex().px(8).h(18).flex_none().items_center().rounded_full()
+  return h_flex().px(8).h(18).max_w_full().min_w(0).items_center().rounded_full()
     .border_1().border_color(color)
-    .child(text(label, { size: 11, color }));
+    .child(cellText(label, { size: 11, color }));
 }
 
 export interface ButtonOptions {

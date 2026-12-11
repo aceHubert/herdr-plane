@@ -44,6 +44,7 @@ import {
   alertBox,
   badge,
   button,
+  cellText,
   chip,
   closeButton,
   dot,
@@ -72,7 +73,7 @@ const TABLE_MIN_W = COLS.reduce((sum, col) => sum + col.w, 0) + TREE_MIN_W;
 
 /** 表格的一个单元格：上下 8、左右 12 的内边距，与网页的 th、td 相同。 */
 const cell = (w: number): NativeElement =>
-  h_flex().py(8).px(12).items_center()
+  h_flex().py(8).px(12).items_center().overflow_hidden()
     .when(w > 0, (e) => e.w(w).flex_none())
     .when(w === 0, (e) => e.flex_1().min_w(TREE_MIN_W));
 
@@ -516,22 +517,22 @@ export class Panel {
     const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0 || r.loop_state !== null;
 
     const contents: NativeElement[] = [
-      text(`#${r.id}`, { size: 12, color: C.muted, mono: true }),
-      text(r.ident, { mono: true }),
-      text(r.repo_name),
-      text(r.ws || "—", { color: C.muted }),
-      text(platform, { color: r.is_app === 1 ? C.mr : C.muted }),
+      cellText(`#${r.id}`, { size: 12, color: C.muted, mono: true }),
+      cellText(r.ident, { mono: true }).text_ellipsis_middle(),
+      cellText(r.repo_name).text_ellipsis_middle(),
+      cellText(r.ws || "—", { color: C.muted }),
+      cellText(platform, { color: r.is_app === 1 ? C.mr : C.muted }),
       autoRunning
         ? badge(C.working, "MR 审核中", true)
         : badge((STATUS_BY_KEY[r.status] ?? { color: C.muted }).color, STATUS_BY_KEY[r.status]?.label ?? r.status, isWorking),
       this.treeCell(r, snap, nowS),
       r.mr_iid
-        ? h_flex().id(`ph-mr-${r.id}`).flex_none().cursor_pointer()
+        ? h_flex().id(`ph-mr-${r.id}`).max_w_full().min_w(0).cursor_pointer()
           .on_click((_e, cx) => { if (r.mr_url) cx.open_url(r.mr_url); })
-          .child(text(`!${r.mr_iid}`, { color: C.mr, mono: true }))
+          .child(cellText(`!${r.mr_iid}`, { color: C.mr, mono: true }))
         : text("—", { color: C.muted }),
       notes.length
-        ? h_flex().flex_wrap().gap(4).children(notes)
+        ? h_flex().w_full().min_w(0).flex_wrap().gap(4).children(notes)
         : text("—", { color: C.muted }),
       timing
         ? v_flex().gap(3).w_full()
@@ -623,8 +624,8 @@ export class Panel {
     const label = node.template || node.name || node.agent || "terminal";
     const row = h_flex().gap(6).flex_wrap().items_center()
       .when(Boolean(prefix), (e) => e.child(text(prefix + connector, { color: C.muted, mono: true })))
-      .child(text(node.address, { size: 12, mono: true }))
-      .child(text(label, { size: 12, color: C.muted }))
+      .child(cellText(node.address, { size: 12, mono: true }))
+      .child(cellText(label, { size: 12, color: C.muted }))
       .child(this.nodeStatus(node))
       .child(button(`ph-log-${binding.id}-${node.address}`, "日志", () => this.openLog(binding, node.address), { mini: true }))
       .when(node.state === "live", (e) => e.child(
