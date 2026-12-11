@@ -43,12 +43,13 @@ test("normalizeBaseUrl：补协议与默认端口、忽略路径、拒绝非法�
   assert.equal(norm("").error, "请输入地址");
   assert.equal(norm("  192.168.2.203  ").url, "http://192.168.2.203:8901");
   assert.equal(norm("192.168.2.203:9000/").url, "http://192.168.2.203:9000");
+  assert.equal(norm("herdr.local:9000").url, "http://herdr.local:9000");
   assert.equal(norm("HTTP://Mac-Book.local:8901/api/status?x=1").url, "http://mac-book.local:8901");
   // https 不补端口：一般经反向代理
   assert.equal(norm("https://herdr.example.com/").url, "https://herdr.example.com");
   assert.equal(norm("https://herdr.example.com:8443").url, "https://herdr.example.com:8443");
   assert.equal(norm("ftp://host").error, "只支持 http:// 或 https:// 开头的地址");
-  for (const bad of ["http://", "http://host:abc", "http://host:0", "http://host:70000"]) {
+  for (const bad of ["http://", "http://host:abc", "http://host:0", "http://host:70000", "my machine", "user@host"]) {
     assert.ok(norm(bad).error, bad);
   }
   // 主机和端口单独给出，供 TCP 探测使用：IPv6 去掉方括号，https 默认 443

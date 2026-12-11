@@ -1,33 +1,52 @@
 // 面板、连接设置框和日志/报告弹窗共用的状态。
 import { setShared, shared } from "herdr";
-import { DEFAULT_URL, URL_KEY, type Snapshot, normalizeBaseUrl } from "./api.js";
+import { URL_KEY, type Snapshot, normalizeBaseUrl } from "./api.js";
+import { type Services, readServices, withActiveService, withSavedService, withoutService } from "./services.js";
 
-/** 用户保存过的地址；没保存过，或保存的值不合法时返回 null。 */
-export function savedUrl(): string | null {
-  const value = shared(URL_KEY);
-  if (typeof value !== "string" || !value.trim()) return null;
-  return normalizeBaseUrl(value).url ?? null;
+const SERVICES_KEY = "plane-herdr.services";
+
+/** 列表和当前选择共用一个持久化键，所有面板能在同一次重绘中看到新状态。 */
+export function services(): Services {
+  return readServices(shared(SERVICES_KEY), shared(URL_KEY));
 }
 
-/** 记住用户保存的地址。写入后所有 mod 都会重渲染，面板据此换成新地址。 */
-export function saveUrl(url: string): void {
-  setShared(URL_KEY, url);
+export function activateService(url: string): void {
+  const current = services();
+  const next = withActiveService(current, url);
+  if (next !== current) setShared(SERVICES_KEY, next);
 }
 
-/** 当前该连的地址：布局里给的 props.url > 用户保存的地址 > 默认的本机地址。 */
+export function saveService(previousUrl: string | null, name: string, url: string, previousName?: string): string | null {
+  const next = withSavedService(services(), previousUrl, name, url, previousName);
+  if (typeof next === "string") return next;
+  setShared(SERVICES_KEY, next);
+  return null;
+}
+
+export function removeService(url: string): void {
+  const current = services();
+  const next = withoutService(current, url);
+  if (next !== current) setShared(SERVICES_KEY, next);
+}
+
+/** 布局指定的地址优先，其余面板跟随当前选中的服务。 */
 export function baseUrl(layoutUrl?: unknown): string {
-  return normalizeBaseUrl(layoutUrl).url ?? savedUrl() ?? DEFAULT_URL;
+  return normalizeBaseUrl(layoutUrl).url ?? services().activeUrl;
 }
 
-// 面板和弹窗是同一个 mod 的两个副本，实例各自独立，但模块代码只有一份：
-// 面板把最新快照放在这里，日志弹窗据此判断要不要自动刷新（与网页的 openLog 规则相同）。
+// 不同服务可能有相同的工单 ID。按地址保存近期快照供各自的日志弹窗判断是否刷新。
+const snapshots = new Map<string, Snapshot>();
+const SNAPSHOT_LIMIT = 8;
 
-let latest: Snapshot | null = null;
-
-export function setLatestSnapshot(snapshot: Snapshot): void {
-  latest = snapshot;
+export function setLatestSnapshot(url: string, snapshot: Snapshot): void {
+  snapshots.delete(url);
+  snapshots.set(url, snapshot);
+  if (snapshots.size > SNAPSHOT_LIMIT) {
+    const oldest = snapshots.keys().next();
+    if (!oldest.done) snapshots.delete(oldest.value);
+  }
 }
 
-export function latestSnapshot(): Snapshot | null {
-  return latest;
+export function latestSnapshot(url: string): Snapshot | null {
+  return snapshots.get(url) ?? null;
 }

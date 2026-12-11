@@ -24,6 +24,7 @@ import {
   formatRelative,
   elapsedOf,
   messageOf,
+  normalizeBaseUrl,
   parseSnapshot,
   testConnection,
   timingOf,
@@ -31,7 +32,7 @@ import {
   withTimeout,
   wsStatusUrl,
 } from "./api.js";
-import { baseUrl, setLatestSnapshot } from "./state.js";
+import { baseUrl, services, setLatestSnapshot } from "./state.js";
 import {
   ACTIVE_STATUSES,
   C,
@@ -179,15 +180,16 @@ export class Panel {
   // ---- 取数 -----------------------------------------------------------------
 
   /** 与网页的 reloadView 相同：先用接口取当前页，再让推送连接跟随新的筛选和页码。 */
-  private reloadView(cx: Context): void {
+  private reloadView(cx: Context, notify = true): void {
     this.dropStream();
     const generation = ++this.generation;
     dialogOpen = false;
     this.failure = null;
     this.classifying = false;
     this.conn = "connecting";
-    cx.notify();
+    if (notify) cx.notify();
     cx.spawn(async (cx) => {
+      if (generation !== this.generation) return;
       await this.load(cx, generation);
       if (generation === this.generation) this.connect(cx, generation);
     });
@@ -217,7 +219,7 @@ export class Panel {
     this.lastMsgMs = Date.now();
     if (snapshot.page) this.page = snapshot.page;
     if (snapshot.pageSize) this.pageSize = snapshot.pageSize;
-    setLatestSnapshot(snapshot);
+    setLatestSnapshot(this.currentUrl, snapshot);
   }
 
   // ---- 推送 -------------------------------------------------------------------------------------------------
@@ -282,7 +284,7 @@ export class Panel {
    * @param clientMessage 接口或推送连接自己的错误信息
    */
   private async failed(clientMessage: string, cx: Context, generation: number): Promise<void> {
-    if (this.classifying) return;   // 接口和推送同时失败时只探测一次
+    if (generation !== this.generation || this.classifying) return;
     this.classifying = true;
     this.conn = "offline";
     cx.notify();
@@ -323,7 +325,8 @@ export class Panel {
   /** 连接设置框是一个 560 宽的模态对话框，带 dialog: "settings" 标记（见 main.ts 的分发）。
    *  mod.json 里 overlay 的默认尺寸是给「命令面板 → 打开面板」用的窗口，所以这里要写明宽度。 */
   private openSettings(): void {
-    openOverlay({ mod: MOD, kind: "dialog", modal: true, width: 560, props: { dialog: "settings" } });
+    openOverlay({ mod: MOD, kind: "dialog", modal: true, width: 560,
+      props: { dialog: "settings", fixedUrl: normalizeBaseUrl(this.props.url).url } });
   }
 
   private setFilter(filter: string, cx: Context): void {
@@ -351,49 +354,51 @@ export class Panel {
   }
 
   private openLog(binding: Binding, terminal: string): void {
-    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("log", binding, terminal) });
+    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("log", binding, this.currentUrl, terminal) });
   }
 
   private openReports(binding: Binding): void {
-    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("reports", binding) });
+    openOverlay({ mod: MOD, kind: "dialog", width: 980, height: 0.86, props: viewerProps("reports", binding, this.currentUrl) });
   }
 
   // ---- 界面 -----------------------------------------------------------------------------------------------
 
   /** 地址变了（设置框保存了新地址）就重新查询；窗口重新可见就恢复定时器。 */
-  private sync(cx: Context): void {
+  private sync(cx: Context, url = baseUrl(this.props.url)): void {
     if (checking()) return;
-    const url = baseUrl(this.props.url);
-    const urlChanged = url !== this.currentUrl;
-    const resumed = this.hidden && window()?.visible !== false;
-    if (!urlChanged && !resumed) return;
-    // render 阶段不直接起定时器或请求，放到任务里做
-    cx.spawn(async (cx) => {
-      if (resumed) this.startTimer(cx);
-      if (urlChanged) {
-        this.currentUrl = url;
-        this.page = 1;
-        this.snapshot = null;
-        this.list = "loading";
-        this.reloadView(cx);
-      }
-      cx.notify();
-    });
+    if (url !== this.currentUrl) {
+      // 本帧就清掉旧服务的行和连接状态，新的网络请求由 reloadView 异步发出。
+      this.currentUrl = url;
+      this.page = 1;
+      this.snapshot = null;
+      this.list = "loading";
+      this.lastMsgMs = 0;
+      this.copiedAddress = "";
+      this.reloadView(cx, false);
+    }
+    if (this.hidden && window()?.visible !== false) {
+      this.hidden = false;
+      cx.spawn(async (cx) => this.startTimer(cx));
+    }
   }
 
   render(cx: Context): NativeElement {
-    this.sync(cx);
+    const config = services();
+    const fixedUrl = normalizeBaseUrl(this.props.url).url;
+    const url = fixedUrl ?? config.activeUrl;
+    this.sync(cx, url);
+    const name = config.items.find((item) => item.url === url)?.name ?? url;
     const failureBar = this.failure === null ? null : this.failureBar(this.failure);
     return v_flex().id("plane-herdr").size_full().min_h(0).bg(C.bg).text_size(13).text_color(C.text)
       .when(this.focus !== null, (e) => e.track_focus(this.focus as FocusHandle))
-      .child(this.header())
+      .child(this.header(fixedUrl ? `固定服务 · ${name}` : `服务 · ${name} ▾`))
       .when(failureBar !== null, (e) => e.child(failureBar as NativeElement))
       .child(this.main());
   }
 
   /** 顶栏：并发池、更新时间和连接指示，与网页 header 相同。
    *  在标签页/布局块里，Herdr 的窗格标题已经显示名称，不重复画；以浮层弹出打开时没有窗格标题栏，在左上角显示标题。 */
-  private header(): NativeElement {
+  private header(serviceLabel: string): NativeElement {
     const snap = this.snapshot;
     const pool = (name: string, p: Pool | undefined): NativeElement => h_flex().gap(3).flex_none().items_center()
       .child(text(name, { color: C.muted }))
@@ -421,7 +426,7 @@ export class Panel {
       .child(h_flex().gap(6).flex_none().items_center()
         .child(dot(connColor, 8))
         .child(text(CONN_TEXT[this.conn], { color: C.muted })))
-      .child(button("ph-settings", "设置", () => this.openSettings()))
+      .child(button("ph-settings", serviceLabel, () => this.openSettings()).max_w(200).truncate())
       .when(Boolean(overlay), (e) => e.child(closeButton("ph-close", () => closeOverlay(overlay))));
   }
 
@@ -433,7 +438,7 @@ export class Panel {
         text(title, { size: 12, color: C.failed }),
         div().flex_1(),
         button("ph-retry", "重试", (cx) => this.reloadView(cx)),
-        button("ph-open-settings", "修改地址", () => this.openSettings()),
+        button("ph-open-settings", "服务设置", () => this.openSettings()),
       ]));
   }
 

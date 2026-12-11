@@ -75,10 +75,10 @@ export function normalizeBaseUrl(input: unknown): BaseUrl {
   const bad = (error: string): BaseUrl => ({ error, host: "", port: 0 });
   let s = String(input ?? "").trim();
   if (!s) return bad("请输入地址");
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(s)?.[1]?.toLowerCase();
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(s)?.[1]?.toLowerCase();
   if (scheme && scheme !== "http" && scheme !== "https") return bad("只支持 http:// 或 https:// 开头的地址");
   if (!scheme) s = `http://${s}`;
-  const m = /^(https?):\/\/(\[[^\]]+\]|[^/?#:]+)(?::(\d+))?(?:[/?#].*)?$/i.exec(s);
+  const m = /^(https?):\/\/(\[[^\]\s/?#@\\]+\]|[^\s/@?#:\\[\]]+)(?::(\d+))?(?:[/?#].*)?$/i.exec(s);
   if (!m) return bad("地址格式不正确，例如 http://192.168.1.10:8901");
   const protocol = m[1].toLowerCase();
   const hostWithBrackets = m[2].toLowerCase();

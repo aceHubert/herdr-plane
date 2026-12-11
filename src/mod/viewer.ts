@@ -42,6 +42,7 @@ export class Viewer {
   private readonly ident: string;
   private readonly terminal: string;
   private readonly hcSession: string;
+  private readonly url: string;
   /** 正文按行拆开，每行是滚动容器的一个直接子元素，这样才能用 scroll_to_item 贴到底部。 */
   private lines: string[] = ["加载中…"];
   private error = "";
@@ -50,6 +51,7 @@ export class Viewer {
   private generation = 0;
 
   constructor(private props: Record<string, unknown>) {
+    this.url = baseUrl(this.props.url);
     this.kind = this.props.view === "reports" ? "reports" : "log";
     this.bindingId = Number(this.props.bindingId);
     this.ident = String(this.props.ident ?? "");
@@ -64,7 +66,7 @@ export class Viewer {
     // 与网页相同：每 5 秒刷新一次，但只在工单还在处理、审核进行中，或正在看的终端还活着的时候
     if (this.kind === "log") {
       this.timer = cx.timer.every(5000, (cx) => {
-        if (shouldRefresh(latestSnapshot(), this.bindingId, this.terminal)) void this.refresh(cx, false);
+        if (shouldRefresh(latestSnapshot(this.url), this.bindingId, this.terminal)) void this.refresh(cx, false);
       });
     }
   }
@@ -75,8 +77,8 @@ export class Viewer {
     const stick = this.kind === "log" && (initial || this.nearBottom());
     try {
       const body = this.kind === "log"
-        ? logText(await fetchLog(fetch, baseUrl(), this.bindingId, this.terminal, { setTimer: timerOf(cx) }))
-        : reportsText(await fetchReports(fetch, baseUrl(), this.bindingId, { setTimer: timerOf(cx) }));
+        ? logText(await fetchLog(fetch, this.url, this.bindingId, this.terminal, { setTimer: timerOf(cx) }))
+        : reportsText(await fetchReports(fetch, this.url, this.bindingId, { setTimer: timerOf(cx) }));
       if (generation !== this.generation) return;
       this.lines = body.split("\n");
       this.error = "";
@@ -115,6 +117,7 @@ export class Viewer {
     const hc = this.terminal || this.hcSession || "?";
     const title = h_flex().gap(8).items_center().flex_wrap()
       .child(text(`#${this.bindingId} · ${this.ident}`, { size: 13, weight: 600 }))
+      .child(text(this.url, { size: 12, color: C.muted }))
       .child(text(isLog ? `hc: ${hc}` : "验收报告与排障材料", { size: 12, color: C.muted, mono: isLog }));
     const buttons = h_flex().gap(8).flex_none().items_center()
       .when(isLog, (e) => e.child(button("ph-viewer-refresh", "刷新", (cx) => void this.refresh(cx, false))))
@@ -139,6 +142,6 @@ export class Viewer {
 }
 
 /** 给面板调用：描述这个弹窗要显示的工单，与网页弹窗标题用到的字段相同。 */
-export function viewerProps(view: "log" | "reports", binding: Pick<Binding, "id" | "ident" | "hc_session">, terminal = ""): Record<string, unknown> {
-  return { view, bindingId: binding.id, ident: binding.ident, hcSession: binding.hc_session ?? "", terminal };
+export function viewerProps(view: "log" | "reports", binding: Pick<Binding, "id" | "ident" | "hc_session">, url: string, terminal = ""): Record<string, unknown> {
+  return { view, url, bindingId: binding.id, ident: binding.ident, hcSession: binding.hc_session ?? "", terminal };
 }
