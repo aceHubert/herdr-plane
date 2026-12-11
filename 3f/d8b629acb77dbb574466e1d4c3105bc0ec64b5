@@ -1,0 +1,28 @@
+src/mod/ui.ts
+  s_7dd9d2b4886748::t_27a25c5c47dff1 75-79,127,129
+docs/histories/2026-12/20261211-1859-herdr-table-overflow.md
+  s_7dd9d2b4886748::t_2a2268af72e3f0 1-38
+src/mod/panel.ts
+  s_7dd9d2b4886748::t_27a25c5c47dff1 47,76,520-524,530,532,535,627-628
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3fd8b629acb77dbb574466e1d4c3105bc0ec64b5",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_7dd9d2b4886748": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26498-0776-7332-94e0-67804ac7a062",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
