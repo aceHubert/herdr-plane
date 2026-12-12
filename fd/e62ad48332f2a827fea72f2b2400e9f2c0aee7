@@ -1,0 +1,142 @@
+tests/dispatch-working.test.ts
+  s_7dd9d2b4886748::t_c6ad91e8604845 1-4,6-19,24,26,28-29,40-41,43,45-46,63-75,77-79,82-83,85,89-99,101-103,134-135
+  s_7dd9d2b4886748::t_2e389d66683399 20-23,25,27,30-39,47-62,76,88,118
+  s_7dd9d2b4886748::t_574e6faf5ec4cc 80-81,84,86-87
+  s_7dd9d2b4886748::t_bad75b9684358a 5,42,44,100,104-117,119-133
+docs/histories/2026-12/20261212-1446-dispatch-worktree-guard.md
+  s_7dd9d2b4886748::t_e4b743744fa90a 1-51
+README.md
+  s_7dd9d2b4886748::t_2206fc6d9b4696 24-27,41-42,262,361-362,365-366,443-444
+  s_7dd9d2b4886748::t_ca37c89f719417 130-134,140-141,159-160,263
+  s_7dd9d2b4886748::t_8f0d95b6515e43 363-364
+.env.example
+  h_8158b585b672a3 81
+tests/auto-merge-ci-skipped.test.ts
+  s_7dd9d2b4886748::t_9d6f9b54c63856 53
+  s_7dd9d2b4886748::t_6290bf92138e75 67
+tests/auto-merge-failures.test.ts
+  s_7dd9d2b4886748::t_9d6f9b54c63856 70
+  s_7dd9d2b4886748::t_6290bf92138e75 71
+src/orchestrator.ts
+  s_7dd9d2b4886748::t_3f9f716a05f9b5 95,217,230-232,362-381,399,401,404,412
+  s_7dd9d2b4886748::t_26d16ce47d28cb 47-48,67,118,283,1324-1330,1473
+  s_7dd9d2b4886748::t_7e55b7b9e0e573 1155-1156,1526,1530-1535
+  s_7dd9d2b4886748::t_be6e3dc865a8c7 1489-1490,1492-1493,1496-1508,1510-1525,1527-1529,1536-1565,1568
+  s_7dd9d2b4886748::t_5436caba82a59e 1567,1587-1608
+  s_7dd9d2b4886748::t_457af2b5196354 1614,1630-1631,1634,1636-1638,1658,1662
+  s_7dd9d2b4886748::t_510af0de13e57b 2,314,406-411,415
+  s_7dd9d2b4886748::t_e9a9a8e16020db 1609
+src/review_protocol.ts
+  s_7dd9d2b4886748::t_70c1265f4b49f0 191-192
+tests/merged-worktree-cleanup.test.ts
+  s_7dd9d2b4886748::t_b77e16ce3dc21c 1-36,40-59,62-125
+  s_7dd9d2b4886748::t_a007e05eaff9d7 37-39,60-61
+docs/exec-plans/completed/dispatch-worktree-guard.md
+  s_7dd9d2b4886748::t_d759b7e6c86531 1-40
+bin/herdr-ctl.ts
+  s_7dd9d2b4886748::t_262964e5c84268 24,343
+  s_7dd9d2b4886748::t_8f0d95b6515e43 1033-1034,1044-1045
+  s_7dd9d2b4886748::t_d7e55e94da0b91 476-481,494-499,926
+  s_7dd9d2b4886748::t_70617f18b582ec 36,399-407,459-475,489-490,493,504-511,526-532,771-776,927,956
+  s_7dd9d2b4886748::t_bbdaff2ba6055b 917-925,928,954-955,960,967,972
+tests/worktree.test.ts
+  s_7dd9d2b4886748::t_abccba205d7747 5,65,79,87,100,104-118
+  s_7dd9d2b4886748::t_cd0f0d8b05f211 1-4,6-22,25-39,41,43-54,57-64,66-72,75-78,80-86,88-92,95,101-103,119-120
+  s_7dd9d2b4886748::t_92c3a3aa0ab775 23-24,40,42,55-56,73-74,93-94,96-99
+tests/auto-merge-target-gate.test.ts
+  s_7dd9d2b4886748::t_c77335ab761dc8 153-164
+  s_7dd9d2b4886748::t_8a4457b8b057b1 129-152
+  s_7dd9d2b4886748::t_78b8e194e50b4f 1-128,165-182
+src/patrol.ts
+  s_7dd9d2b4886748::t_65b62d3a6e8054 6-7,243,255-259
+tests/auto-merge-ci-gate.test.ts
+  s_7dd9d2b4886748::t_f5a156becf21f6 24-25
+src/cleanup.ts
+  s_7dd9d2b4886748::t_262964e5c84268 394,399-400
+  s_7dd9d2b4886748::t_70c1265f4b49f0 4,20,25,30,401-452,454-457,460
+  s_7dd9d2b4886748::t_00c1f7fe972e5d 397
+  s_7dd9d2b4886748::t_510af0de13e57b 395-396,398
+tests/merge-target.test.ts
+  s_7dd9d2b4886748::t_49fcf52154b127 1-95
+tests/review_protocol.test.ts
+  s_7dd9d2b4886748::t_7ccae79d1febeb 509-559
+templates/herdr/app-worker.md
+  s_7dd9d2b4886748::t_2206fc6d9b4696 15-16,18
+templates/herdr/plane-worker.md
+  s_7dd9d2b4886748::t_2206fc6d9b4696 15-16
+  s_7dd9d2b4886748::t_209b88f2941788 92
+src/gitlab.ts
+  s_7dd9d2b4886748::t_59ae0270d0e784 371,382,418,474,486
+  s_7dd9d2b4886748::t_f5a156becf21f6 389,425
+  s_7dd9d2b4886748::t_0d45e5e736f15f 820-842,851
+  s_7dd9d2b4886748::t_510af0de13e57b 3,746-747
+  s_7dd9d2b4886748::t_65b62d3a6e8054 845,862
+  s_7dd9d2b4886748::t_9e129ced2768c7 387-388,390-403
+  s_7dd9d2b4886748::t_8c34e7017d2cfe 415
+  s_7dd9d2b4886748::t_ebdec004f37e75 424,426-427
+tests/auto-merge-orchestrator.test.ts
+  s_7dd9d2b4886748::t_9d6f9b54c63856 42,46-47,84-85,92,100,156,178,264,326,332-333
+src/merge-target.ts
+  s_7dd9d2b4886748::t_0c1693a56fc6b3 6,8,20-22,30-31,37-38,52,55,60,64-65
+  s_7dd9d2b4886748::t_21ae424b004dd4 47-49,71-73
+  s_7dd9d2b4886748::t_a912a3665dd948 1-5,7,9-19,23-29,32-36,39-46,50-51,53-54,56-59,61-63,66-70,74-78
+src/worktree.ts
+  s_7dd9d2b4886748::t_0c1693a56fc6b3 5,20,25,28,30,35-37,40-51,59-64,71-73,79-81
+  s_7dd9d2b4886748::t_4f870c42680ece 1-4,6-19,21-24,26-27,29,31-34,38-39,52-58,65-70,74-78,82-83
+docs/histories/2026-12/20261212-1457-auto-review-merge-gate.md
+  s_7dd9d2b4886748::t_19350394524c2f 1-61
+tests/auto-merge-same-sha.test.ts
+  s_7dd9d2b4886748::t_9d6f9b54c63856 49,55
+tests/mr-notify.test.ts
+  s_7dd9d2b4886748::t_3ae2126d6a7f0f 411-477,479-485,487-539
+  s_7dd9d2b4886748::t_502d0d99629a97 478
+  s_7dd9d2b4886748::t_079ad5c86cf659 486
+  s_7dd9d2b4886748::t_3cf6ab20f48b00 112,114
+docs/exec-plans/completed/auto-review-merge-gate.md
+  s_7dd9d2b4886748::t_168a374623f9b2 1-41
+tests/auto-merge-cli.test.ts
+  s_7dd9d2b4886748::t_8c6f94787f7f7d 29,69,92,115-123,127,171-172,193-207
+docs/histories/2026-12/20261212-1455-verdict-emoji-display.md
+  s_7dd9d2b4886748::t_84e3f2491bb8c6 1-59
+src/mod/panel.ts
+  s_7dd9d2b4886748::t_92d0e63eee8968 99-102
+src/mr-notify.ts
+  s_7dd9d2b4886748::t_8b505a5b6916fe 13,137-292,295-296,306-322,333,335,339-340,345-346,357-359
+src/web/dashboard.html
+  s_7dd9d2b4886748::t_f381c6578580a7 331-334,355-358
+templates/notify/auto_merge_needs_human.md
+  s_7dd9d2b4886748::t_92b11bc1951252 6-11
+templates/notify/delivered.md
+  s_7dd9d2b4886748::t_5e9be9af404819 9-14,17
+templates/notify/failed.md
+  s_7dd9d2b4886748::t_1ffe19a0538551 6-11
+templates/notify/fix_done.md
+  s_7dd9d2b4886748::t_7cfb7d0cc835fb 6
+templates/notify/fix_needs_human.md
+  s_7dd9d2b4886748::t_018393e713680d 6-15
+tests/auto-merge-dashboard.test.ts
+  s_7dd9d2b4886748::t_aff56fd8f219b2 224-227
+docs/histories/2026-12/20261212-1445-notify-failure-stage-and-issues.md
+  h_8158b585b672a3 1-51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fde62ad48332f2a827fea72f2b2400e9f2c0aee7",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_7dd9d2b4886748": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26498-0776-7332-94e0-67804ac7a062",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
