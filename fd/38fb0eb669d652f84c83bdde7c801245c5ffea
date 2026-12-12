@@ -1,0 +1,32 @@
+docs/histories/2026-12/20261212-1152-herdr-panel-timers.md
+  s_7dd9d2b4886748::t_b22266a0e402bf 13,17,23,28,33
+  s_7dd9d2b4886748::t_ce3c2b821b0dad 29
+  s_7dd9d2b4886748::t_6a8c9afcddcdd5 1-12,14-16,18-22,24-27,30-32,34-37
+src/mod/panel.ts
+  s_7dd9d2b4886748::t_a45ca55faa6f16 412
+  s_7dd9d2b4886748::t_a1d3aa079841db 593-596,703,705-706
+  s_7dd9d2b4886748::t_a2c37f8f8bcb8f 151,409,421,707-711
+  s_7dd9d2b4886748::t_27e3697cae29d9 551,554,696
+  s_7dd9d2b4886748::t_5fa1b48ebeba11 686,695,702,704,712-714
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fd38fb0eb669d652f84c83bdde7c801245c5ffea",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_7dd9d2b4886748": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26498-0776-7332-94e0-67804ac7a062",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
