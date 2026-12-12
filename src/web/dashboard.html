@@ -328,10 +328,10 @@ function hasAiReviewExecuted(ar) {
 
 function autoReviewBadge(ar) {
   if (!ar || ar.status === "running" || ar.status === "waiting" || !hasAiReviewExecuted(ar)) return null;
-  if (ar.status === "merged") return { label: "AI 审核合并", cls: "p-ai" };
-  if (ar.status === "changes_requested") return { label: "AI 打回返修", cls: "p-review" };
-  if (ar.status === "needs_human") return { label: "AI 审核转人工", cls: "p-human" };
-  if (ar.status === "aborted") return { label: "AI 审核中止", cls: "p-exited" };
+  if (ar.status === "merged") return { label: "✅ AI 审核合并", cls: "p-ai" };
+  if (ar.status === "changes_requested") return { label: "🔁 AI 打回返修", cls: "p-review" };
+  if (ar.status === "needs_human") return { label: "⚠️ AI 审核转人工", cls: "p-human" };
+  if (ar.status === "aborted") return { label: "⏹️ AI 审核中止", cls: "p-exited" };
   return null;
 }
 
@@ -352,10 +352,10 @@ function autoReviewSectionHtml(r) {
   const doneBadge = autoReviewBadge(ar);
   if (!doneBadge) return "";
   const summaryMap = {
-    merged: "AI 已合并",
-    changes_requested: "AI 打回返修",
-    needs_human: "AI 转人工",
-    aborted: "已中止",
+    merged: "✅ AI 已合并",
+    changes_requested: "🔁 AI 打回返修",
+    needs_human: "⚠️ AI 转人工",
+    aborted: "⏹️ 已中止",
   };
   const roundText = round > 0 ? ` · R${round}` : "";
   const statusHtml = `<span class="muted">${summaryMap[ar.status] || esc(ar.status)}${roundText}${shaText}</span>`;

@@ -96,10 +96,10 @@ function autoReviewBadge(
   ar: NonNullable<Binding["loop_state"]>["auto_review"] | undefined,
 ): { label: string; summary: string; color: (typeof C)[keyof typeof C] } | null {
   if (!ar || ar.status === "running" || ar.status === "waiting" || !hasAiReviewExecuted(ar)) return null;
-  if (ar.status === "merged") return { label: "AI 审核合并", summary: "AI 已合并", color: C.merged };
-  if (ar.status === "changes_requested") return { label: "AI 打回返修", summary: "AI 打回返修", color: C.mr };
-  if (ar.status === "needs_human") return { label: "AI 审核转人工", summary: "AI 转人工", color: C.timeout };
-  if (ar.status === "aborted") return { label: "AI 审核中止", summary: "已中止", color: C.muted };
+  if (ar.status === "merged") return { label: "✅ AI 审核合并", summary: "✅ AI 已合并", color: C.merged };
+  if (ar.status === "changes_requested") return { label: "🔁 AI 打回返修", summary: "🔁 AI 打回返修", color: C.mr };
+  if (ar.status === "needs_human") return { label: "⚠️ AI 审核转人工", summary: "⚠️ AI 转人工", color: C.timeout };
+  if (ar.status === "aborted") return { label: "⏹️ AI 审核中止", summary: "⏹️ 已中止", color: C.muted };
   return null;
 }
 

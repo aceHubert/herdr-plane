@@ -12,9 +12,10 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
 
 ## 一、判断当前执行模式
 
+**先核对工作目录和分支**。调度器已基于刚拉取的 `origin/<trunk>` 创建工单 worktree。开发或返修前，用 `git rev-parse --show-toplevel` 和 `git symbolic-ref --short HEAD` 核对当前仓库根目录、分支与任务指定的 worktree 路径、工单分支一致。任一命令失败或结果不符，立即停止并报告原因。严禁自行创建 worktree、切换分支或回退到主仓目录、主分支开发。
+
 1. **新需求开发模式**（任务给出工单目录 `artifact_dir`、`origin/<trunk>`、worktree 路径与分支）：
    - 获取任务指定的 Plane Work Item，读取完整描述和其中显式引用的 Pages，将工单状态更新为 `In Progress`。
-   - 在主仓执行 `git fetch origin`，基于任务给出的 `origin/<trunk>` 创建 worktree；之后全部改动限于该 worktree，**严禁改动主仓库目录**。
 2. **验收回调 / 超时处理模式**（收到 `<hc ...>` 的 `[REVIEW_DONE]` 或 `[REVIEW_TIMEOUT]` 消息）：
    - 严禁重新初始化或新建 worktree，按第三节协议校验报告、返修或重试。
 3. **中断恢复模式**（人工恢复会话或继续未完任务）：
@@ -88,7 +89,7 @@ Bun 已启动当前 `plane-worker` 开发主会话。本会话负责开发和指
 2. 推送分支：`git push -u origin <branch>`。
 3. 准备 MR 描述并通过 `herdr-ctl` 创建 Merge Request：
    - 将描述写入验收工单目录中的文件，例如 `<artifact_dir>/mr-description.md`。
-   - 描述必须包含改动摘要、验证结果、Agent 验收摘要（`needs_human` 时追加「## 未解决的验收问题」区块）、`Refs <ident>`（**严禁写 `Closes` / `Fixes`**），并在末尾原样保留 `Plane-Binding: <id>`。
+   - 描述必须包含改动摘要、验证结果、Agent 验收摘要（验收结论用 `✅ 通过` / `❌ 未通过` 直观标识，不要写裸 `PASS` / `FAIL`；`needs_human` 时追加「## 未解决的验收问题」区块）、`Refs <ident>`（**严禁写 `Closes` / `Fixes`**），并在末尾原样保留 `Plane-Binding: <id>`。
    - 标题使用 `feat(<ident>): <简短标题>` 或 `fix(<ident>): <简短标题>`。
    - 执行 `herdr-ctl mr create --binding <id> --title "<title>" --description-file <artifact_dir>/mr-description.md`。命令会使用绑定记录中的源分支和目标分支，并返回 MR 的 `iid`、URL 和项目 ID。若请求超时，重复执行该命令前先确认已有 MR，避免重复创建。
 4. 记录已交付 MR 并在 Plane 贴链接：

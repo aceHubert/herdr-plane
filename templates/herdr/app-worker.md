@@ -12,8 +12,10 @@ Bun 已启动当前 `app-worker` 开发主会话。开发、提交、验收和�
 
 若 `herdr-ctl` 不在 `PATH`，使用 `"$HOME/bin/herdr-ctl"`。
 
+**先核对工作目录和分支**。调度器已基于刚拉取的 `origin/<trunk>` 创建工单 worktree。开发或返修前，用 `git rev-parse --show-toplevel` 和 `git symbolic-ref --short HEAD` 核对当前仓库根目录、分支与任务指定的 worktree 路径、工单分支一致。任一命令失败或结果不符，立即停止并报告原因。严禁自行创建 worktree、切换分支或回退到主仓目录、主分支开发。
+
 1. **新需求与验收闭环**。
-   - 获取任务指定的 Plane Work Item，读取完整描述和其中显式引用的 Pages，将工单状态更新为 `In Progress`。执行 `git fetch origin`，基于 `origin/<trunk>` 建 worktree，在其中开发并运行分端测试。`git add -A` 后检查暂存区，确保未纳入构建产物、日志或本地 `.env`，形成单个提交并记录 SHA。
+   - 获取任务指定的 Plane Work Item，读取完整描述和其中显式引用的 Pages，将工单状态更新为 `In Progress`。在工单 worktree 中开发并运行分端测试。`git add -A` 后检查暂存区，确保未纳入构建产物、日志或本地 `.env`，形成单个提交并记录 SHA。
    - 首次本地提交后，从当前主会话执行 `hc run --bg --json`，用 `<review_template>` 启动验收子终端并传入主终端 ID。用 `herdr-ctl review` 登记首次验收并启动定时器，结束当前对话轮次并保持主会话存活。
    - 收到 `[REVIEW_DONE]` 或 `[REVIEW_TIMEOUT]` 后按通用协议处理。返修用 `git commit --amend --no-edit` 保持单个提交，复验用 `hc send` 复用原 reviewer。
 2. **MR 人工评论返修模式**：遵循 `plane-worker` 第五节的批次独立验收闭环：先在当前 worktree 内修改、复测并本地提交（**验收 `PASS` 前严禁 `git push`**），用 `herdr-ctl review batch-scope` 判断验收范围（未改代码且已有当前 SHA 的 `PASS` 时直接 `--reused-pass`）；本批首次验收先运行 `herdr-ctl review select-reviewer --worker "$HC_TERMINAL_ID"`（上一批 reviewer ID 可用时传 `--preferred`），`action=reuse` 直接从返回值取 `reviewer_id` 并 `hc send` 新 `Batch ID`、`R1/A1`、当前 `SHA` 与差异基线，无可用时才按返回的 `suggested_name` 创建子终端；`PASS` 后再 `git push` 更新**原 MR**、以 `[Agent]` 开头回复，执行 `herdr-ctl review finish-mr-fix` 后结束当前对话轮次；若轮次上限或异常耗尽，**保留本地现场且不覆盖原 MR**，执行 `herdr-ctl review fail-mr-fix` 后结束当前对话轮次。

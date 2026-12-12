@@ -10,7 +10,7 @@ import { dbAll, dbGet, dbRun } from "./db";
 import { log } from "./log";
 import { NotificationKit, configuredChannels, type Channel, type NotifyMessage } from "./notify";
 import { getPlaneWorkItemAssignees } from "./plane";
-import { bindingArtifactDir, readLoopState } from "./review_protocol";
+import { bindingArtifactDir, parseStage2Report, readLoopState, type ReviewLoopState } from "./review_protocol";
 import autoMergeNeedsHumanTpl from "../templates/notify/auto_merge_needs_human.md" with { type: "text" };
 import blockedTpl from "../templates/notify/blocked.md" with { type: "text" };
 import closedTpl from "../templates/notify/closed.md" with { type: "text" };
@@ -134,9 +134,166 @@ export type NotifyDetail = {
 
 export type BindingRow = Record<string, any>;
 
+const PHASE_LABELS: Record<string, string> = {
+  developing: "开发（plane-worker）",
+  reviewing: "本地验收（review-worker）",
+  fixing: "本地验收返修（plane-worker）",
+  ready_to_publish: "待发布交付",
+  mr_fixing: "MR 评论返修（plane-worker）",
+  mr_reviewing: "MR 评论返修验收（review-worker）",
+  delivered: "已交付",
+};
+
+function truncateText(text: string, maxChars = 400): string {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!normalized || normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars).trimEnd()}…`;
+}
+
+function extractMarkdownSection(content: string, name: string): string {
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let active = false;
+  for (const line of lines) {
+    const m = line.trim().match(/^##\s+(.+?)\s*$/);
+    if (m) {
+      active = m[1].toUpperCase() === name.toUpperCase();
+      continue;
+    }
+    if (active) out.push(line);
+  }
+  return out.join("\n").trim();
+}
+
+/** 从本地验收报告提取 ## ISSUES（无阻塞项时回退 ## SUMMARY），只读不抛错。 */
+export function extractReviewIssues(reportPath: string | undefined, maxChars = 400): string {
+  const file = String(reportPath ?? "").trim();
+  if (!file) return "";
+  let content = "";
+  try {
+    content = fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+  const parsed = parseStage2Report(content);
+  const issues = (parsed.ok ? parsed.issues : extractMarkdownSection(content, "ISSUES")).trim();
+  const summary = (parsed.ok ? parsed.summary : extractMarkdownSection(content, "SUMMARY")).trim();
+  const hasRealIssues = Boolean(issues && !/^(?:-\s*)?none$/i.test(issues));
+  return truncateText(hasRealIssues ? issues : summary, maxChars);
+}
+
+function resolveStageLabel(event: NotifyEvent, state: ReviewLoopState | null, row: BindingRow): string {
+  switch (event) {
+    case "delivered": return "本地验收（review-worker）";
+    case "fix_done":
+    case "fix_needs_human": return "MR 评论返修（review-worker）";
+    case "auto_merge_needs_human": return "独立合并审核（merge-reviewer）";
+    default: {
+      const phase = state?.phase || String(row.fail_reason || "").split(":")[1] || "";
+      return PHASE_LABELS[phase] || "调度/执行";
+    }
+  }
+}
+
+function resolveReportPath(state: ReviewLoopState | null, event: NotifyEvent): string {
+  if (!state) return "";
+  if (event === "fix_needs_human" || event === "fix_done") {
+    const fix = state.mr_fix;
+    return fix?.history?.at(-1)?.report_path || fix?.pending_request?.report_path || "";
+  }
+  return state.delivery?.report_path || state.history?.at(-1)?.report_path || "";
+}
+
+const WORKER_EXIT_LABELS: Record<string, string> = {
+  exited: "主 Agent 终端已退出且未生成对应 MR",
+  killed: "主 Agent 终端被强制终止",
+  server_stop: "herdr-core 服务停止导致终端中断",
+  error: "主 Agent 终端运行异常退出",
+  missing: "主 Agent 终端已丢失",
+  gone: "主 Agent 终端已丢失",
+};
+
+const MR_FIX_REASON_LABELS: Record<string, string> = {
+  worker_exited: "返修 Agent 终端已退出，未完成交付",
+  fix_timeout: "返修有效执行时长超过上限",
+  stall_timeout: "返修停摆超时（无 Agent 处于工作状态）",
+  exhausted: "返修验收达到轮次上限仍未通过",
+};
+
+/** 将内部 fail_reason 机器码翻译为可读中文说明，并括注原码方便检索日志。 */
+export function formatFailReason(rawReason: string): string {
+  const code = rawReason.trim();
+  if (!code) return "";
+  if (code === "repo_not_found") return `未找到对应 GitLab 仓库或本地克隆失败（${code}）`;
+  if (code === "no_trunk") return `无法确定仓库默认主分支（${code}）`;
+  if (code === "worker_spawn_failed") return `启动开发 Agent 终端失败（${code}）`;
+  if (code === "mr_fix_worktree_missing") return `原 worktree 目录已不存在，无法续接返修（${code}）`;
+  if (code.startsWith("worktree_prepare_failed:")) {
+    const detail = code.slice("worktree_prepare_failed:".length).trim();
+    return detail ? `准备 worktree 失败：${detail}` : `准备 worktree 失败（${code}）`;
+  }
+  const parts = code.split(":");
+  const kind = parts[0];
+  if (kind === "worker_exited") {
+    const rootReason = parts[2] || "";
+    const msg = WORKER_EXIT_LABELS[rootReason] || "主 Agent 终端退出且未生成对应 MR";
+    return `${msg}（${code}）`;
+  }
+  if (kind === "stall_timeout") return `停摆超时，无 Agent 处于工作状态超过上限（${code}）`;
+  if (kind === "working_timeout") return `有效执行时长超过上限（${code}）`;
+  if (kind === "mr_fix_needs_human") {
+    const sub = parts.slice(1).join(":");
+    const msg = MR_FIX_REASON_LABELS[sub] || "返修未完成";
+    return `${msg}（${code}）`;
+  }
+  return code;
+}
+
+function stripAnsi(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "");
+}
+
+/** 从工单归档日志目录读取最新终端日志的末尾若干行，只读不抛错。 */
+export function extractLatestLogTail(artifactDir: string, maxLines = 6, maxChars = 350): string {
+  const logsDir = path.join(artifactDir, "logs");
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(logsDir).filter((f) => f.endsWith(".log"));
+  } catch {
+    return "";
+  }
+  if (!entries.length) return "";
+  let latestFile = "";
+  let latestMtime = -1;
+  for (const name of entries) {
+    const full = path.join(logsDir, name);
+    try {
+      const mtime = fs.statSync(full).mtimeMs;
+      if (mtime >= latestMtime) {
+        latestMtime = mtime;
+        latestFile = full;
+      }
+    } catch { /* 忽略并发删除的日志文件 */ }
+  }
+  if (!latestFile) return "";
+  let raw = "";
+  try {
+    raw = fs.readFileSync(latestFile, "utf8");
+  } catch {
+    return "";
+  }
+  const lines = stripAnsi(raw).split("\n").map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+  if (!lines.length) return "";
+  return truncateText(lines.slice(-maxLines).join("\n"), maxChars);
+}
+
 /** 组装模板变量：只读本地 work_bindings 行与工单目录 state.json，不访问 GitLab/Plane。 */
 export function buildContext(row: BindingRow, event: NotifyEvent, detail: NotifyDetail, artifactsRoot?: string) {
-  const state = readLoopState(artifactsRoot ? bindingArtifactDir(row.id, artifactsRoot) : bindingArtifactDir(row.id));
+  const artifactDir = artifactsRoot ? bindingArtifactDir(row.id, artifactsRoot) : bindingArtifactDir(row.id);
+  const state = readLoopState(artifactDir);
   const fix = state?.mr_fix ?? null;
   const sha = (event === "fix_done" || event === "fix_needs_human")
     ? (fix?.commit_sha || state?.delivery?.sha || "")
@@ -146,6 +303,23 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
   const workUrl = PLANE_URL && slug && row.plane_project_id && row.work_item_id
     ? `${PLANE_URL}/${slug}/projects/${row.plane_project_id}/issues/${row.work_item_id}/` : "";
   const assignee = String(detail.assignee ?? "").trim();
+  const reviewIssues = (event === "delivered" && Number(row.needs_human ?? 0) === 1) || event === "fix_needs_human"
+    ? extractReviewIssues(resolveReportPath(state, event))
+    : "";
+  const autoReason = String(detail.autoReviewReason || autoReview?.feedback || row.fail_reason || "");
+  const rawAutoFeedback = truncateText(String(autoReview?.feedback ?? ""));
+  const autoFeedback = rawAutoFeedback && rawAutoFeedback !== autoReason.trim() ? rawAutoFeedback : "";
+  const rawFailReason = String(row.fail_reason || fix?.last_error || "");
+  const failReason = formatFailReason(rawFailReason);
+  const failDetail = (event === "failed" || event === "fix_needs_human")
+    ? truncateText(String(
+      (event === "fix_needs_human" ? fix?.last_error : state?.last_error)
+      || extractLatestLogTail(artifactDir),
+    ), 350)
+    : "";
+  const effectiveFailDetail = failDetail && failDetail !== rawFailReason.trim() && failDetail !== failReason
+    ? failDetail
+    : "";
   const raw: Record<string, string> = {
     "binding.id": String(row.id ?? ""),
     "work.ident": String(row.ident ?? ""),
@@ -156,16 +330,20 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     "trunk": String(row.trunk ?? ""),
     "mr.iid": row.mr_iid == null ? "" : String(row.mr_iid),
     "commit.shortSha": sha.slice(0, 8),
+    "stage": resolveStageLabel(event, state, row),
     "review.round": String(state?.delivery?.round ?? row.review_round ?? ""),
+    "review.issues": reviewIssues,
     "fix.batchId": String(fix?.batch_id ?? ""),
     "fix.noteCount": String(fix?.note_ids?.length ?? 0),
     "status": String(row.status ?? ""),
-    "failReason": String(row.fail_reason || fix?.last_error || ""),
+    "failReason": failReason,
+    "failDetail": effectiveFailDetail,
     "terminal.id": String(detail.terminalId || row.hc_session || ""),
     "terminal.name": String(detail.terminalName || row.hc_session || "-"),
     "blocked.reason": String(detail.blockedReason || row.fail_reason || "终端暂停，等待人工介入"),
     "autoReview.round": String(detail.autoReviewRound ?? autoReview?.round ?? ""),
-    "autoReview.reason": String(detail.autoReviewReason || autoReview?.feedback || row.fail_reason || ""),
+    "autoReview.reason": autoReason,
+    "autoReview.feedback": autoFeedback,
     "autoReview.sha": String(detail.autoReviewSha || autoReview?.head_sha || ""),
     "autoReview.status": String(autoReview?.status ?? ""),
   };
@@ -176,6 +354,9 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     planeClosed: Boolean(detail.planeClosed),
     hasMr: Boolean(row.mr_iid != null && String(row.mr_iid) !== "" && mrUrl),
     hasAssignee: Boolean(assignee),
+    hasReviewIssues: Boolean(reviewIssues),
+    hasAutoReviewFeedback: Boolean(autoFeedback),
+    hasFailDetail: Boolean(effectiveFailDetail),
   };
   return { raw, urls, flags };
 }

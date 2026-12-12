@@ -50,6 +50,7 @@ test("reconcileAutoMergeReview：skipped/manual + mergeable 放行，ci_must_pas
       const progressed = await reconcileAutoMergeReview({
         terminals: [], now: 2000, autoMergeEnabled: true, autoMergeDelaySec: 0,
         autoMergeCiGraceSec: 15, maxMergeReviewConcurrent: 3,
+        syncMergeTargetFn: async () => ({ status: "ready" }),
         getMergeRequestReviewStateFn: async ({ mrIid }) => {
           const configs = {
             12: { status: "skipped", mergeStatus: "can_be_merged", detailedMergeStatus: "mergeable", sha: "sha-skip-ok" },
@@ -63,7 +64,7 @@ test("reconcileAutoMergeReview：skipped/manual + mergeable 放行，ci_must_pas
             mr: {
               iid: mrIid, projectId: 7, state: "opened", sha: c.sha,
               draft: false, workInProgress: false, hasConflicts: false,
-              sourceBranch: "feat/x", targetBranch: "main", webUrl: "",
+              sourceBranch: c.sha.replace(/^sha-/, "feat/"), targetBranch: "main", webUrl: "",
               mergeStatus: c.mergeStatus, detailedMergeStatus: c.detailedMergeStatus,
               headPipeline: { status: c.status },
             },

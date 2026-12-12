@@ -26,6 +26,7 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
 
       initDb();
       const shas = { 12: "aaaa111", 13: "bbbb222", 14: "cccc333", 15: "dddd444", 16: "eeee555", 17: "ffff666", 18: "gggg777", 19: "hhhh888", 20: "iiii999", 21: "jjjj000", 22: "kkkk111", 23: "llll222", 24: "mmmm333", 25: "nnnn444", 26: "oooo555", 27: "pppp666", 28: "qqqq777" };
+      Object.assign(shas, { 29: "aaaa999", 30: "bbbb000", 31: "cccc111", 32: "dddd222" });
       const ids = {};
       for (const [iid, sha] of Object.entries(shas)) {
         const ins = dbRun(
@@ -65,7 +66,7 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
             source_branch: "feat/demo-" + iid, target_branch: "main",
             web_url: "https://gl/mr/" + iid,
             merge_status: iid === 24 ? "cannot_be_merged" : "can_be_merged",
-            detailed_merge_status: iid === 24 ? "ci_must_pass" : "mergeable",
+            detailed_merge_status: ({ 24: "ci_must_pass", 30: "conflict", 31: "checking", 32: "need_rebase" })[iid] ?? "mergeable",
             head_pipeline: iid === 22 ? { status: "running" } : (iid === 23 || iid === 24) ? { status: "skipped" } : { status: "success" },
           });
         }
@@ -88,6 +89,7 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
         }
         if (method === "PUT" && u.endsWith("/merge")) {
           if (iid === 25) return new Response("Unauthorized", { status: 401 });
+          if (iid === 29) return Response.json({ state: "opened", merge_when_pipeline_succeeds: true }, { status: 202 });
           return Response.json({ state: "merged", merge_commit_sha: "merge-" + iid, merged_at: "2026-12-02T10:00:00Z" });
         }
         return new Response("not found", { status: 404 });
@@ -110,10 +112,19 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
       const mergeNoteFailed = await executeMrCommand(["merge", "--binding", String(ids[26]), "--sha", "oooo555", "--summary", "合并成功但评论失败"]);
       const requestNoteFailed = await executeMrCommand(["request-changes", "--binding", String(ids[27]), "--sha", "pppp666", "--comment-file", ${JSON.stringify(commentFile)}]);
       const escalateNoteFailed = await executeMrCommand(["escalate", "--binding", String(ids[28]), "--sha", "qqqq777", "--reason", "升级评论失败"]);
+      const mergeAgain = (iid, sha = shas[iid]) =>
+        executeMrCommand(["merge", "--binding", String(ids[iid]), "--sha", sha, "--summary", "不应留下通过评论"]);
+      const unconfirmed = await mergeAgain(29);
+      const retry = await mergeAgain(29);
+      const stale = await mergeAgain(30, "old-sha");
+      const staleState = readLoopState(bindingArtifactDir(ids[30])).auto_review.status;
+      const detailedConflict = await mergeAgain(30);
+      const checking = await mergeAgain(31);
+      const blocked = await mergeAgain(32);
 
       const states = {};
       for (const [iid, id] of Object.entries(ids)) states[iid] = readLoopState(bindingArtifactDir(id))?.auto_review;
-      console.log(JSON.stringify({ merged, changes, escalated, human, already, wrongStatus, pending, unresolved, draft, conflict, ciPending, skippedOk, skippedFail, mergeUnauthorized, mergeNoteFailed, requestNoteFailed, escalateNoteFailed, states, calls }));
+      console.log(JSON.stringify({ merged, changes, escalated, human, already, wrongStatus, pending, unresolved, draft, conflict, ciPending, skippedOk, skippedFail, mergeUnauthorized, mergeNoteFailed, requestNoteFailed, escalateNoteFailed, unconfirmed, retry, stale, staleState, detailedConflict, checking, blocked, states, calls }));
       `,
       {
         QUEUE_DB: dbPath,
@@ -157,6 +168,8 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
     assert.equal(d.draft.exitCode, 0);
     assert.equal(d.draft.payload.reason, "mr_draft");
     assert.equal(d.conflict.payload.reason, "mr_conflict");
+    assert.equal(d.conflict.payload.needsHuman, true);
+    assert.equal(d.states[21].status, "needs_human");
     assert.equal(d.ciPending.payload.reason, "ci_not_success");
     assert.equal(d.ciPending.payload.ciStatus, "running");
     assert.equal(d.skippedOk.exitCode, 0);
@@ -177,6 +190,21 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
     assert.deepEqual(methodsFor(12), ["PUT", "POST"]);
     assert.deepEqual(methodsFor(26), ["PUT", "POST"]);
     assert.deepEqual(methodsFor(25), ["PUT"]);
+    assert.deepEqual(methodsFor(29), ["PUT"]);
+    for (const iid of [21, 30, 31, 32]) assert.deepEqual(methodsFor(iid), []);
+
+    assert.equal(d.unconfirmed.exitCode, 1);
+    assert.equal(d.unconfirmed.payload.reason, "merge_unconfirmed");
+    assert.equal(d.states[29].status, "needs_human");
+    assert.equal(d.retry.payload.reason, "auto_review_needs_human");
+    assert.equal(d.stale.payload.reason, "sha_mismatch");
+    assert.equal(d.staleState, "running");
+    assert.equal(d.detailedConflict.payload.reason, "mr_conflict");
+    assert.equal(d.states[30].status, "needs_human");
+    assert.equal(d.checking.payload.reason, "merge_status_pending");
+    assert.equal(d.states[31].status, "running");
+    assert.equal(d.blocked.payload.reason, "mr_blocked");
+    assert.equal(d.states[32].status, "needs_human");
 
     assert.equal(d.mergeUnauthorized.exitCode, 1);
     assert.equal(d.mergeUnauthorized.payload.needsHuman, true);

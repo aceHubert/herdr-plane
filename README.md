@@ -21,8 +21,10 @@ flowchart TD
     C -->|"是"| Q
     CL --> Q["③ work_bindings 入队（防重）"]
     Q --> S["④ 调度：app 池并发 1（iOS/安卓/鸿蒙串行）<br/>普通池并发 3 · Event 唤醒 + 10s 轮询"]
-    S --> H["hc run --bg --name plane-仓库-seq<br/>--cwd 仓库 plane-worker | app-worker"]
-    H --> A["⑤ 按模板启动开发 Agent<br/>读取 Plane 工单 → 置 In Progress<br/>建 worktree → 开发 + 测试"]
+    S --> G{"调度器拉取远程主分支<br/>创建并校验工单 worktree"}
+    G -->|失败| F["标记 failed，停止派发"]
+    G -->|成功| H["hc run --bg --name plane-仓库-seq<br/>--cwd 工单 worktree plane-worker | app-worker"]
+    H --> A["⑤ 按模板启动开发 Agent<br/>核对路径与分支 → 读取 Plane 工单<br/>置 In Progress → 开发 + 测试"]
     A --> M["⑥ 提 GitLab MR<br/>Refs + Plane-Binding:id（待接入）"]
 
     style T fill:#e1f5ff
@@ -36,7 +38,8 @@ stateDiagram-v2
     [*] --> queued : webhook 入队
 
     queued --> queued : dep-wait（上游未完结，10s 轮询复查）
-  queued --> running : 派发（并发池有空位且上游已完结）
+    queued --> running : 并发池有空位、上游已完结且工单 worktree 校验通过
+    queued --> failed : 主分支探测或 worktree 准备失败
     running --> mr_open : MR open（Plane-Binding 绑定）
     mr_open --> running : Note Hook @plane 评论<br/>（15s 聚合，原 worktree 唤醒重改）
     running --> mr_open : 唤醒后推送完成
@@ -124,13 +127,18 @@ flowchart TD
     GATE -->|"Draft / 人工已评论或有未解决讨论"| PAUSE["让位人工：暂停自动审合"]
     GATE -->|"合并冲突 / CI 失败"| NH["标 needs_human=1<br/>发通知交人工介入"]
 
-    GATE -->|"全部通过（同仓串行）"| MRV["独立拉起 merge-reviewer<br/>（顶级终端 mrv-xxx · 独立模型 · 零信任）<br/>不复用 review-worker 报告，合并者视角独立重验"]
+    GATE -->|"同仓串行"| SYNC{"源分支已包含最新目标分支？"}
+    SYNC -->|"否"| UPDATE["临时工作树合入目标分支<br/>复核 MR 后推送源分支，快进工单工作树"]
+    UPDATE -->|"新 SHA 重新等待 CI 和延时"| WAIT
+    UPDATE -->|"合入、推送或快进失败"| NH
+    SYNC -->|"是，且 GitLab 确认可合并"| MRV["独立拉起 merge-reviewer<br/>（顶级终端 mrv-xxx · 独立模型 · 零信任）<br/>不复用 review-worker 报告，合并者视角独立重验"]
 
     MRV -.->|"运行中途人工 Merge / Close<br/>（Webhook 实时 + 轮询兜底）"| KILL["立即归档日志并 hc kill 审核 Agent<br/>走既有 merged / closed 收口"]
 
     MRV --> DEC{"merge-reviewer 裁决<br/>（herdr-ctl mr · GITLAB_MERGE_TOKEN）"}
     DEC -->|"通过并合并"| MERGE["二次校验无新人工评论且 SHA 一致<br/>发审核摘要评论 + 原子合并 MR"]
-    MERGE --> DONE["触发既有 merged 收口<br/>回收终端与 worktree → 自动关 Plane 单"]
+    MERGE -->|"GitLab 确认已合并"| DONE["回收终端与工单 worktree<br/>检查 Plane 关单条件"]
+    MERGE -->|"失败或结果未确认"| NH
 
     DEC -->|"打回修改"| CHK{"已达最大审核轮次上限？"}
     CHK -->|"未达上限"| REWORK["发打回评论留痕<br/>注入返修意见唤醒 plane-worker"]
@@ -148,6 +156,8 @@ flowchart TD
 
 核心约束：
 - **完全零信任与独立模型**：`merge-reviewer` 以独立顶级终端（`mrv-`）运行，不继承 `plane-worker` 会话树，也不读取 `review-worker` 本地报告。
+- **审核前同步**。调度机需要具备向工单源分支推送的 Git 权限和创建合并提交的身份配置。审核前会拉取最新目标分支和源分支，核对工单工作树、分支和提交。若目标分支有新提交，调度器在临时工作树合入并正常推送到 MR 源分支，再等待新 SHA 的门禁通过。冲突或同步失败会转人工，保留工单工作树供排查。
+- **合并后回收**。确认 MR 已合并后，调度器核对工作树归属并执行 Git 回收。巡检会重试遗留的已合并工作树，即使终端已回收。存在未提交改动、未跟踪文件、工作树锁或目录已被另一工单复用时会保留现场。
 - **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
 - **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create`、`herdr-ctl mr comment` 使用 `GITLAB_TOKEN` 创建 MR 与回复 MR 评论；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
 
@@ -249,6 +259,8 @@ src/wake.ts          调度循环毫秒级唤醒                 src/repo.ts    
 src/db.ts            SQLite 队列（work_bindings 等）    src/enqueue.ts      入队（webhook 与巡检共用）
 src/hc.ts            hc（herdr-core）CLI 封装           src/orchestrator.ts 调度循环 / Review 唤醒 / reaper
 src/cleanup.ts       worktree/模拟器回收                src/patrol.ts       兜底巡检（webhook 掉线补漏）
+src/worktree.ts      拉取远程主分支、创建并校验工单 worktree
+src/merge-target.ts  独立审核前合入最新目标分支并推送工单分支
 src/trust.ts         各 Agent CLI 目录信任预置          src/webhooks.ts     Plane/GitLab Webhook 验签与处理
 src/web/             Web 控制台（/ 与 /api/*）
 src/env-file.ts      .env 解析与加载                    src/launchd.ts      LaunchAgent plist 渲染
@@ -346,6 +358,12 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 ## 三、Agent 启动配置
 
+新工单派发时，调度器先从 `origin` 拉取目标主分支，以本次拉取的提交创建工单分支和 worktree，校验通过后才在该目录启动开发会话。拉取、创建或校验失败时，工单标记为 `failed`，开发 Agent 不会启动。MR 评论返修沿用原 worktree。
+
+遇到 `worktree_prepare_failed:fetch`，检查调度机的远端访问权限和主分支是否存在，恢复后执行 `herdr-ctl retry <id>`。若是 `worktree_prepare_failed:conflict`，先核对同名分支和目录的归属。准备失败后，`retry` 和 `clean` 都会保留现场，需要先处理冲突再重试。
+
+从由 Agent 自行创建 worktree 的旧版本升级时，在每台调度机上运行 `./install.sh` 同步守护进程和开发模板，再用 `bun run restart` 重启服务。使用自定义模板的部署也要移除旧的拉取和建树指令，改为开工前核对工单路径与分支。
+
 四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
 | 变量 | 默认 | 说明 |
@@ -422,8 +440,8 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
    `project` 字段形态**（Plane v2 的 labels 是 UUID 数组，daemon 自动做 UUID→名称映射，
    映射失败会打 `[warn]`，对照日志修正）。
 2. 在 Plane 给一条测试 Work Item 打 `agent-ready` → 日志依次出现
-   `[enqueue] ws=...` →（本地无仓库时）`[clone]` → `[spawn] ... -> <repo>`。
-3. 用 `hc ls` 确认 `plane-<repo>-<seq>` 终端已启动。
+   `[enqueue] ws=...` →（本地无仓库时）`[clone]` → `[spawn]`。
+3. 用 `hc ls` 确认 `plane-<repo>-<seq>` 终端在工单 worktree 内启动。用 `git worktree list` 核对该路径和工单分支。另用远程不可达的隔离测试仓库验证派发失败，确认未启动开发终端，主仓目录的文件和当前分支保持原状。
 4. Agent 提交 MR 后，日志出现 MR 绑定记录；`herdr-ctl ls` 可核对（含 WS 列）。
 5. 在 MR 里留一条 `@plane` 评论 → 约 15 秒后日志出现 `[review]` + `[review-spawn]`。
 6. 合并 MR → 日志出现 `[merged]`；若该单只涉及这一个仓库，紧接 `[plane] ... 已自动关闭 Work Item`。

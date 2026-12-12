@@ -21,6 +21,8 @@ test("evaluateMergeReviewCiGate：success/运行态/失败/无 CI/skipped/manual
   assert.equal(evaluateMergeReviewCiGate(mr("skipped", "can_be_merged", "mergeable")), "pass");
   assert.equal(evaluateMergeReviewCiGate(mr("manual", "can_be_merged", "mergeable")), "pass");
   assert.equal(evaluateMergeReviewCiGate(mr("skipped", "can_be_merged", "")), "pass");
+  assert.equal(evaluateMergeReviewCiGate(mr("skipped", "checking", "checking")), "wait");
+  assert.equal(evaluateMergeReviewCiGate(mr("manual", "unchecked")), "wait");
   assert.equal(evaluateMergeReviewCiGate(mr("skipped", "cannot_be_merged", "ci_must_pass")), "fail");
   assert.equal(evaluateMergeReviewCiGate(mr("manual", "cannot_be_merged", "ci_must_pass")), "fail");
   assert.equal(evaluateMergeReviewCiGate(mr("skipped", "", "")), "fail", "缺少合并状态字段时保守拦截");

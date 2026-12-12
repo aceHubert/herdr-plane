@@ -1,6 +1,6 @@
 /** GitLab：主分支探测 / 项目 ID 解析 / MR 交付核对 + PAT 搜 clone URL + MR / Note Webhook 事件处理与主动轮询。 */
 import { ACTIVE_STATUSES, dbAll, dbGet, dbRun } from "./db";
-import { cleanupBindingTerminals, cleanupBindingWorkspace, saveBindingResumeSnapshot } from "./cleanup";
+import { cleanupBindingTerminals, cleanupBindingWorkspace, hasUnclaimedWorkspace, saveBindingResumeSnapshot } from "./cleanup";
 import {
   AUTO_MERGE_DELETE_SOURCE_BRANCH,
   BINDING_RE,
@@ -368,6 +368,7 @@ export function resolveReadGitlabToken(): string {
 export type MergeRequestReviewSnapshot = {
   iid: number;
   projectId: number;
+  sourceProjectId?: number;
   state: string;
   sha: string;
   draft: boolean;
@@ -378,10 +379,27 @@ export type MergeRequestReviewSnapshot = {
   webUrl: string;
   mergeStatus: string;
   detailedMergeStatus: string;
-  headPipeline: { status: string } | null;
+  headPipeline: { status: string; sha?: string } | null;
 };
 
 export type MergeReviewCiGate = "none" | "pass" | "wait" | "fail";
+
+/** GitLab 在异步计算期间也会返回 has_conflicts=false，只有明确可合并才放行。 */
+export function mergeReadiness(
+  mr: Pick<MergeRequestReviewSnapshot, "detailedMergeStatus" | "mergeStatus"> & { hasConflicts?: boolean },
+): "ready" | "conflict" | "wait" | "blocked" {
+  const detail = mr.detailedMergeStatus;
+  if (mr.hasConflicts || detail === "conflict") return "conflict";
+  if (detail === "mergeable") return "ready";
+  if (detail) {
+    if (["checking", "preparing", "unchecked", "approvals_syncing", "ci_still_running", "draft_status",
+      "merge_time", "merge_request_blocked", "security_policy_pipeline_check"].includes(detail)) return "wait";
+    return "blocked";
+  }
+  if (mr.mergeStatus === "can_be_merged") return "ready";
+  if (mr.mergeStatus === "cannot_be_merged") return "blocked";
+  return "wait";
+}
 
 const CI_RUNNING_STATUSES = new Set([
   "created",
@@ -394,16 +412,19 @@ const CI_RUNNING_STATUSES = new Set([
 
 /** 统一 CI 门禁：success/无 CI/可合并 skipped/manual 放行，运行态等待，失败或需 CI 拦截。 */
 export function evaluateMergeReviewCiGate(
-  mr: Pick<MergeRequestReviewSnapshot, "headPipeline" | "mergeStatus" | "detailedMergeStatus">,
+  mr: Pick<MergeRequestReviewSnapshot, "headPipeline" | "mergeStatus" | "detailedMergeStatus"> & { sha?: string },
 ): MergeReviewCiGate {
   if (!mr.headPipeline) return "none";
+  if (mr.headPipeline.sha && mr.headPipeline.sha !== mr.sha) return "wait";
   const status = mr.headPipeline.status;
   if (status === "success") return "pass";
   if (CI_RUNNING_STATUSES.has(status)) return "wait";
   if (status === "failed" || status === "canceled") return "fail";
   if (status === "skipped" || status === "manual") {
-    if (mr.detailedMergeStatus === "mergeable") return "pass";
-    if (!mr.detailedMergeStatus && mr.mergeStatus === "can_be_merged") return "pass";
+    if (!mr.detailedMergeStatus && !mr.mergeStatus) return "fail";
+    const readiness = mergeReadiness(mr);
+    if (readiness === "wait") return "wait";
+    if (readiness === "ready") return "pass";
     return "fail";
   }
   return "wait";
@@ -450,6 +471,7 @@ export async function getMergeRequestReviewState(params: {
       mr: {
         iid: Number(data?.iid ?? params.mrIid),
         projectId: Number(data?.project_id ?? params.projectId),
+        ...(data?.source_project_id != null ? { sourceProjectId: Number(data.source_project_id) } : {}),
         state: String(data?.state ?? ""),
         sha: String(data?.sha ?? data?.diff_refs?.head_sha ?? ""),
         draft: Boolean(data?.draft ?? data?.work_in_progress),
@@ -461,7 +483,7 @@ export async function getMergeRequestReviewState(params: {
         mergeStatus: String(data?.merge_status ?? ""),
         detailedMergeStatus: String(data?.detailed_merge_status ?? ""),
         headPipeline: pipeline && typeof pipeline === "object"
-          ? { status: String(pipeline.status ?? "") }
+          ? { status: String(pipeline.status ?? ""), ...(pipeline.sha ? { sha: String(pipeline.sha) } : {}) }
           : null,
       },
     };
@@ -721,7 +743,8 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
         repoName, branch,
       );
     }
-    if (!targetRow) return;
+    // 同名分支的 MR 不能接管尚未成功准备工作树的绑定。
+    if (!targetRow || hasUnclaimedWorkspace(targetRow)) return;
 
     const dir = bindingArtifactDir(targetRow.id);
     const loopState = readLoopState(dir);
@@ -794,47 +817,39 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
     return;
   }
 
-  // 阶段 2：MR 被直接 Close（未合并）：立即归档日志/续接记录并回收整棵会话树，释放槽位，但不关 Plane 单
+  if (action !== "merge" && action !== "close") return;
+  // 允许交付与合并事件乱序，但已知项目或 MR 编号不符时不能按同名分支回收。
+  const row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
+    ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed') "
+      + "AND (gitlab_project_id IS NULL OR gitlab_project_id = ?) AND (mr_iid IS NULL OR mr_iid = ?) ORDER BY id DESC LIMIT 1",
+      repoName, branch, glProjId, mrIid);
+  if (!row || hasUnclaimedWorkspace(row) || row.status === "merged" || row.status === "closed") return;
+  const dir = bindingArtifactDir(row.id);
+  const now = Date.now() / 1000;
+  const status = action === "merge" ? "merged" : "closed";
+  const reason = action === "merge" ? "mr_merged" : "mr_closed";
+  markAutoReviewAborted(dir, { reason, now });
+  saveBindingResumeSnapshot(row, { reason, recycledAt: null });
+  // 先持久化终态，再回收资源。重复事件可命中原绑定，清理中断时巡检能补做。
+  dbRun("UPDATE work_bindings SET status = ?, gitlab_project_id = ?, mr_iid = ? WHERE id = ?", status, glProjId, mrIid, row.id);
+  const rmRes = cleanupBindingTerminals(row);
+  const cleanedOk = cleanupBindingWorkspace({ ...row, status });
+  if (rmRes.ok) {
+    markIdleRecycled(dir, { reason, now });
+    saveBindingResumeSnapshot(row, { reason, recycledAt: now });
+  }
+
+  // 直接关闭 MR 时保留 Plane 工单。
   if (action === "close") {
-    let row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
-      ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed')",
-               repoName, branch);
-    if (!row) return;
-    const dir = bindingArtifactDir(row.id);
-    const now = Date.now() / 1000;
-    markAutoReviewAborted(dir, { reason: "mr_closed", now });
-    saveBindingResumeSnapshot(row, { reason: "mr_closed", recycledAt: null });
-    dbRun("UPDATE work_bindings SET status = 'closed' WHERE id = ?", row.id);
     dbRun("UPDATE review_notes SET handled = 1 WHERE binding_id = ?", row.id);
-    const cleanedOk = cleanupBindingWorkspace(row, true);
-    if (cleanedOk) {
-      markIdleRecycled(dir, { reason: "mr_closed", now });
-      saveBindingResumeSnapshot(row, { reason: "mr_closed", recycledAt: now });
-    }
-    log(`[closed] binding=${row.id} MR 已关闭，已归档日志、回收会话树(ok=${cleanedOk})并清理 worktree（Plane 状态保持不变）`);
+    log(`[closed] binding=${row.id} MR 已关闭，会话回收=${rmRes.ok}，工作树回收=${cleanedOk}`);
     notifyBinding(dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id), "closed", { key: row.mr_iid ?? mrIid });
     wakeNow();
     return;
   }
 
-  // 阶段 3：MR 合并：立即归档日志并回收整棵会话树，清理 worktree，全部终结后关 Plane 单
+  // MR 合并后，全部绑定终结才关 Plane 单。
   if (action === "merge") {
-    let row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
-      ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed')",
-               repoName, branch);
-    if (!row) return;
-    const dir = bindingArtifactDir(row.id);
-    const now = Date.now() / 1000;
-    markAutoReviewAborted(dir, { reason: "mr_merged", now });
-    saveBindingResumeSnapshot(row, { reason: "mr_merged", recycledAt: null });
-    const rmRes = cleanupBindingTerminals(row);
-    cleanupBindingWorkspace(row, false);
-    if (rmRes.ok) {
-      markIdleRecycled(dir, { reason: "mr_merged", now });
-      saveBindingResumeSnapshot(row, { reason: "mr_merged", recycledAt: now });
-    }
-    dbRun("UPDATE work_bindings SET status = 'merged' WHERE id = ?", row.id);
-
     const activeCnt = dbGet(
       `SELECT COUNT(*) AS c FROM work_bindings WHERE work_item_id = ? AND status IN (${ACTIVE_STATUSES.map(() => "?").join(",")})`,
       row.work_item_id, ...ACTIVE_STATUSES).c;
@@ -844,7 +859,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
     const needsHumanCnt = dbGet(
       "SELECT COUNT(*) AS c FROM work_bindings WHERE work_item_id = ? AND needs_human = 1",
       row.work_item_id).c;
-    log(`[merged] binding=${row.id} 已清理 ${row.worktree_path}，活跃=${activeCnt} 已合=${mergedCnt} 人工=${needsHumanCnt}`);
+    log(`[merged] binding=${row.id} 会话回收=${rmRes.ok} 工作树回收=${cleanedOk}，活跃=${activeCnt} 已合=${mergedCnt} 人工=${needsHumanCnt}`);
     let planeClosed = false;
     if (activeCnt === 0 && mergedCnt >= 1 && needsHumanCnt === 0) {
       planeClosed = await closePlaneWorkItem(row.plane_workspace, row.plane_project_id, row.work_item_id, row.ident);

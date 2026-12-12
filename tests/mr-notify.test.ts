@@ -109,9 +109,9 @@ test("mr-notify：内置模板在各事件与条件组合下都能完整渲染�
   assert.equal(d.out["auto_merge_needs_human:false"].title, "🤖 独立合并审核需人工｜demo-7");
   assert.equal(d.out["merged:false"].title, "✅ MR 已合并｜demo !12");
   assert.equal(d.out["closed:false"].title, "🚪 MR 已关闭（未合并）｜demo !12");
-  assert.ok(d.out["delivered:false"].content.includes("验收第 2 轮通过"));
+  assert.ok(d.out["delivered:false"].content.includes("✅ 验收第 2 轮通过"));
   assert.ok(d.out["delivered:false"].content.includes("提交 01234567"));
-  assert.ok(d.out["fix_done:false"].content.includes("已按 3 条评论返修，推送提交 fedcba98"));
+  assert.ok(d.out["fix_done:false"].content.includes("✅ 已按 3 条评论返修，推送提交 fedcba98"));
   assert.ok(d.out["merged:true"].content.includes("已自动关闭"));
   assert.ok(d.out["merged:false"].content.includes("未自动关闭"));
   assert.equal(d.out["blocked:false"].title, "⏸️ 任务需人工介入｜demo-7");
@@ -407,4 +407,133 @@ test("mr-notify：全部模板在有负责人时展示负责人行、无负责�
   assert.equal(d.sent.length, 2);
   assert.ok(d.sent[0].content.includes("负责人：hubert、alice"), d.sent[0].content);
   assert.ok(!d.sent[1].content.includes("负责人："), d.sent[1].content);
+});
+
+test("mr-notify：失败与需人工通知明确展示阶段，并从本地报告提取具体阻塞问题摘要", () => {
+  const d = run(`
+    import fs from "node:fs";
+    import path from "node:path";
+    import { initDb, dbRun, dbGet } from "./src/db.ts";
+    import { BUILTIN_TEMPLATES, buildContext, extractReviewIssues, renderVariants } from "./src/mr-notify.ts";
+    initDb();
+    ${ROW_SQL}
+    const root = fs.mkdtempSync(path.join(process.env.TMPDIR, "mrn-stage-"));
+    const row = insertRow({ needs_human: 1, status: "failed", fail_reason: "worker_exited:developing:server_stop" });
+    const dir = path.join(root, "binding-" + row.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const deliveryReport = path.join(dir, "report-r3-a1.md");
+    fs.writeFileSync(deliveryReport, [
+      "## META",
+      "Round: 3",
+      "## VERDICT",
+      "FAIL",
+      "## SUMMARY",
+      "第 3 轮复验摘要",
+      "## ISSUES",
+      "- [BLOCKING] index.less:49 固定底栏遮挡页尾按钮并造成误导航",
+    ].join("\\n"));
+    const fixReport = path.join(dir, "report-fix-r1-a1.md");
+    fs.writeFileSync(fixReport, [
+      "## VERDICT",
+      "FAIL",
+      "## SUMMARY",
+      "返修复验摘要",
+      "## ISSUES",
+      "- [BLOCKING] 表单校验未覆盖空字符串",
+    ].join("\\n"));
+    const noneReport = path.join(dir, "report-none.md");
+    fs.writeFileSync(noneReport, [
+      "## VERDICT",
+      "FAIL",
+      "## SUMMARY",
+      "回退到摘要文本",
+      "## ISSUES",
+      "NONE",
+    ].join("\\n"));
+    const longReport = path.join(dir, "report-long.md");
+    fs.writeFileSync(longReport, "## VERDICT\\nFAIL\\n## SUMMARY\\nS\\n## ISSUES\\n" + "长".repeat(500));
+
+    fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
+      phase: "developing",
+      delivery: { sha: "fbaa11320000", round: 3, needs_human: true, report_path: deliveryReport },
+      mr_fix: { batch_id: "b1", note_ids: [1], commit_sha: "abcd1234", last_error: "fix_review_failed", history: [{ report_path: fixReport }] },
+      auto_review: { round: 2, status: "aborted", feedback: "缺少单元测试覆盖边界条件" },
+    }));
+
+    const render = (event, detail = { key: 1 }) => {
+      const ctx = buildContext(row, event, detail, root);
+      return renderVariants(BUILTIN_TEMPLATES[event], ctx.raw, ctx.urls, ctx.flags);
+    };
+
+    console.log(JSON.stringify({
+      delivered: render("delivered"),
+      fixNeedsHuman: render("fix_needs_human"),
+      autoDiff: render("auto_merge_needs_human", { key: 1, autoReviewRound: 2, autoReviewReason: "达到独立审核轮次上限" }),
+      autoSame: render("auto_merge_needs_human", { key: 1, autoReviewRound: 2, autoReviewReason: "缺少单元测试覆盖边界条件" }),
+      failed: render("failed"),
+      noneFallback: extractReviewIssues(noneReport),
+      truncated: extractReviewIssues(longReport, 50),
+    }));
+  `);
+  assert.ok(d.delivered.plain.includes("❌ 阶段：本地验收（review-worker）第 3 轮未通过（已达上限，跳过自动合并）"), d.delivered.plain);
+  assert.ok(d.delivered.plain.includes("问题摘要：\n- [BLOCKING] index.less:49 固定底栏遮挡页尾按钮并造成误导航"), d.delivered.plain);
+  assert.ok(d.delivered.plain.includes("herdr-ctl reports "), d.delivered.plain);
+
+  assert.ok(d.fixNeedsHuman.plain.includes("阶段：MR 评论返修（review-worker）"), d.fixNeedsHuman.plain);
+  assert.ok(d.fixNeedsHuman.plain.includes("表单校验未覆盖空字符串"), d.fixNeedsHuman.plain);
+
+  assert.ok(d.autoDiff.plain.includes("阶段：独立合并审核（merge-reviewer）"), d.autoDiff.plain);
+  assert.ok(d.autoDiff.plain.includes("⚠️ 原因：达到独立审核轮次上限"), d.autoDiff.plain);
+  assert.ok(d.autoDiff.plain.includes("审核意见：\n缺少单元测试覆盖边界条件"), d.autoDiff.plain);
+  assert.ok(!d.autoSame.plain.includes("审核意见："), d.autoSame.plain);
+
+  assert.ok(d.failed.plain.includes("阶段：开发（plane-worker）"), d.failed.plain);
+  assert.ok(d.failed.plain.includes("herdr-core 服务停止导致终端中断（worker_exited:developing:server_stop）"), d.failed.plain);
+  assert.equal(d.noneFallback, "回退到摘要文本");
+  assert.equal(d.truncated.length, 51);
+  assert.ok(d.truncated.endsWith("…"));
+});
+
+test("mr-notify：fail_reason 机器码转为具体中文说明，并在失败通知中附带终端末尾日志", () => {
+  const d = run(`
+    import fs from "node:fs";
+    import path from "node:path";
+    import { initDb, dbRun, dbGet } from "./src/db.ts";
+    import { BUILTIN_TEMPLATES, buildContext, extractLatestLogTail, formatFailReason, renderVariants } from "./src/mr-notify.ts";
+    initDb();
+    ${ROW_SQL}
+    const root = fs.mkdtempSync(path.join(process.env.TMPDIR, "mrn-fail-"));
+    const row = insertRow({ status: "failed", fail_reason: "worker_exited:developing:exited" });
+    const dir = path.join(root, "binding-" + row.id);
+    fs.mkdirSync(path.join(dir, "logs"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "logs", "t1.log"), [
+      "\\x1b[32mStarting codex...\\x1b[0m",
+      "",
+      "\\x1b[31mError: 429 rate limit exceeded\\x1b[0m",
+      "Process exited with code 1",
+    ].join("\\n"));
+    const ctx = buildContext(row, "failed", { key: 1 }, root);
+    const rendered = renderVariants(BUILTIN_TEMPLATES.failed, ctx.raw, ctx.urls, ctx.flags);
+    console.log(JSON.stringify({
+      rendered,
+      tail: extractLatestLogTail(dir),
+      samples: {
+        exited: formatFailReason("worker_exited:developing:exited"),
+        stall: formatFailReason("stall_timeout:developing"),
+        working: formatFailReason("working_timeout:reviewing"),
+        fixTimeout: formatFailReason("mr_fix_needs_human:fix_timeout"),
+        repo: formatFailReason("repo_not_found"),
+        wt: formatFailReason("worktree_prepare_failed:git fetch failed"),
+      },
+    }));
+  `);
+  assert.equal(d.samples.exited, "主 Agent 终端已退出且未生成对应 MR（worker_exited:developing:exited）");
+  assert.ok(d.samples.stall.includes("停摆超时"));
+  assert.ok(d.samples.working.includes("有效执行时长超过上限"));
+  assert.ok(d.samples.fixTimeout.includes("返修有效执行时长超过上限"));
+  assert.ok(d.samples.repo.includes("未找到对应 GitLab 仓库"));
+  assert.equal(d.samples.wt, "准备 worktree 失败：git fetch failed");
+  assert.ok(!d.tail.includes("\x1b"), d.tail);
+  assert.ok(d.rendered.plain.includes("主 Agent 终端已退出且未生成对应 MR（worker_exited:developing:exited）"), d.rendered.plain);
+  assert.ok(d.rendered.plain.includes("现场信息：\nStarting codex...\nError: 429 rate limit exceeded\nProcess exited with code 1"), d.rendered.plain);
 });

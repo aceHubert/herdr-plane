@@ -1,6 +1,7 @@
 /** 清理：绑定结束后的日志归档 / 会话树销毁 / worktree / 分支 / 临时模拟器回收。
  *  注意：artifacts 目录（报告与归档日志）在清理后仍保留，供 Web 排障回看。 */
 import fs from "node:fs";
+import path from "node:path";
 import {
   buildSessionTree,
   buildSubtreeById,
@@ -16,14 +17,17 @@ import {
   type SessionTreeNode,
 } from "./hc";
 import { HC } from "./config";
+import { dbGet } from "./db";
 import { log } from "./log";
 import {
   archiveTerminalLog,
   bindingArtifactDir,
+  ensureLoopStateForBinding,
   listBindingArtifacts,
   readLoopState,
   readResumeContext,
   saveResumeContext,
+  writeLoopState,
   type ResumeContext,
 } from "./review_protocol";
 import { sh } from "./sh";
@@ -387,17 +391,71 @@ export function cleanupAutoReviewTerminals(
   };
 }
 
-export function cleanupBindingWorkspace(row: any, removeHc = false): boolean {
-  let hcOk = true;
-  if (removeHc) {
-    hcOk = cleanupBindingTerminals(row).ok;
+/** 准备失败时，同名分支和路径可能属于另一个工单或开发者。 */
+export function hasUnclaimedWorkspace(row: { status: string; fail_reason?: string | null; started_at?: number | null }): boolean {
+  return row.status === "queued" || (row.status === "closed" && row.started_at === null)
+    || row.fail_reason === "no_trunk" || row.fail_reason === "repo_not_found"
+    || Boolean(row.fail_reason?.startsWith("worktree_prepare_failed:"));
+}
+
+/** 从已登记的工单工作树找回主仓，兼容主仓移动并修复 Git 关联后的旧绑定。 */
+function worktreeOwner(row: any): string | null {
+  const wt = row.worktree_path;
+  if (!path.isAbsolute(wt) || !fs.lstatSync(wt).isDirectory()
+    || !fs.lstatSync(path.join(wt, ".git"), { throwIfNoEntry: false })?.isFile()
+    || row.branch !== `feat/${row.ident}` || row.branch === row.trunk) return null;
+  const branch = sh(["git", "-C", wt, "symbolic-ref", "HEAD"]);
+  const common = sh(["git", "-C", wt, "rev-parse", "--git-common-dir"]);
+  if (branch.code !== 0 || branch.stdout.trim() !== `refs/heads/${row.branch}`
+    || common.code !== 0 || !common.stdout.trim()) return null;
+  const gitDir = fs.realpathSync(path.resolve(wt, common.stdout.trim()));
+  const repo = path.dirname(gitDir);
+  if (path.basename(gitDir) !== ".git" || repo === fs.realpathSync(wt)) return null;
+  if (fs.existsSync(row.repo_dir) && fs.realpathSync(row.repo_dir) !== repo) return null;
+  return repo;
+}
+
+/** 只回收本次绑定的工作树。无 --force，Git 会保留有本地改动或被锁定的工作树。 */
+export function recycleBindingWorktree(row: any, now: number): boolean {
+  if (hasUnclaimedWorkspace(row) || !["merged", "closed"].includes(row.status)) return false;
+  const dir = bindingArtifactDir(row.id);
+  const state = readLoopState(dir);
+  if (state?.worktree_recycled_at) return true;
+  const wt = row.worktree_path;
+  try {
+    if (fs.lstatSync(wt, { throwIfNoEntry: false })) {
+      const reused = dbGet(
+        "SELECT 1 FROM work_bindings WHERE worktree_path = ? AND id != ? "
+        + "AND (id > ? OR status NOT IN ('merged', 'closed')) LIMIT 1", wt, row.id, row.id,
+      );
+      if (reused) return false;
+      const repo = worktreeOwner(row);
+      if (!repo) {
+        log(`[warn] binding=${row.id} 无法确认工作树归属，保留 ${wt}`);
+        return false;
+      }
+      const result = sh(["git", "-C", repo, "worktree", "remove", wt], 120000);
+      if (result.code !== 0 || fs.lstatSync(wt, { throwIfNoEntry: false })) {
+        log(`[warn] binding=${row.id} 工作树回收失败（git exit=${result.code}），保留现场等待重试: ${wt}`);
+        return false;
+      }
+      // 保留未合并到上游的本地提交。分支清理失败不应再次操作已回收的路径。
+      const dropped = sh(["git", "-C", repo, "branch", "-d", "--", row.branch]);
+      if (dropped.code !== 0) log(`[warn] binding=${row.id} 已回收工作树，保留本地分支 ${row.branch}`);
+    }
+    const saved = state ?? ensureLoopStateForBinding(dir, row);
+    saved.worktree_recycled_at = now;
+    writeLoopState(dir, saved);
+    return true;
+  } catch (e) {
+    log(`[warn] binding=${row.id} 工作树回收异常，等待重试: ${e}`);
+    return false;
   }
+}
+
+export function cleanupBindingWorkspace(row: any): boolean {
+  if (hasUnclaimedWorkspace(row)) return false;
   cleanupTmpArtifacts(row.ident);
-  if (fs.existsSync(row.repo_dir)) {
-    sh(["git", "-C", row.repo_dir, "worktree", "remove", "--force", row.worktree_path], 30000);
-    sh(["git", "-C", row.repo_dir, "worktree", "prune"], 30000);
-    sh(["git", "-C", row.repo_dir, "branch", "-D", row.branch], 30000);
-  }
   if (row.is_app) cleanupTempSimulators(row.ident);
-  return hcOk;
+  return recycleBindingWorktree(row, Date.now() / 1000);
 }

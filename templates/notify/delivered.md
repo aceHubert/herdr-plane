@@ -6,8 +6,13 @@
 工单：[{{work.ident}}]({{work.url}})
 MR：[!{{mr.iid}}]({{mr.url}})　{{branch}} → {{trunk}}　提交 {{commit.shortSha}}
 {{#needsHuman}}
-验收第 {{review.round}} 轮仍未通过，已达轮次上限，请人工审查。
+❌ 阶段：{{stage}}第 {{review.round}} 轮未通过（已达上限，跳过自动合并）
+{{#hasReviewIssues}}
+问题摘要：
+{{review.issues}}
+{{/hasReviewIssues}}
+详情见 MR 描述，排查：`herdr-ctl reports {{binding.id}}`
 {{/needsHuman}}
 {{^needsHuman}}
-验收第 {{review.round}} 轮通过。
+✅ 验收第 {{review.round}} 轮通过。
 {{/needsHuman}}

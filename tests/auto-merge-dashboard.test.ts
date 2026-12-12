@@ -221,10 +221,10 @@ test("Dashboard 页面：方案 A 上下分区、开关隐藏、审核池/审核
 
   // 已实际调用过 merge-reviewer 并结束的工单，保留 [合并审核] 结果摘要并在附注展示 AI 审核标签（与人工合并区分）。
   const expectedDone: Record<string, { summary: RegExp; badge: RegExp }> = {
-    merged: { summary: /AI 已合并 · R1 · abc1234/, badge: /p-ai">AI 审核合并/ },
-    changes_requested: { summary: /AI 打回返修 · R1 · abc1234/, badge: /AI 打回返修/ },
-    needs_human: { summary: /AI 转人工 · R1 · abc1234/, badge: /AI 审核转人工/ },
-    aborted: { summary: /已中止 · R1 · abc1234/, badge: /AI 审核中止/ },
+    merged: { summary: /✅ AI 已合并 · R1 · abc1234/, badge: /p-ai">✅ AI 审核合并/ },
+    changes_requested: { summary: /🔁 AI 打回返修 · R1 · abc1234/, badge: /🔁 AI 打回返修/ },
+    needs_human: { summary: /⚠️ AI 转人工 · R1 · abc1234/, badge: /⚠️ AI 审核转人工/ },
+    aborted: { summary: /⏹️ 已中止 · R1 · abc1234/, badge: /⏹️ AI 审核中止/ },
   };
   for (const [status, exp] of Object.entries(expectedDone)) {
     const finishedBinding = {

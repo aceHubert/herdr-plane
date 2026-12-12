@@ -67,7 +67,8 @@ test("reconcileAutoMergeReview：CI failed/canceled 与 MR 冲突转 needs_human
           sha: mrIid === 12 ? "abc1234" : mrIid === 13 ? "def5678" : "ghi9012",
           draft: false, workInProgress: false,
           hasConflicts: mrIid === 13,
-          sourceBranch: "feat/x", targetBranch: "main", webUrl: "",
+          sourceBranch: { 12: "feat/ci-1", 13: "feat/conflict-2", 14: "feat/exit-3" }[mrIid],
+          targetBranch: "main", webUrl: "", detailedMergeStatus: mrIid === 13 ? "" : "mergeable",
           headPipeline: mrIid === 12 ? { status: "failed" } : { status: "success" },
         },
       });

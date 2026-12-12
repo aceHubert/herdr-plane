@@ -3,7 +3,8 @@
  * 2. 兜底判定超时 working 绑定：先核对 GitLab MR，确认未交付再归档日志并停进程保留现场。
  * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc-/mrv- 的非受保护孤儿终端，按 address hc rm。
  *    （活跃绑定以及 failed/timeout 且 needs_human=1 的排障终端受保护不被自动删记录。） */
-import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, saveBindingResumeSnapshot } from "./cleanup";
+import fs from "node:fs";
+import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, recycleBindingWorktree, saveBindingResumeSnapshot } from "./cleanup";
 import {
   HC,
   MAX_WORKING_SECONDS,
@@ -235,13 +236,11 @@ export function reapUnrecycledTerminalBindings(
   opts?: { now?: number },
 ): number {
   const terminals = injectedTerminals === undefined ? hcLsAll() : injectedTerminals;
-  if (!terminals) return 0;
-
   const rows = dbAll("SELECT * FROM work_bindings WHERE status IN ('merged', 'closed') ORDER BY id ASC");
   if (!rows.length) return 0;
 
   const presentIds = new Set<string>();
-  for (const t of terminals) {
+  for (const t of terminals ?? []) {
     presentIds.add(t.address);
     if (t.name) presentIds.add(t.name);
   }
@@ -253,7 +252,11 @@ export function reapUnrecycledTerminalBindings(
   for (const r of rows) {
     const dir = bindingArtifactDir(r.id);
     const state = readLoopState(dir);
-    if (state?.idle_window?.recycled_at) continue;
+    // 空闲期可能早已回收终端；Git 清理失败仍需单独补偿，覆盖历史遗留目录。
+    if (r.status === "merged" && !state?.worktree_recycled_at && fs.existsSync(r.worktree_path)) {
+      if (recycleBindingWorktree(r, now)) log(`[patrol-recycle] binding=${r.id} 已补回收工作树 ${r.worktree_path}`);
+    }
+    if (!terminals || state?.idle_window?.recycled_at) continue;
 
     if (!state && !presentIds.has(r.hc_session) && !presentIds.has(makeAccName(r.ident, r.id))
       && !presentIds.has(makeMergeReviewName(r.ident, r.id))) {

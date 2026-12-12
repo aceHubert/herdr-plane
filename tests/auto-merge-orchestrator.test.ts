@@ -39,12 +39,12 @@ function setupBindingSql(ident: string, repo = "demo", mrIid = 12) {
 }
 
 const NO_HUMAN = `async () => ({ ok: true, hasHumanNote: false, hasUnresolvedDiscussion: false, humanNotes: [], unresolvedDiscussionCount: 0 })`;
-const OPEN_MR = (sha: string, pipeline: string | null = "success") => `async () => ({
+const OPEN_MR = (sha: string, ident: string) => `async () => ({
   ok: true,
   mr: {
     iid: 12, projectId: 7, state: "opened", sha: "${sha}", draft: false, workInProgress: false,
-    hasConflicts: false, sourceBranch: "feat/x", targetBranch: "main", webUrl: "https://gl/mr/12",
-    headPipeline: ${pipeline === null ? "null" : `{ status: "${pipeline}" }`},
+    hasConflicts: false, sourceBranch: "feat/${ident}", targetBranch: "main", webUrl: "https://gl/mr/12",
+    detailedMergeStatus: "mergeable", headPipeline: { status: "success" },
   },
 })`;
 
@@ -81,13 +81,15 @@ test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并�
             iid: mrIid, projectId: 7, state: "opened",
             sha: mrIid === 12 ? "abc1234" : "def5678",
             draft: false, workInProgress: false, hasConflicts: false,
-            sourceBranch: "feat/x", targetBranch: "main", webUrl: "https://gl/mr/" + mrIid,
+            sourceBranch: mrIid === 12 ? "feat/gate-1" : "feat/gate-2", targetBranch: "main", webUrl: "https://gl/mr/" + mrIid,
+            detailedMergeStatus: "mergeable",
             headPipeline: mrIid === 12 ? null : { status: "running" },
           },
         };
       };
       const before = await reconcileAutoMergeReview({
         terminals: [], now: 1100, autoMergeEnabled: true, autoMergeDelaySec: 300,
+        syncMergeTargetFn: async () => { throw new Error("等待时不应合入目标分支"); },
         autoReviewPollIntervalSec: 0, autoMergeCiGraceSec: 15,
         getMergeRequestReviewStateFn: getMr,
         getMergeRequestHumanActivityFn: ${NO_HUMAN},
@@ -95,6 +97,7 @@ test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并�
       const waitingState = readLoopState(bindingArtifactDir(id1))?.auto_review;
       const launched = await reconcileAutoMergeReview({
         terminals: [], now: 1305, autoMergeEnabled: true, autoMergeDelaySec: 300,
+        syncMergeTargetFn: async () => ({ status: "ready" }),
         autoReviewPollIntervalSec: 0, autoMergeCiGraceSec: 15,
         getMergeRequestReviewStateFn: getMr,
         getMergeRequestHumanActivityFn: ${NO_HUMAN},
@@ -150,7 +153,7 @@ test("reconcileAutoMergeReview：延时期间人类评论立即让位；运行�
       const human = await reconcileAutoMergeReview({
         terminals: [], now: 1100, autoMergeEnabled: true, autoMergeDelaySec: 300,
         autoReviewPollIntervalSec: 0,
-        getMergeRequestReviewStateFn: ${OPEN_MR("abc1234")},
+        getMergeRequestReviewStateFn: ${OPEN_MR("abc1234", "human-1")},
         getMergeRequestHumanActivityFn: async () => ({
           ok: true, hasHumanNote: true, hasUnresolvedDiscussion: false,
           humanNotes: [{ author: "alice", body: "我来处理", createdAt: 1050 }], unresolvedDiscussionCount: 0,
@@ -172,7 +175,7 @@ test("reconcileAutoMergeReview：延时期间人类评论立即让位；运行�
           ok: true,
           mr: {
             iid: 13, projectId: 7, state: "merged", sha: "def5678", draft: false, workInProgress: false,
-            hasConflicts: false, sourceBranch: "feat/x", targetBranch: "main", webUrl: "https://gl/mr/13",
+            hasConflicts: false, sourceBranch: "feat/human-2", targetBranch: "main", webUrl: "https://gl/mr/13",
             headPipeline: { status: "success" },
           },
         }),
@@ -258,7 +261,7 @@ test("reconcileAutoMergeReview：打回注入返修队列且不重复；超限/�
         now: 2000, autoMergeEnabled: true, autoMergeDelaySec: 0,
         autoMergeMaxRounds: 2, autoMergeReviewTimeoutSec: 900,
         autoReviewPollIntervalSec: 0, notifyDeps,
-        getMergeRequestReviewStateFn: ${OPEN_MR("abc1234")},
+        getMergeRequestReviewStateFn: ${OPEN_MR("abc1234", "fix-1")},
         getMergeRequestHumanActivityFn: ${NO_HUMAN},
       };
       const first = await reconcileAutoMergeReview(opts);
@@ -320,12 +323,14 @@ test("reconcileAutoMergeReview：全局并发与同仓库串行只拉起一个�
       const progressed = await reconcileAutoMergeReview({
         terminals: [], now: 2000, autoMergeEnabled: true, autoMergeDelaySec: 0,
         maxMergeReviewConcurrent: 2,
+        syncMergeTargetFn: async () => ({ status: "ready" }),
         getMergeRequestReviewStateFn: async ({ mrIid }) => ({
           ok: true,
           mr: {
             iid: mrIid, projectId: 7, state: "opened", sha: mrIid === 12 ? "abc1234" : "def5678",
             draft: false, workInProgress: false, hasConflicts: false,
-            sourceBranch: "feat/x", targetBranch: "main", webUrl: "",
+            sourceBranch: mrIid === 12 ? "feat/serial-1" : "feat/serial-2", targetBranch: "main", webUrl: "",
+            detailedMergeStatus: "mergeable",
             headPipeline: { status: "success" },
           },
         }),

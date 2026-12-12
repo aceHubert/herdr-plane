@@ -188,6 +188,8 @@ export type ReviewLoopState = {
   last_passed_sha?: string;
   last_passed_report_path?: string;
   idle_window?: IdleWindowState | null;
+  /** 会话可能提前释放，工作树回收成功后单独记账。 */
+  worktree_recycled_at?: number;
   mr_fix?: MrFixBatchState | null;
   auto_review?: AutoReviewState | null;
   batch_history?: BatchSummaryEntry[];

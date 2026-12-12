@@ -21,7 +21,7 @@ import { Database } from "bun:sqlite";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
-import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts } from "../src/cleanup";
+import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts, hasUnclaimedWorkspace } from "../src/cleanup";
 import { ARTIFACTS_ROOT, HC } from "../src/config";
 import { createTables } from "../src/db";
 import { hcLsAll } from "../src/hc";
@@ -33,6 +33,7 @@ import {
   getMergeRequestHumanActivity,
   getMergeRequestReviewState,
   mergeMergeRequest,
+  mergeReadiness,
   resolveGitlabProjectId,
 } from "../src/gitlab";
 import {
@@ -339,6 +340,7 @@ async function cmdReview(args: string[]): Promise<void> {
 }
 
 function cleanupResources(row: any, clearArtifactsState = false): void {
+  if (hasUnclaimedWorkspace(row)) return;
   const dir = bindingArtifactDir(row.id, ARTIFACTS_ROOT);
   const rmRes = cleanupBindingTerminals(row, hcLsAll());
   if (!rmRes.ok) {
@@ -394,6 +396,15 @@ type MrPreflight =
     }
   | { ok: false; result: MrCommandResult };
 
+/** CLI 立即停止当前审核。守护进程按该裁决回收终端、标记绑定并发送一次人工介入通知。 */
+function stopMerge(dir: string, sha: string, reason: string, summary: string, extra: Record<string, unknown> = {}): MrCommandResult {
+  const review = readLoopState(dir)?.auto_review;
+  if (review?.status === "running" && review.head_sha === sha) {
+    recordAutoReviewVerdict(dir, { sha, verdict: "needs_human", summary });
+  }
+  return { exitCode: 1, payload: { ok: false, needsHuman: true, reason, error: summary, ...extra } };
+}
+
 /** 所有 mr 写命令共用：DB 状态、待处理评论、GitLab 实时状态/SHA、人类评论与未解决讨论。 */
 async function preflightMrWrite(db: Database, bindingId: number, sha: string, sub: string): Promise<MrPreflight> {
   const row = getBinding(db, bindingId);
@@ -445,37 +456,6 @@ async function preflightMrWrite(db: Database, bindingId: number, sha: string, su
       },
     };
   }
-  if (sub === "merge") {
-    if (live.mr.draft || live.mr.workInProgress) {
-      return {
-        ok: false,
-        result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "mr_draft" } },
-      };
-    }
-    if (live.mr.hasConflicts) {
-      return {
-        ok: false,
-        result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "mr_conflict" } },
-      };
-    }
-    if (live.mr.headPipeline) {
-      const ciGate = evaluateMergeReviewCiGate(live.mr);
-      if (ciGate === "wait" || ciGate === "fail") {
-        return {
-          ok: false,
-          result: {
-            exitCode: 0,
-            payload: {
-              ok: false,
-              skipped: true,
-              reason: "ci_not_success",
-              ciStatus: live.mr.headPipeline.status,
-            },
-          },
-        };
-      }
-    }
-  }
   if (!sha.trim() || live.mr.sha.trim() !== sha.trim()) {
     return {
       ok: false,
@@ -493,6 +473,65 @@ async function preflightMrWrite(db: Database, bindingId: number, sha: string, su
   }
 
   const state = readLoopState(dir);
+  if (state?.auto_review?.status === "needs_human") {
+    return {
+      ok: false,
+      result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "auto_review_needs_human", needsHuman: true } },
+    };
+  }
+  if (sub === "merge") {
+    if (live.mr.draft || live.mr.workInProgress) {
+      return {
+        ok: false,
+        result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "mr_draft" } },
+      };
+    }
+    const readiness = mergeReadiness(live.mr);
+    if (readiness === "conflict") {
+      return {
+        ok: false,
+        result: stopMerge(dir, sha.trim(), "mr_conflict", "合并前复核发现 MR 冲突，需人工介入"),
+      };
+    }
+    if (readiness === "wait") {
+      return {
+        ok: false,
+        result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "merge_status_pending" } },
+      };
+    }
+    if (live.mr.headPipeline) {
+      const ciGate = evaluateMergeReviewCiGate(live.mr);
+      if (ciGate === "fail") {
+        const ciStatus = live.mr.headPipeline.status;
+        return {
+          ok: false,
+          result: stopMerge(dir, sha.trim(), "ci_not_success", `合并前 CI 未通过（${ciStatus}），需人工介入`, { ciStatus }),
+        };
+      }
+      if (ciGate === "wait") {
+        return {
+          ok: false,
+          result: {
+            exitCode: 0,
+            payload: {
+              ok: false,
+              skipped: true,
+              reason: "ci_not_success",
+              ciStatus: live.mr.headPipeline.status,
+            },
+          },
+        };
+      }
+    }
+    if (readiness === "blocked") {
+      const status = live.mr.detailedMergeStatus || live.mr.mergeStatus;
+      return {
+        ok: false,
+        result: stopMerge(dir, sha.trim(), "mr_blocked", `GitLab 阻止合并（${status}），需人工介入`),
+      };
+    }
+  }
+
   const since = state?.auto_review?.ready_at ?? 0;
   const human = await getMergeRequestHumanActivity({ projectId, mrIid, since });
   if (!human.ok) {
@@ -729,26 +768,12 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
         sha: pre.sha,
       });
       if (!merged.ok) {
-        const failureSummary = `合并 MR 失败: ${merged.error}`;
-        const feedback = `GitLab Merge API 失败 (HTTP ${merged.status}): ${merged.error}`;
-        try {
-          recordAutoReviewVerdict(pre.dir, {
-            sha: pre.sha,
-            verdict: "needs_human",
-            summary: failureSummary,
-            feedback,
-            reviewerTerminalId: reviewerId,
-          });
-        } catch { /* 状态写入失败不掩盖原始合并错误 */ }
-        return {
-          exitCode: 1,
-          payload: {
-            ok: false,
-            error: failureSummary,
-            status: merged.status,
-            needsHuman: true,
-          },
-        };
+        return stopMerge(pre.dir, pre.sha, "merge_failed",
+          `GitLab 合并 MR 失败（HTTP ${merged.status}）：${merged.error}`, { status: merged.status });
+      }
+      if (!merged.merged) {
+        return stopMerge(pre.dir, pre.sha, "merge_unconfirmed",
+          `GitLab 未确认 MR 合并（状态 ${merged.state || "未知"}），请人工核实`);
       }
 
       const body = mergeReviewBody(summary);
@@ -889,6 +914,18 @@ function cmdLs(): void {
   }
 }
 
+function formatVerdictBadge(verdict: string): string {
+  switch (verdict.toLowerCase()) {
+    case "pass": return "✅ 通过";
+    case "fail": return "❌ 未通过";
+    case "merged": return "✅ 已合并";
+    case "changes_requested": return "🔁 打回返修";
+    case "needs_human": return "⚠️ 需人工";
+    case "aborted": return "⏹️ 已中止";
+    default: return verdict;
+  }
+}
+
 function cmdReports(bindingId: number): void {
   const db = openDb();
   const row = getBinding(db, bindingId);
@@ -914,22 +951,25 @@ function cmdReports(bindingId: number): void {
         + `attempt=${mf.attempt || 0} base=${mf.baseline_sha || "-"} sha=${mf.commit_sha || "-"}`,
       );
     }
+    if (st.delivery) {
+      console.log(`交付结论: ${formatVerdictBadge(st.delivery.verdict)} (R${st.delivery.round}, sha=${st.delivery.sha || "-"})`);
+    }
     if (st.auto_review) {
       const ar = st.auto_review;
       console.log(
-        `独立审核: status=${ar.status} round=${ar.round} ready_at=${new Date(ar.ready_at * 1000).toISOString()} `
+        `独立审核: status=${formatVerdictBadge(ar.status)} round=${ar.round} ready_at=${new Date(ar.ready_at * 1000).toISOString()} `
         + `sha=${ar.head_sha || "-"} reviewer=${ar.reviewer_terminal_id || "-"} reviewed=${ar.reviewed_shas.join(",") || "-"}`,
       );
       if (ar.feedback) console.log(`独立审核意见: ${ar.feedback}`);
       if (ar.history.length) {
         console.log(`独立审核历史 (${ar.history.length}):`);
         for (const h of ar.history) {
-          console.log(`- R${h.round} ${h.verdict} sha=${h.sha || "-"} reviewer=${h.reviewer_terminal_id || "-"} ${h.summary}`);
+          console.log(`- R${h.round} ${formatVerdictBadge(h.verdict)} sha=${h.sha || "-"} reviewer=${h.reviewer_terminal_id || "-"} ${h.summary}`);
         }
       }
     }
     if (st.last_passed_sha) {
-      console.log(`最近有效 PASS: ${st.last_passed_sha} (${st.last_passed_report_path || "-"})`);
+      console.log(`最近有效 ✅ 通过: ${st.last_passed_sha} (${st.last_passed_report_path || "-"})`);
     }
   } else {
     console.log("协议状态: （无 state.json，可能为历史工单）");
@@ -990,7 +1030,8 @@ function cmdRetry(bindingId: number): void {
   db.query("UPDATE review_notes SET handled = 1 WHERE binding_id = ?").run(bindingId);
   // 重跑视为新一轮：清除该绑定的通知去重记录，再次交付或失败时重新提醒。旧库可能尚无此表。
   try { db.query("DELETE FROM notifications WHERE binding_id = ?").run(bindingId); } catch { /* 表不存在 */ }
-  console.log(`[retry] 绑定 ${bindingId}（${row.ident}）已归档并清理旧现场，重新入队。`);
+  const cleanup = hasUnclaimedWorkspace(row) ? "已跳过未接管的工作区" : "已归档并清理旧现场";
+  console.log(`[retry] 绑定 ${bindingId}（${row.ident}）${cleanup}，重新入队。`);
 }
 
 function cmdClean(bindingId: number): void {
@@ -1000,7 +1041,8 @@ function cmdClean(bindingId: number): void {
   cleanupResources(row, false);
   db.query("UPDATE work_bindings SET status = 'closed' WHERE id = ?").run(bindingId);
   db.query("UPDATE review_notes SET handled = 1 WHERE binding_id = ?").run(bindingId);
-  console.log(`[clean] 绑定 ${bindingId}（${row.ident}）已归档日志并清理 worktree/会话树，标为 closed。`);
+  const cleanup = hasUnclaimedWorkspace(row) ? "已跳过未接管的工作区" : "已归档日志并清理 worktree/会话树";
+  console.log(`[clean] 绑定 ${bindingId}（${row.ident}）${cleanup}，标为 closed。`);
 }
 
 async function cmdSync(): Promise<void> {

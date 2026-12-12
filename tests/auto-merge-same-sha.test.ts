@@ -46,11 +46,13 @@ exit 0
       const progressed = await reconcileAutoMergeReview({
         terminals: [], now: 2100, autoMergeEnabled: true, autoMergeDelaySec: 0,
         autoMergeMaxRounds: 2,
+        syncMergeTargetFn: async () => ({ status: "ready" }),
         getMergeRequestReviewStateFn: async () => ({
           ok: true,
           mr: {
             iid: 12, projectId: 7, state: "opened", sha: "abc1234", draft: false,
             workInProgress: false, hasConflicts: false, sourceBranch: "feat/same-1",
+            detailedMergeStatus: "mergeable",
             targetBranch: "main", webUrl: "https://gl/mr/12", headPipeline: { status: "success" },
           },
         }),

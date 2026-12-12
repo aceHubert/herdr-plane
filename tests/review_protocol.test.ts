@@ -506,6 +506,57 @@ test("validateWorktreeCommit、prepareDelivery、recordDeliveredMr 与 evaluateB
   });
 });
 
+test("MR 已合入目标分支后，返修按新 SHA 验收和推送，首次交付仍限制为单提交", () => {
+  withTempDir("herdr-merged-review-", root => {
+    const { origin, wt } = setupTempGitPair(root);
+    const dir = path.join(root, "artifacts");
+    initState(dir, { worktreePath: wt });
+    const branch = "feat/demo-1";
+    gitSync(["commit", "--allow-empty", "-m", "工单初次提交"], wt);
+    const initial = gitSync(["rev-parse", "HEAD"], wt);
+    assert.ok(rp.prepareDelivery(dir, {
+      sha: initial, verdict: "pass", needsHuman: false, round: 1, reportPath: "/first.md",
+    }).ok);
+    gitSync(["push", "origin", branch], wt);
+    rp.recordDeliveredMr(dir, { mrIid: 55, mrUrl: "https://gl/mr/55" });
+
+    // 目标分支连续推进两次，工单分支各做一次普通合并。
+    const target = path.join(root, "target");
+    gitSync(["clone", origin, target], root);
+    for (const version of ["1", "2"]) {
+      fs.writeFileSync(path.join(target, "README.md"), version);
+      gitSync(["commit", "-am", "更新目标分支"], target);
+      gitSync(["push", "origin", "main"], target);
+      gitSync(["fetch", "origin", "main"], wt);
+      gitSync(["merge", "--no-ff", "--no-edit", "origin/main"], wt);
+    }
+    gitSync(["push", "origin", branch], wt);
+    const merged = gitSync(["rev-parse", "HEAD"], wt);
+    assert.equal(rp.validateWorktreeCommit(wt, "main").ok, false);
+    const batchId = "after-merge";
+    rp.startMrFixBatch(dir, { batchId, noteIds: [1], mode: "reuse", workerTerminalId: "t1" });
+    assert.equal(rp.evaluateBatchReviewScope(dir, { batchId }).mode, "incremental");
+
+    // 保留已推送的合并提交，amend 只作用于本批尚未推送的修复。
+    gitSync(["commit", "--allow-empty", "-m", "本批返修"], wt);
+    fs.writeFileSync(path.join(wt, "fix.txt"), "修复\n");
+    gitSync(["add", "fix.txt"], wt);
+    gitSync(["commit", "--amend", "--no-edit"], wt);
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
+    rp.recordReviewRequest(dir, { batchId, round: 1, attempt: 1, sha, reviewerId: "t2" });
+    rp.writeReportAtomic(rp.defaultReportPath(dir, 1, 1, batchId), {
+      bindingId: 101, batchId, workItem: "demo-1", round: 1, attempt: 1,
+      commit: sha, reviewer: "t2", verdict: "PASS", summary: "返修通过", issues: "",
+    });
+    assert.equal(rp.verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" }).status, "accepted");
+    assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: merged }).ok, false);
+    gitSync(["push", "origin", branch], wt);
+    assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: sha }).ok, true);
+    assert.equal(gitSync(["rev-parse", branch], origin), sha);
+    assert.equal(rp.readLoopState(dir)?.last_passed_sha, sha);
+  });
+});
+
 test("inspectRecovery：覆盖无状态、已交付、待发布、报告已落盘、修复续跑与批次恢复", () => {
   withTempDir("herdr-rec-", (root) => {
     const dir = path.join(root, "artifacts");
