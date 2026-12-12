@@ -148,7 +148,7 @@ export class Panel {
 
   // ---- 定时 -----------------------------------------------------------------
 
-  /** 每秒一跳：刷新时长、「更新于 N 秒前」这些随时间变化的文字（网页里是每秒一次的 updateTimes），并看着推送连接。 */
+  /** 每秒刷新运行时长和更新时间，并检查推送连接。 */
   private startTimer(cx: Context): void {
     this.stopTimer();
     this.hidden = false;
@@ -406,10 +406,10 @@ export class Panel {
       pools.push(pool("App 池", snap.pools.app), pool("普通池", snap.pools.general));
       if (snap.autoMergeEnabled) pools.push(pool("审核池", snap.pools.mergeReview));
     }
-    const updated = this.lastMsgMs ? `更新于 ${Math.floor((Date.now() - this.lastMsgMs) / 1000)} 秒前` : "";
+    const updated = this.lastMsgMs ? `${Math.max(0, Math.floor((Date.now() - this.lastMsgMs) / 1000))}秒前更新` : "—";
     // 网页里：实时是绿色，连接中是黄色，离线是红色
     const connColor = this.conn === "live" ? C.merged : this.conn === "offline" ? C.failed : C.mr;
-    // 以浮层形式打开时（命令面板/快捷键）窗口没有标题栏，补上左上角标题和右上角关闭按钮
+    // 左侧显示浮窗标题，右侧信息从更新时间开始。
     const overlay = typeof this.props.overlay === "string" ? this.props.overlay : "";
     return h_flex().flex_none().h(40).px(18).gap(12).items_center().border_b(1).border_color(C.border)
       .when(Boolean(overlay), (e) => e.child(
@@ -418,8 +418,8 @@ export class Panel {
           .child(text("plane-herdr 控制台", { size: 14, weight: 600 })),
       ))
       .child(div().flex_1())
+      .child(cellText(updated, { mono: true, color: C.muted }).w(96).flex_none().text_right())
       .child(h_flex().gap(10).flex_wrap().justify_end().children(pools))
-      .when(Boolean(updated), (e) => e.child(text(updated, { color: C.muted })))
       .child(h_flex().gap(6).flex_none().items_center()
         .child(dot(connColor, 8))
         .child(text(CONN_TEXT[this.conn], { color: C.muted })))
@@ -548,10 +548,10 @@ export class Panel {
         : text("—", { color: C.muted }),
       timing
         ? v_flex().gap(3).w_full()
-          .child(text(formatDuration(elapsed), { mono: true }))
+          .child(cellText(formatDuration(elapsed), { mono: true }).w_full())
           .child(h_flex().w_full().h(3).rounded(2).overflow_hidden().bg(C.border)
             .child(div().h_full().rounded(2).w(`${Math.round(percent * 10) / 10}%`).bg(percent > 80 ? C.timeout : C.working)))
-        : text(formatRelative(r.created_at ?? 0, nowS), { color: C.muted }),
+        : cellText(formatRelative(r.created_at ?? 0, nowS), { color: C.muted, mono: true }).w_full(),
       hasArtifacts
         ? button(`ph-reports-${r.id}`, "报告/材料", () => this.openReports(r))
         : text("", { color: C.muted }),
@@ -576,7 +576,6 @@ export class Panel {
     const iw = ls?.idle_window;
     const idle = r.status === "mr_open" && iw != null && !iw.recycled_at && r.session_tree?.state === "live";
     const left = iw ? Math.max(0, Math.floor(iw.deadline_at - nowS)) : 0;
-    const idleTag = idle ? (left > 0 ? `空闲保留 ${formatDuration(left)}` : "空闲窗口已到期（待回收）") : "";
     const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
       ? `worktree: ${r.worktree_path}`
       : "";
@@ -591,7 +590,10 @@ export class Panel {
       const upper = v_flex().gap(4)
         .children(mainTree)
         .when(Boolean(phaseTag), (e) => e.child(muted(phaseTag)))
-        .when(Boolean(idleTag), (e) => e.child(muted(idleTag)))
+        .when(idle, (e) => e.child(left > 0
+          ? h_flex().gap(4).items_center().child(muted("空闲保留"))
+            .child(cellText(formatDuration(left), { mono: true, color: C.muted }).w(80).flex_none().text_right())
+          : muted("空闲窗口已到期（待回收）")))
         .when(Boolean(wtTip), (e) => e.child(text(wtTip, { size: 11, color: C.muted, mono: true })));
       return v_flex().w_full().gap(4)
         .child(upper)
@@ -681,7 +683,7 @@ export class Panel {
       .child(button("ph-next", "下一页", (cx) => this.setPage(snap.page + 1, cx), { mini: true, disabled: snap.page >= totalPages }));
   }
 
-  /** 页脚，与网页的 renderFooter 相同。 */
+  /** 静态信息靠左，计时组靠右。空间不足时计时组换行后仍靠右。 */
   private footer(): NativeElement {
     const snap = this.snapshot;
     if (!snap) return text("", { color: C.muted });
@@ -690,14 +692,25 @@ export class Panel {
     const maxMin = Math.round((snap.maxWorkingSec || snap.maxRunSec || 0) / 60);
     const muted = (value: string): NativeElement => text(value, { size: 12, color: C.muted });
     const strong = (value: string): NativeElement => text(value, { size: 12, weight: 500 });
-    return h_flex().flex_none().mt(12).flex_wrap().items_center()
-      .child(muted("守护进程已运行 ")).child(strong(formatDuration((nowMs - snap.bootAt) / 1000)))
-      .child(muted(" · hc 会话快照 ")).child(strong(hcAgo === null ? "—" : String(hcAgo))).child(muted(" 秒前"))
-      .child(muted(" · 调度轮询 ")).child(strong(`${snap.pollIntervalSec}s`))
+    const summary = h_flex().min_w(0).flex_wrap().items_center()
+      .child(muted("调度轮询 ")).child(strong(`${snap.pollIntervalSec}s`))
       .child(muted(" · 单工单执行上限 ")).child(strong(`${maxMin} 分钟`)).child(muted("（停摆不计）"))
       .child(muted(" · 本页 ")).child(strong(String(snap.bindings.length)))
       .child(muted(" · 共 ")).child(strong(String(snap.total)))
       .child(muted(" 条 · workspaces: "))
       .child(strong(snap.workspaces.length ? snap.workspaces.join(", ") : "—"));
+    const timers = h_flex().flex_grow(1).flex_wrap().justify_end().items_center()
+      .child(h_flex().flex_none().gap(4).items_center()
+        .child(muted("守护进程已运行"))
+        .child(cellText(formatDuration((nowMs - snap.bootAt) / 1000), { size: 12, mono: true, weight: 500 })
+          .w(80).flex_none().text_right()))
+      .child(h_flex().flex_none().gap(4).items_center()
+        .child(muted(" · hc 会话快照"))
+        .child(cellText(hcAgo === null ? "—" : String(hcAgo), { size: 12, mono: true, weight: 500 })
+          .w(32).flex_none().text_right())
+        .child(muted(hcAgo === null ? "" : "秒前").w(24).flex_none()));
+    return h_flex().w_full().flex_none().mt(12).gap(12).flex_wrap().items_center()
+      .child(summary)
+      .child(timers);
   }
 }
