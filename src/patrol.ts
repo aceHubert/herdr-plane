@@ -4,6 +4,7 @@
  * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc-/mrv- 的非受保护孤儿终端，按 address hc rm。
  *    （活跃绑定以及 failed/timeout 且 needs_human=1 的排障终端受保护不被自动删记录。） */
 import fs from "node:fs";
+import { completeMrFix } from "./auto-review-resume";
 import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, recycleBindingWorktree, saveBindingResumeSnapshot } from "./cleanup";
 import {
   HC,
@@ -66,13 +67,8 @@ export async function reapTimeoutBindings(
       const state = readLoopState(dir);
       if (state?.mr_fix?.status === "completed") {
         archiveBindingSessionLogs(r, terminals);
-        dbRun("UPDATE work_bindings SET status = 'mr_open', fail_reason = '' WHERE id = ?", r.id);
-        const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
-        ensureAutoReviewReady(dir, {
-          sha: state.mr_fix.commit_sha || state.delivery?.sha || "",
-          now,
-          reset: true,
-        });
+        const fresh = completeMrFix(r, state, now);
+        if (!fresh) continue;
         const tree = terminals ? buildSessionTree(terminals, r.hc_session, state.worker_terminal_id) : null;
         if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
           saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now, terminals });

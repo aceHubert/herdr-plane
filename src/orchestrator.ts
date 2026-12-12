@@ -27,7 +27,8 @@ import {
   STALL_RELEASE_SEC,
   WORKER_IDLE_TIMEOUT_SECONDS,
 } from "./config";
-import { dbAll, dbGet, dbRun } from "./db";
+import { dbAll, dbGet, dbRun, queueDb } from "./db";
+import { completeMrFix, resumeAutoReview } from "./auto-review-resume";
 import {
   archiveBindingSessionLogs,
   cleanupAutoReviewTerminals,
@@ -39,6 +40,7 @@ import {
 import { unfinishedUpstream } from "./dependencies";
 import {
   detectTrunk,
+  RESUME_COMMENT,
   evaluateMergeReviewCiGate,
   findDeliveredMr,
   getMergeRequestHumanActivity,
@@ -581,13 +583,8 @@ export async function reconcileWorkingBindings(arg?: HcTerminal[] | null | Recon
     // 2a. mr_open 之后的人工 MR 评论返修（已有 mr_iid）
     if (r.mr_iid) {
       if (state?.mr_fix?.status === "completed") {
-        dbRun("UPDATE work_bindings SET status = 'mr_open', fail_reason = '' WHERE id = ?", r.id);
-        const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
-        ensureAutoReviewReady(dir, {
-          sha: state.mr_fix.commit_sha || state.delivery?.sha || "",
-          now,
-          reset: true,
-        });
+        const fresh = completeMrFix(r, state, now, opts.autoMergeEnabled);
+        if (!fresh) continue;
         if (live && tree) {
           enterIdleOrRecycle(fresh, terminals, tree.address, idleTimeoutSec, now, "immediate_recycle");
         } else {
@@ -831,7 +828,19 @@ export async function reconcileAndDispatchMrOpen(arg?: HcTerminal[] | null | Rec
       reviewTimeoutSec: MAX_REVIEW_SECONDS,
     });
     const tree = buildSessionTree(terminals, r.hc_session, state.worker_terminal_id);
-    const notes = dbAll("SELECT * FROM review_notes WHERE binding_id = ? AND handled = 0 ORDER BY id ASC", r.id);
+    const pending = dbAll("SELECT * FROM review_notes WHERE binding_id = ? AND handled = 0 ORDER BY id ASC", r.id);
+    const commands = pending.filter(n => n.note === RESUME_COMMENT);
+    const notes = pending.filter(n => n.note !== RESUME_COMMENT);
+    if (commands.length) {
+      const commentAt = Math.max(...commands.map(n => n.created_at));
+      const result = await resumeAutoReview(queueDb(), r.id, { ...opts, commentAt });
+      for (const cmd of commands) dbRun("UPDATE review_notes SET handled = 1 WHERE id = ?", cmd.id);
+      const message = !result.ok ? result.error : "action" in result ? result.action : result.reason;
+      log(`[auto-review-resume] binding=${r.id} ${message}`);
+      progressed = true;
+      // 网络检查后重新读取绑定和评论，避免将指令发给开发 Agent。
+      continue;
+    }
     const notesReady = notes.length > 0 && (now - Math.max(...notes.map(n => n.created_at)) >= REVIEW_DEBOUNCE_SEC);
     const poolAvailable = r.is_app !== null && (r.is_app ? appUsed < MAX_APP_CONCURRENT : genUsed < MAX_GENERAL_CONCURRENT);
 
@@ -1082,7 +1091,7 @@ function escalateAutoReview(params: {
   cleanupAutoReviewTerminals(row, terminals);
   const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", row.id);
   notifyBinding(fresh, "auto_merge_needs_human", {
-    key: `${ar?.round ?? 0}:${reason}`,
+    key: `${ar?.resumed_at ? ar.resumed_at + ":" : ""}${ar?.round ?? 0}:${reason}`,
     autoReviewRound: ar?.round ?? 0,
     autoReviewReason: summary,
     autoReviewSha: sha,
@@ -1398,7 +1407,10 @@ export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | Recon
   }
 
   let progressed = false;
-  for (const row of rows) {
+  for (const snapshot of rows) {
+    // 等待前一条 MR 的 GitLab 请求时，CLI 可能已恢复本条审核。
+    const row = dbGet("SELECT * FROM work_bindings WHERE id = ?", snapshot.id);
+    if (!row) continue;
     const dir = bindingArtifactDir(row.id);
 
     if (!enabled) {
@@ -1462,8 +1474,11 @@ export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | Recon
     }
     if (Number(row.needs_human ?? 0) !== 0) {
       if (ar?.status === "waiting") {
-        markAutoReviewAborted(dir, { reason: "binding_needs_human", now });
-        progressed = true;
+        queueDb().transaction(() => {
+          if (!dbGet("SELECT 1 FROM work_bindings WHERE id = ? AND needs_human = 1 AND status = 'mr_open'", row.id)) return;
+          markAutoReviewAborted(dir, { reason: "binding_needs_human", now });
+          progressed = true;
+        }).immediate();
       }
       continue;
     }
@@ -1501,7 +1516,8 @@ export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | Recon
       const current = dbGet("SELECT status, needs_human, mr_iid FROM work_bindings WHERE id = ?", row.id);
       const review = readLoopState(dir)?.auto_review;
       return current?.status === "mr_open" && !current.needs_human && current.mr_iid === row.mr_iid
-        && review?.status === "waiting" && review.head_sha === head && pendingReviewNoteCount(row.id) === 0;
+        && review?.status === "waiting" && review.head_sha === head && review.ready_at === since
+        && pendingReviewNoteCount(row.id) === 0;
     };
     const stop = (reason: string, summary: string) => {
       if (!stillWaiting()) return;
@@ -1610,6 +1626,11 @@ export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | Recon
     const reviewName = makeMergeReviewName(row.ident, row.id);
     const existing = buildSubtreeById(terminals, reviewName);
     if (existing?.state === "live") {
+      // 人工恢复后，同名旧终端没有收到本次审核任务，不能把它认作新审核员。
+      if (ar.resumed_at != null) {
+        cleanupAutoReviewTerminals(row, terminals);
+        continue;
+      }
       recordAutoReviewDispatch(dir, {
         sha: mr.sha,
         round: ar.round + 1,
@@ -1623,7 +1644,8 @@ export async function reconcileAutoMergeReview(arg?: HcTerminal[] | null | Recon
     }
 
     const round = ar.round + 1;
-    const commentFile = `${dir}/merge-review-r${round}.md`;
+    const cycle = ar.resumed_at == null ? "" : `-${ar.resumed_at}`;
+    const commentFile = `${dir}/merge-review${cycle}-r${round}.md`;
     const prompt =
       `你是完全零信任的独立合并审核 Agent（合并者视角），不得读取或复用 review-worker 的报告、会话或结论。\n`
       + `Work Item: ${row.ident} (Binding ID: ${row.id})\n`

@@ -2,7 +2,7 @@
 
 Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）里拉起开发 Agent
 开发 → 提交 GitLab MR → MR 合并后自动清理 worktree 并关闭 Plane 单；
-MR 收到 `@plane` 评论时自动唤醒原 worktree 继续修改。
+在 MR 评论中用 `@plane` 提出修改意见，可唤醒原 worktree 返修。人工处理完成后，单独评论 `@plane resume` 可恢复独立审核。
 
 **运行时为 Bun**（本机 1.4.5，经 nvm 的 npm 安装）：Webhook 服务用 `Bun.serve` 原生路由，
 队列用 `bun:sqlite`，零 npm 依赖、零 node_modules。
@@ -41,7 +41,7 @@ stateDiagram-v2
     queued --> running : 并发池有空位、上游已完结且工单 worktree 校验通过
     queued --> failed : 主分支探测或 worktree 准备失败
     running --> mr_open : MR open（Plane-Binding 绑定）
-    mr_open --> running : Note Hook @plane 评论<br/>（15s 聚合，原 worktree 唤醒重改）
+    mr_open --> running : Note Hook @plane 修改意见<br/>（15s 聚合，原 worktree 唤醒重改）
     running --> mr_open : 唤醒后推送完成
 
     mr_open --> merged : MR merge
@@ -118,7 +118,9 @@ flowchart TD
     SW -->|"否"| MAN["保持现状：等待人工处理"]
     SW -->|"是"| WAIT["统一延时窗口（默认 5 分钟）<br/>与 GitLab CI 并行计时"]
 
-    WAIT -->|"期间人工 @plane 评论"| FIX_H["立即走原返修流程<br/>（本轮延时作废）"]
+    WAIT -->|"期间收到 @plane 修改意见"| FIX_H["原工作树返修并重新验收"]
+    FIX_H -->|"验收通过并完成返修"| O
+    FIX_H -->|"返修失败，需人工处理"| NH
     WAIT -->|"期间人工 Merge / Close"| END_H["立即收口：清理终端与 worktree<br/>（合并后自动关 Plane 单）"]
 
     WAIT -->|"满延时且无待处理评论"| GATE{"拉起前 GitLab 门禁<br/>非 Draft / 无冲突 / 无人类新发言<br/>CI 成功（或无 CI 过宽限）"}
@@ -146,6 +148,12 @@ flowchart TD
     CHK -->|"已达上限"| NH
 
     DEC -->|"高风险 / 超时 / 异常"| NH
+    NH -->|"@plane 提出修改意见"| FIX_H
+    MAN -->|"@plane 提出修改意见"| FIX_H
+    NH -->|"人工处理后申请恢复"| RESUME["核对开关、原 MR、最新提交和工作树"]
+    MAN -->|"@plane resume 或 CLI 恢复"| RESUME
+    RESUME -->|"检查通过"| WAIT
+    RESUME -->|"条件未满足"| MAN
 
     style O fill:#e1f5ff
     style MRV fill:#ede7f6
@@ -160,6 +168,24 @@ flowchart TD
 - **合并后回收**。确认 MR 已合并后，调度器核对工作树归属并执行 Git 回收。巡检会重试遗留的已合并工作树，即使终端已回收。存在未提交改动、未跟踪文件、工作树锁或目录已被另一工单复用时会保留现场。
 - **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
 - **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create`、`herdr-ctl mr comment` 使用 `GITLAB_TOKEN` 创建 MR 与回复 MR 评论；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
+
+#### 人工介入后恢复独立审核
+
+如果 `review-worker` 达到验收轮次上限仍未通过，开发 Agent 会提交标记为「需人工审查」的 MR。启用 `AUTO_MERGE_ENABLED=1` 后，可以在原 MR 上继续处理。
+
+- **需要 Agent 返修时**，在原 MR 评论 `@plane 请修复登录失败时的空白页，并补充回归测试`。开发 Agent 在原工作树修改和复测。由人工评论触发的返修批次通过有效验收并完成交付后，调度器自动解除人工标记，重新安排独立审核。
+- **人工已处理完问题时**，将修复推到原 MR 源分支，解决相关讨论，再用个人账号新发一条评论，全文只写 `@plane resume`。若已确认无需修改代码，也可以对原提交恢复审核。若 `REVIEW_TRIGGER_KEYWORD=@bot`，则写 `@bot resume`。触发词设为空时仍使用 `@plane resume`。
+- **也可以在负责该 MR 的调度机上恢复**。用 `herdr-ctl ls` 查找本机队列的绑定 ID。以绑定 ID `6` 为例，先用 `herdr-ctl reports 6` 查看报告，再执行 `herdr-ctl mr resume --binding 6`。成功时返回 `"action": "resumed"`。绑定 ID 和 GitLab 的 MR 编号可能不同。
+
+**恢复前的检查**。原 MR 必须仍处于打开状态且已退出草稿，项目和分支与绑定一致。工单工作树须干净，当前提交与 MR 最新 SHA 相同或可以快进到该提交。先处理待办返修意见、未解决的讨论、合并冲突和失败的 CI，等正在执行的返修或审核结束。
+
+评论恢复沿用 MR 的评论权限，不额外校验 GitLab 项目角色。系统评论、GitLab 标记为机器人发送的评论、编辑旧评论和重复投递同一评论 ID 都不会触发新的审核。已进入等待的 MR 重复执行恢复命令时会保留原计时。如果提交指令时任务仍在执行或检查失败，处理完原因后请新发一条恢复评论，或重新执行 CLI 命令。
+
+**恢复成功后**，原 MR、工单分支、工作树、验收结论和审核历史都会保留。解除人工标记后会重开独立审核轮次，从 `waiting` 重新计时（`AUTO_MERGE_DELAY_SEC` 默认 300 秒）。调度器会检查最新 SHA、人工评论和 CI，按需将最新目标分支合入源分支。当前提交通过检查后才会启动 `merge-reviewer`，审核通过后仍须执行合并前复核。
+
+可用 `herdr-ctl reports 6` 核对 `needs_human=0`、独立审核状态和当前 SHA。首次交付的失败报告仍会显示。评论恢复未生效时，在调度机日志中搜索 `[auto-review-resume]` 查看检查结果。
+
+`herdr-ctl retry <id>` 用于清理旧现场、解除 MR 绑定并重新排队。继续处理原 MR 时请使用上述恢复流程。
 
 ## HTTP 路由（Bun.serve 原生 routes）
 
@@ -261,6 +287,7 @@ src/hc.ts            hc（herdr-core）CLI 封装           src/orchestrator.ts 
 src/cleanup.ts       worktree/模拟器回收                src/patrol.ts       兜底巡检（webhook 掉线补漏）
 src/worktree.ts      拉取远程主分支、创建并校验工单 worktree
 src/merge-target.ts  独立审核前合入最新目标分支并推送工单分支
+src/auto-review-resume.ts  人工处理后的审核恢复与返修完成对账
 src/trust.ts         各 Agent CLI 目录信任预置          src/webhooks.ts     Plane/GitLab Webhook 验签与处理
 src/web/             Web 控制台（/ 与 /api/*）
 src/env-file.ts      .env 解析与加载                    src/launchd.ts      LaunchAgent plist 渲染
@@ -443,7 +470,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
    `[enqueue] ws=...` →（本地无仓库时）`[clone]` → `[spawn]`。
 3. 用 `hc ls` 确认 `plane-<repo>-<seq>` 终端在工单 worktree 内启动。用 `git worktree list` 核对该路径和工单分支。另用远程不可达的隔离测试仓库验证派发失败，确认未启动开发终端，主仓目录的文件和当前分支保持原状。
 4. Agent 提交 MR 后，日志出现 MR 绑定记录；`herdr-ctl ls` 可核对（含 WS 列）。
-5. 在 MR 里留一条 `@plane` 评论 → 约 15 秒后日志出现 `[review]` + `[review-spawn]`。
+5. 在测试 MR 评论 `@plane 请补充回归测试`，确认触发原工作树返修。启用自动合并时，验证返修通过后恢复独立审核。对需人工审查的测试 MR，处理完问题后单独评论 `@plane resume` 或运行 `herdr-ctl mr resume --binding <id>`，核对原 MR 绑定、等待状态与待审 SHA。
 6. 合并 MR → 日志出现 `[merged]`；若该单只涉及这一个仓库，紧接 `[plane] ... 已自动关闭 Work Item`。
 7. 关闭（不合并）一条测试 MR → 日志出现 `[closed]`，worktree 被清，Plane 状态不变。
 8. `herdr-ctl ls / log <id> / retry <id> / clean <id>` 走一遍。
@@ -472,7 +499,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `STALL_MAX_SECONDS` | 21600 | 单次停摆多久后按超时收口（秒），需长于额度限制的恢复窗口；`0` 表示不因停摆收口 |
 | `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | MR 交付或返修后的主会话空闲保留时间（秒），`0` 表示立即回收 |
 | `BOOT_GRACE_SEC` | 30 | 启动宽限期，防误判死亡 |
-| `REVIEW_TRIGGER_KEYWORD` | @plane | MR 评论触发词；留空则响应所有非系统评论 |
+| `REVIEW_TRIGGER_KEYWORD` | @plane | MR 返修评论触发词。整条评论为 `<触发词> resume` 时申请恢复独立审核。留空时普通评论都能触发返修，恢复指令仍为 `@plane resume` |
 | `REVIEW_DEBOUNCE_SEC` | 15 | 连续多条评论的聚合窗口 |
 | `TARGET_LABEL` | agent-ready | 触发标签 |
 | `PATROL_INTERVAL_MIN` | 60 | 兜底巡检间隔（分钟），负数关闭，`0` 使用默认值 |

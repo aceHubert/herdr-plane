@@ -157,6 +157,94 @@ test("reapUnrecycledTerminalBindings：补回收已 merged/closed 未标记 recy
   });
 });
 
+test("reapTimeoutBindings：只为人工评论且验收提交一致的返修解除人工标记，自动打回保留原轮次", () => {
+  withTempDir("herdr-patrol-resume-", (root) => {
+    const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
+    const res = runIsolated(`
+      import { initDb, dbRun, dbGet } from "./src/db.ts";
+      import { reapTimeoutBindings } from "./src/patrol.ts";
+      import {
+        bindingArtifactDir, ensureLoopStateForBinding, readLoopState, writeLoopState, startMrFixBatch,
+        recordReviewRequest, defaultReportPath, writeReportAtomic, verifyAndRecordReport, finishMrFixBatch,
+        ensureAutoReviewReady, recordAutoReviewDispatch, recordAutoReviewVerdict,
+      } from "./src/review_protocol.ts";
+      initDb();
+      const setup = (ident, author, needsHuman) => {
+        const id = Number(dbRun(
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, mr_iid, status, needs_human, working_started_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          ident, "p", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", 20, "working", needsHuman, 1000, 1000
+        ).lastInsertRowid);
+        const noteId = Number(dbRun(
+          "INSERT INTO review_notes (binding_id, author, note, created_at, handled) VALUES (?,?,?,?,1)",
+          id, author, author === "alice" ? "@plane 请修复" : "[Agent][Merge-Review] 独立审核打回返修", 990
+        ).lastInsertRowid);
+        const dir = bindingArtifactDir(id);
+        const state = ensureLoopStateForBinding(dir, dbGet("SELECT * FROM work_bindings WHERE id = ?", id));
+        state.delivery = {
+          sha: "bbbbbbb", round: 2, verdict: needsHuman ? "fail" : "pass", needs_human: Boolean(needsHuman),
+          prepared_at: 800, report_path: "initial.md", mr_iid: 20,
+        };
+        writeLoopState(dir, state);
+        ensureAutoReviewReady(dir, { sha: "bbbbbbb", now: 800 });
+        recordAutoReviewDispatch(dir, { sha: "bbbbbbb", reviewerTerminalId: "t9", round: 1, now: 900 });
+        recordAutoReviewVerdict(dir, {
+          sha: "bbbbbbb", verdict: needsHuman ? "needs_human" : "changes_requested", summary: "补测", now: 950,
+        });
+        const batchId = "b-" + ident;
+        startMrFixBatch(dir, { batchId, noteIds: [noteId], mode: "reuse", workerTerminalId: "t1", now: 1000 });
+        recordReviewRequest(dir, { batchId, round: 1, attempt: 1, sha: "aaaaaaa", reviewerId: "t2" });
+        writeReportAtomic(defaultReportPath(dir, 1, 1, batchId), {
+          bindingId: id, batchId, workItem: ident, round: 1, attempt: 1,
+          commit: "aaaaaaa", reviewer: "t2", verdict: "PASS", summary: "ok", issues: "",
+        });
+        verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" });
+        const result = finishMrFixBatch(dir, { batchId, commitSha: "aaaaaaa", now: 1100 });
+        if (!result.ok) throw new Error(result.error);
+        return id;
+      };
+      const human = setup("fix-1", "alice", 1);
+      const mismatched = setup("fix-2", "alice", 1);
+      const bot = setup("fix-3", "merge-reviewer", 1);
+      const automatic = setup("fix-4", "merge-reviewer", 0);
+      const dir = bindingArtifactDir(mismatched);
+      const stale = readLoopState(dir);
+      stale.mr_fix.commit_sha = "ccccccc";
+      writeLoopState(dir, stale);
+      await reapTimeoutBindings([], { now: 1800 });
+      const snapshot = id => {
+        const row = dbGet("SELECT status, needs_human FROM work_bindings WHERE id = ?", id);
+        const state = readLoopState(bindingArtifactDir(id));
+        return { ...row, review: state.auto_review, delivery: state.delivery };
+      };
+      console.log(JSON.stringify([human, mismatched, bot, automatic].map(snapshot)));
+    `, {
+      QUEUE_DB: ":memory:", ARTIFACTS_ROOT: path.join(root, "artifacts"), HC_BIN: mockHc,
+      MAX_WORKING_SECONDS: "600", AUTO_MERGE_ENABLED: "1",
+    });
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const [human, mismatched, bot, automatic] = res.json();
+    assert.equal(human.status, "mr_open");
+    assert.equal(human.needs_human, 0);
+    assert.equal(human.review.status, "waiting");
+    assert.equal(human.review.head_sha, "aaaaaaa");
+    assert.equal(human.review.ready_at, 1800);
+    assert.equal(human.delivery.verdict, "fail");
+    assert.equal(human.review.round, 0);
+    assert.deepEqual(human.review.reviewed_shas, []);
+    assert.equal(human.review.resumed_at, 1800);
+    assert.equal(human.review.history.length, 1);
+    assert.equal(human.review.history[0].verdict, "needs_human");
+    for (const blocked of [mismatched, bot]) {
+      assert.equal(blocked.status, "mr_open");
+      assert.equal(blocked.needs_human, 1);
+    }
+    assert.equal(automatic.needs_human, 0);
+    assert.equal(automatic.review.round, 1);
+    assert.deepEqual(automatic.review.reviewed_shas, ["bbbbbbb"]);
+    assert.equal(automatic.review.status, "waiting");
+  });
+});
+
 test("reapTimeoutBindings：执行时限扣除停摆时长，停摆超限按 stall_timeout 收口", () => {
   withTempDir("herdr-patrol-timeout-", (root) => {
     const callsLog = path.join(root, "hc.log");

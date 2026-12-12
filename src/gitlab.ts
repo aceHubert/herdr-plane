@@ -513,6 +513,9 @@ function isAgentOrSystemNote(note: any): boolean {
   return String(note.body ?? "").trim().startsWith("[Agent]");
 }
 
+/** 只有完整的独立指令才恢复，空触发词也不能把普通的 resume 当作授权。 */
+export const RESUME_COMMENT = `${REVIEW_TRIGGER_KEYWORD.trim() || "@plane"} resume`;
+
 async function fetchGitlabPages(
   path: string,
   token: string,
@@ -585,7 +588,7 @@ export async function getMergeRequestHumanActivity(params: {
   const since = params.since ?? 0;
   const humanNotes: MergeRequestHumanNote[] = [];
   for (const note of notesRes.items) {
-    if (isAgentOrSystemNote(note)) continue;
+    if (isAgentOrSystemNote(note) || String(note.body ?? "").trim() === RESUME_COMMENT) continue;
     const createdAt = Date.parse(String(note?.created_at ?? "")) / 1000;
     if (since > 0 && (!Number.isFinite(createdAt) || createdAt < since)) continue;
     humanNotes.push({
@@ -764,7 +767,9 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
       log(`[gitlab] binding=${targetRow.id} 处于 MR 返修中，${action} 事件仅同步元数据，不切回 mr_open 或清理 reviewer`);
       return;
     }
-    if (targetRow.mr_iid != null && targetRow.status === "mr_open" && action === "update") {
+    // 同一 MR 重投时只同步元数据，避免用首次交付结论覆盖后续人工恢复。
+    if (targetRow.mr_iid != null && targetRow.status === "mr_open") {
+      if (targetRow.mr_iid !== mrIid || (targetRow.gitlab_project_id && targetRow.gitlab_project_id !== glProjId)) return;
       dbRun(
         "UPDATE work_bindings SET gitlab_project_id = COALESCE(gitlab_project_id, ?), "
         + "mr_url = COALESCE(NULLIF(mr_url, ''), ?) WHERE id = ? AND status NOT IN ('merged', 'closed')",
@@ -885,17 +890,21 @@ export function recordReviewNote(params: {
   noteUrl: string;
   gitlabNoteId?: number | null;
   createdAt?: number;
+  bot?: boolean;
+  edited?: boolean;
   source?: "webhook" | "poll";
 }): boolean {
   const noteText = String(params.noteText ?? "").trim();
-  if (!noteText || noteText.startsWith("[Agent]")) return false;
-  if (REVIEW_TRIGGER_KEYWORD && !noteText.includes(REVIEW_TRIGGER_KEYWORD)) return false;
+  if (!noteText || noteText.startsWith("[Agent]") || params.bot) return false;
+  const resume = noteText === RESUME_COMMENT;
+  if (!resume && REVIEW_TRIGGER_KEYWORD && !noteText.includes(REVIEW_TRIGGER_KEYWORD)) return false;
 
   const author = String(params.author ?? "");
   const fileLoc = String(params.fileLoc ?? "");
   const noteUrl = String(params.noteUrl ?? "");
   const noteId = normalizeNoteId(params.gitlabNoteId);
   const createdAt = params.createdAt ?? (Date.now() / 1000);
+  if (resume && (!author.trim() || params.edited || !noteId || !Number.isFinite(params.createdAt))) return false;
 
   if (noteId !== null) {
     if (dbGet("SELECT 1 FROM review_notes WHERE gitlab_note_id = ? LIMIT 1", noteId)) {
@@ -912,10 +921,18 @@ export function recordReviewNote(params: {
     }
   }
 
+  // 忙碌期间收到的指令只登记去重，不能在下一轮失败后自动解锁。
+  let handled = 0;
+  if (resume) {
+    const row = dbGet("SELECT status, needs_human FROM work_bindings WHERE id = ?", params.bindingId);
+    const review = readLoopState(bindingArtifactDir(params.bindingId))?.auto_review;
+    if (row?.status !== "mr_open" || review?.status === "running"
+      || (!row.needs_human && review?.status !== "aborted" && review?.status !== "needs_human")) handled = 1;
+  }
   const res = dbRun(
-    "INSERT OR IGNORE INTO review_notes (binding_id, author, file_loc, note, note_url, created_at, gitlab_note_id) "
-    + "VALUES (?,?,?,?,?,?,?)",
-    params.bindingId, author, fileLoc, noteText, noteUrl, createdAt, noteId,
+    "INSERT OR IGNORE INTO review_notes (binding_id, author, file_loc, note, note_url, created_at, gitlab_note_id, handled) "
+    + "VALUES (?,?,?,?,?,?,?,?)",
+    params.bindingId, author, fileLoc, noteText, noteUrl, createdAt, noteId, handled,
   );
   if (Number(res?.changes ?? 0) === 0) return false;
   log(`[review${params.source === "poll" ? "-poll" : ""}] binding=${params.bindingId} 收到 @${author} 评论（${fileLoc || "MR 全局"}）`);
@@ -947,6 +964,9 @@ export async function handleGitlabNoteEvent(body: any): Promise<void> {
     noteText: String(attrs.note ?? ""),
     noteUrl: String(attrs.url ?? ""),
     gitlabNoteId: normalizeNoteId(attrs.id),
+    bot: Boolean(body?.user?.bot || attrs.author?.bot),
+    edited: Boolean(attrs.action && attrs.action !== "create"),
+    createdAt: attrs.created_at ? Date.parse(attrs.created_at) / 1000 || undefined : undefined,
     source: "webhook",
   });
 }
@@ -1040,7 +1060,9 @@ export async function pollGitlabActiveMrs(opts: GitlabPollOpts = {}): Promise<Gi
         noteText: String(note.body ?? ""),
         noteUrl,
         gitlabNoteId: noteId,
-        createdAt: Number.isFinite(parsedAt) ? parsedAt : now,
+        bot: Boolean(note.author?.bot),
+        edited: Boolean(note.updated_at && Date.parse(note.updated_at) > Date.parse(note.created_at)),
+        createdAt: Number.isFinite(parsedAt) ? parsedAt : (String(note.body ?? "").trim() === RESUME_COMMENT ? undefined : now),
         source: "poll",
       });
       if (inserted) newNotes++;

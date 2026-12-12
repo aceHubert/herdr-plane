@@ -4,14 +4,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { runIsolated, withTempDir, writeExecutableScript } from "./_helpers.ts";
 
-test("reconcileWorkingBindings：MR 返修完成恢复 mr_open 并开空闲窗口；主会话退出标 needs_human", () => {
+test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立审核；主会话退出标 needs_human", () => {
   withTempDir("herdr-orch-work-", (root) => {
     const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
     const res = runIsolated(
       `
       import { initDb, dbRun, dbGet } from "./src/db.ts";
-      import { reconcileWorkingBindings } from "./src/orchestrator.ts";
-      import { bindingArtifactDir, initLoopState, startMrFixBatch, recordReviewRequest, writeReportAtomic, defaultReportPath, verifyAndRecordReport, finishMrFixBatch, readLoopState } from "./src/review_protocol.ts";
+      import { reconcileWorkingBindings, reconcileAndDispatchMrOpen, reconcileAutoMergeReview } from "./src/orchestrator.ts";
+      import { recordReviewNote } from "./src/gitlab.ts";
+      import {
+        bindingArtifactDir, initLoopState, startMrFixBatch, recordReviewRequest, writeReportAtomic,
+        defaultReportPath, verifyAndRecordReport, finishMrFixBatch, readLoopState, prepareDelivery,
+        recordDeliveredMr, ensureAutoReviewReady,
+      } from "./src/review_protocol.ts";
 
       initDb();
       const ins = (ident, startedAt) => {
@@ -22,21 +27,35 @@ test("reconcileWorkingBindings：MR 返修完成恢复 mr_open 并开空闲窗�
         return Number(r.lastInsertRowid);
       };
 
-      // 1. 返修批次已完成且主终端仍 live
+      // 1. 首次验收失败仍交付 MR。普通人工评论唤醒原会话，验收通过后才解除人工标记。
       const idDone = ins("fix-done", 1000);
       const dirDone = bindingArtifactDir(idDone);
       initLoopState(dirDone, {
         bindingId: idDone, ident: "fix-done", trunk: "main", branch: "feat/fix-done",
         worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
       });
-      startMrFixBatch(dirDone, { batchId: "b-done", noteIds: [1], mode: "reuse", workerTerminalId: "t1", now: 1000 });
-      recordReviewRequest(dirDone, { batchId: "b-done", round: 1, attempt: 1, sha: "aaaaaaa", reviewerId: "t2" });
-      writeReportAtomic(defaultReportPath(dirDone, 1, 1, "b-done"), {
-        bindingId: idDone, batchId: "b-done", workItem: "fix-done", round: 1, attempt: 1,
+      prepareDelivery(dirDone, { sha: "bbbbbbb", verdict: "fail", needsHuman: true, round: 2, reportPath: "failed.md" });
+      const delivery = recordDeliveredMr(dirDone, { mrIid: 10, mrUrl: "https://gl/mr/10" }).delivery;
+      dbRun("UPDATE work_bindings SET status = 'mr_open', needs_human = 1 WHERE id = ?", idDone);
+      ensureAutoReviewReady(dirDone, { sha: "bbbbbbb", now: 900 });
+      const terminals = [{ address: "t1", name: "plane-fix-done", parent: null, state: "live", status: "idle" }];
+      const opts = { terminals, autoMergeEnabled: true, autoMergeDelaySec: 300, autoReviewPollIntervalSec: 3600 };
+      await reconcileAutoMergeReview({ ...opts, now: 950 });
+      const stopped = readLoopState(dirDone).auto_review.status;
+      recordReviewNote({
+        bindingId: idDone, author: "alice", noteText: "@plane 请修复边界条件",
+        fileLoc: "", noteUrl: "", gitlabNoteId: 100, createdAt: 970,
+      });
+      await reconcileAndDispatchMrOpen({ ...opts, now: 1000 });
+      const repairing = dbGet("SELECT status, needs_human FROM work_bindings WHERE id = ?", idDone);
+      const batchId = readLoopState(dirDone).mr_fix.batch_id;
+      recordReviewRequest(dirDone, { batchId, round: 1, attempt: 1, sha: "aaaaaaa", reviewerId: "t2" });
+      writeReportAtomic(defaultReportPath(dirDone, 1, 1, batchId), {
+        bindingId: idDone, batchId, workItem: "fix-done", round: 1, attempt: 1,
         commit: "aaaaaaa", reviewer: "t2", verdict: "PASS", summary: "ok", issues: "",
       });
-      verifyAndRecordReport(dirDone, { batchId: "b-done", fromReviewerId: "t2" });
-      finishMrFixBatch(dirDone, { batchId: "b-done", commitSha: "aaaaaaa", now: 1050 });
+      verifyAndRecordReport(dirDone, { batchId, fromReviewerId: "t2" });
+      finishMrFixBatch(dirDone, { batchId, commitSha: "aaaaaaa", now: 1050 });
 
       // 2. 返修中主终端中途退出（已过 BOOT_GRACE_SEC）
       const idDead = ins("fix-dead", 1000);
@@ -47,15 +66,13 @@ test("reconcileWorkingBindings：MR 返修完成恢复 mr_open 并开空闲窗�
       });
       startMrFixBatch(dirDead, { batchId: "b-dead", noteIds: [2], mode: "reuse", workerTerminalId: "t9", now: 1000 });
 
-      const progressed = await reconcileWorkingBindings({
-        terminals: [{ address: "t1", name: "plane-fix-done", parent: null, state: "live", status: "idle" }],
-        idleTimeoutSec: 600,
-        now: 1100,
-      });
+      const progressed = await reconcileWorkingBindings({ ...opts, idleTimeoutSec: 600, now: 1100 });
+      await reconcileAutoMergeReview({ ...opts, now: 1101 });
+      const resumed = readLoopState(dirDone);
 
       console.log(JSON.stringify({
-        progressed,
-        doneRow: dbGet("SELECT status, needs_human, fail_reason FROM work_bindings WHERE id = ?", idDone),
+        progressed, stopped, repairing, delivery, original: resumed.delivery, review: resumed.auto_review,
+        doneRow: dbGet("SELECT status, needs_human, fail_reason, mr_iid, worktree_path FROM work_bindings WHERE id = ?", idDone),
         doneIdleDeadline: readLoopState(dirDone)?.idle_window?.deadline_at ?? null,
         deadRow: dbGet("SELECT status, needs_human, fail_reason FROM work_bindings WHERE id = ?", idDead),
         deadBatchStatus: readLoopState(dirDead)?.mr_fix?.status ?? null,
@@ -66,12 +83,20 @@ test("reconcileWorkingBindings：MR 返修完成恢复 mr_open 并开空闲窗�
         ARTIFACTS_ROOT: path.join(root, "artifacts"),
         HC_BIN: mockHc,
         BOOT_GRACE_SEC: "30",
+        AUTO_MERGE_ENABLED: "1",
       },
     );
     assert.equal(res.exitCode, 0, res.stderr);
     const d = res.json();
     assert.equal(d.progressed, true);
-    assert.deepEqual(d.doneRow, { status: "mr_open", needs_human: 0, fail_reason: "" });
+    assert.equal(d.stopped, "aborted");
+    assert.deepEqual(d.repairing, { status: "working", needs_human: 1 });
+    assert.deepEqual(d.doneRow, { status: "mr_open", needs_human: 0, fail_reason: "", mr_iid: 10, worktree_path: "/w" });
+    assert.equal(d.review.status, "waiting");
+    assert.equal(d.review.head_sha, "aaaaaaa");
+    assert.equal(d.review.ready_at, 1100);
+    assert.equal(d.original.verdict, "fail");
+    assert.deepEqual(d.original, d.delivery);
     assert.equal(d.doneIdleDeadline, 1700);
     assert.deepEqual(d.deadRow, { status: "mr_open", needs_human: 1, fail_reason: "mr_fix_needs_human:worker_exited" });
     assert.equal(d.deadBatchStatus, "needs_human");

@@ -128,6 +128,11 @@ export function initDb(): void {
   }
 }
 
+/** 需要跨表事务时，复用调度器当前连接，包含测试的内存队列。 */
+export function queueDb(): Database {
+  return db;
+}
+
 export function dbGet(sql: string, ...args: unknown[]): any | null {
   return db.query(sql).get(...(args as any)) ?? null;
 }

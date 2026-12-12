@@ -16,6 +16,7 @@
  * GitLab MR 写出口（供开发 Agent 与 merge-reviewer 调用）:
  *   herdr-ctl mr create|comment ...              开发角色：创建 MR、返修完成后在 MR 下回复
  *   herdr-ctl mr merge|request-changes|escalate  合并审核角色，写前复核 DB/GitLab/人类活动
+ *   herdr-ctl mr resume --binding <id>          人工处理后恢复原 MR 独立审核
  */
 import { Database } from "bun:sqlite";
 import os from "node:os";
@@ -24,6 +25,7 @@ import fs from "node:fs";
 import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts, hasUnclaimedWorkspace } from "../src/cleanup";
 import { ARTIFACTS_ROOT, HC } from "../src/config";
 import { createTables } from "../src/db";
+import { resumeAutoReview } from "../src/auto-review-resume";
 import { hcLsAll } from "../src/hc";
 import {
   createMergeRequest,
@@ -479,6 +481,15 @@ async function preflightMrWrite(db: Database, bindingId: number, sha: string, su
       result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "auto_review_needs_human", needsHuman: true } },
     };
   }
+  const review = state?.auto_review;
+  const caller = process.env.HC_TERMINAL_ID?.trim();
+  if (review?.status !== "running" || review.head_sha !== sha.trim()
+    || (caller && caller !== review.reviewer_terminal_id)) {
+    return {
+      ok: false,
+      result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "stale_reviewer" } },
+    };
+  }
   if (sub === "merge") {
     if (live.mr.draft || live.mr.workInProgress) {
       return {
@@ -534,6 +545,14 @@ async function preflightMrWrite(db: Database, bindingId: number, sha: string, su
 
   const since = state?.auto_review?.ready_at ?? 0;
   const human = await getMergeRequestHumanActivity({ projectId, mrIid, since });
+  const latest = readLoopState(dir)?.auto_review;
+  if (latest?.status !== "running" || latest.reviewer_terminal_id !== review.reviewer_terminal_id
+    || latest.started_at !== review.started_at || latest.head_sha !== review.head_sha) {
+    return {
+      ok: false,
+      result: { exitCode: 0, payload: { ok: false, skipped: true, reason: "stale_reviewer" } },
+    };
+  }
   if (!human.ok) {
     return {
       ok: false,
@@ -726,7 +745,7 @@ async function executeMrCommentCommand(
   }
 }
 
-/** herdr-ctl mr create|comment|merge|request-changes|escalate 的可测试实现。 */
+/** herdr-ctl mr 子命令的可测试实现。 */
 export async function executeMrCommand(args: string[]): Promise<MrCommandResult> {
   const [sub, ...rest] = args;
   const f = parseFlags(rest);
@@ -737,6 +756,7 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
         ok: true,
         usage: [
           "herdr-ctl mr create --binding <id> --title <text> --description-file <path>",
+          "herdr-ctl mr resume --binding <id>   （人工处理后恢复原 MR 独立审核）",
           "herdr-ctl mr comment --binding <id> --body-file <path>   （或 --body <text>；正文自动以 [Agent] 开头）",
           "herdr-ctl mr merge --binding <id> --sha <sha> --summary <text>",
           "herdr-ctl mr request-changes --binding <id> --sha <sha> --comment-file <path>",
@@ -747,6 +767,16 @@ export async function executeMrCommand(args: string[]): Promise<MrCommandResult>
   }
   if (sub === "create") return executeMrCreateCommand(f);
   if (sub === "comment") return executeMrCommentCommand(f);
+  if (sub === "resume") {
+    const bindingId = requireInt(f, "binding");
+    const db = openDb();
+    try {
+      const payload = await resumeAutoReview(db, bindingId);
+      return { exitCode: payload.ok ? 0 : 1, payload };
+    } finally {
+      db.close();
+    }
+  }
   if (!["merge", "request-changes", "escalate"].includes(sub)) {
     return { exitCode: 2, payload: { ok: false, error: `未知 mr 子命令: ${sub}` } };
   }
@@ -1098,7 +1128,8 @@ function readmeText(): string {
   retry <id>      归档日志并清理旧现场（会话树/worktree/分支/模拟器）后重新入队
   clean <id>      放弃该任务：归档日志并清理后标为 closed
   review <subcmd> 验收协议 CLI（零 SQLite 读写，供 plane-worker 调用）
-  mr <subcmd>     GitLab MR 写出口：create / merge / request-changes / escalate`;
+  mr <subcmd>     GitLab MR 操作：create / comment / resume / merge / request-changes / escalate
+  mr resume --binding <id>  人工处理后恢复原 MR 独立审核`;
 }
 
 if (import.meta.main) main();

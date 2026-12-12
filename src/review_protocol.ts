@@ -91,6 +91,8 @@ export type AutoReviewState = {
   feedback?: string;
   abort_reason?: string;
   repair_injected_at?: number | null;
+  /** 人工授权开启的新审核周期。原有裁决仍保留在 history 中。 */
+  resumed_at?: number;
   history: AutoReviewHistoryEntry[];
 };
 
@@ -371,7 +373,7 @@ export function ensureLoopStateForBinding(
  */
 export function ensureAutoReviewReady(
   dir: string,
-  params: { sha?: string | null; now?: number; reset?: boolean },
+  params: { sha?: string | null; now?: number; reset?: boolean; resume?: boolean },
 ): AutoReviewState {
   const state = requireState(dir);
   const now = params.now ?? (Date.now() / 1000);
@@ -380,7 +382,7 @@ export function ensureAutoReviewReady(
   const terminal = prev?.status === "merged" || prev?.status === "changes_requested"
     || prev?.status === "needs_human" || prev?.status === "aborted";
   const shaChanged = Boolean(prev && sha && prev.head_sha && prev.head_sha !== sha);
-  const startNew = !prev || shaChanged || Boolean(params.reset && terminal);
+  const startNew = !prev || shaChanged || params.resume || Boolean(params.reset && terminal);
 
   if (!startNew && prev) {
     if (sha && !prev.head_sha) {
@@ -394,9 +396,10 @@ export function ensureAutoReviewReady(
     status: "waiting",
     ready_at: now,
     head_sha: sha || prev?.head_sha || "",
-    round: prev?.round ?? 0,
+    round: params.resume ? 0 : prev?.round ?? 0,
     reviewer_terminal_id: "",
-    reviewed_shas: [...(prev?.reviewed_shas ?? [])],
+    reviewed_shas: params.resume ? [] : [...(prev?.reviewed_shas ?? [])],
+    resumed_at: params.resume ? now : prev?.resumed_at,
     started_at: null,
     finished_at: null,
     feedback: "",
