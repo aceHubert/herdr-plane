@@ -1,0 +1,50 @@
+tests/dispatch-working.test.ts
+  s_c7fd2cda4f5262::t_c2457137dbcc97 87-88,94-106,108-139,145-148
+  s_c7fd2cda4f5262::t_2be6fbb3bee36c 107,140-144
+  s_c7fd2cda4f5262::t_68efcd4049a38a 149-151
+tests/orchestrator.test.ts
+  s_c7fd2cda4f5262::t_5d65b4b9c92e3c 106-179
+docs/histories/2026-12/20261214-1715-early-human-review.md
+  s_c7fd2cda4f5262::t_bd2f4aa041b57d 2-12,14-17,20-28,32-34,37,40-43,45-56
+  s_c7fd2cda4f5262::t_bb336ea46733dc 1,13,18-19,29-31,35-36,38-39,44,57
+src/orchestrator.ts
+  s_c7fd2cda4f5262::t_c307b9199f8712 219-222,243,298,303
+  s_c7fd2cda4f5262::t_3518be226d57a1 244,302
+templates/notify/delivered.md
+  s_c7fd2cda4f5262::t_2be6fbb3bee36c 9
+tests/mr-notify.test.ts
+  s_c7fd2cda4f5262::t_c2457137dbcc97 424,427,431,433,458,478-480
+templates/herdr/review-worker.md
+  s_c7fd2cda4f5262::t_131c066bc0bee4 38,44,73
+README.md
+  s_c7fd2cda4f5262::t_2be6fbb3bee36c 175
+  s_c7fd2cda4f5262::t_c307b9199f8712 174,176-179
+templates/herdr/plane-worker.md
+  s_c7fd2cda4f5262::t_c307b9199f8712 20,27-32,66,145,168
+  s_c7fd2cda4f5262::t_0f23280a7ed7b1 6,25,72,90,92-93,100,146-149,164
+  s_c7fd2cda4f5262::t_92a1e3ef4b8a09 26
+templates/herdr/app-worker.md
+  s_c7fd2cda4f5262::t_c307b9199f8712 17-21,25-26
+  s_c7fd2cda4f5262::t_a056dcbf0d7aba 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "62e19c8110a6a36d56b5fbc2c3afa69287d27e5c",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_c7fd2cda4f5262": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a273c5-c01a-7041-b1fa-6e8aa7fa308d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
