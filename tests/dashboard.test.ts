@@ -177,3 +177,36 @@ test("statusSnapshot：停摆满 STALL_RELEASE_SEC 的 working 绑定不计入�
     assert.ok(Math.abs(d.stalled.stall_since - (Date.now() / 1000 - 301)) < 5, String(d.stalled.stall_since));
   });
 });
+
+test("statusSnapshot：为工单拼接 work_url，缺失 project/work_item 时返回 null", async () => {
+  const html = await dashboardPage().text();
+  assert.ok(html.includes('href="${esc(r.work_url)}"'), "dashboard.html 应将 #id 渲染为 work_url 链接");
+
+  withTempDir("herdr-dash-workurl-", (root) => {
+    const res = runIsolated(
+      `
+      import { initDb, dbRun } from "./src/db.ts";
+      import { statusSnapshot } from "./src/web/dashboard.ts";
+      initDb();
+      dbRun(\`INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, trunk, branch, template, hc_session, status, created_at)
+        VALUES ('wi-100', 'proj-1', 'team-a', 'demo-100', 'demo', '/tmp/r', '/tmp/w', 'main', 'feat/100', 'plane-worker', 'plane-demo-100', 'queued', 1700000000)\`);
+      dbRun(\`INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, trunk, branch, template, hc_session, status, created_at)
+        VALUES ('', '', 'team-a', 'demo-101', 'demo', '/tmp/r', '/tmp/w2', 'main', 'feat/101', 'plane-worker', 'plane-demo-101', 'queued', 1700000001)\`);
+      const snap = statusSnapshot({ status: "all" });
+      console.log(JSON.stringify(snap.bindings.map((b) => ({ ident: b.ident, work_url: b.work_url }))));
+      `,
+      {
+        QUEUE_DB: path.join(root, "jobs.db"),
+        ARTIFACTS_ROOT: path.join(root, "artifacts"),
+        PLANE_URL: "https://plane.example.com",
+        PLANE_WORKSPACE: "team-a",
+      },
+    );
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const list = res.json();
+    assert.deepEqual(list, [
+      { ident: "demo-101", work_url: null },
+      { ident: "demo-100", work_url: "https://plane.example.com/team-a/projects/proj-1/issues/wi-100/" },
+    ]);
+  });
+});

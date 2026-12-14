@@ -16,6 +16,7 @@ import {
   MAX_GENERAL_CONCURRENT,
   MAX_MERGE_REVIEW_CONCURRENT,
   MAX_WORKING_SECONDS,
+  PLANE_URL,
   POLL_INTERVAL,
   WORKSPACES,
 } from "../config";
@@ -119,7 +120,8 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
   const curPage = Math.min(Math.max(1, query.page ?? 1), totalPages);
 
   const rawBindings = dbAll(`
-    SELECT wb.id, wb.ident, wb.repo_name, wb.plane_workspace AS ws, wb.status, wb.mr_iid, wb.mr_url,
+    SELECT wb.id, wb.ident, wb.repo_name, wb.plane_workspace AS ws, wb.plane_project_id, wb.work_item_id,
+           wb.status, wb.mr_iid, wb.mr_url,
            wb.is_app, wb.platform_hint, wb.prompt_title, wb.hc_session, wb.trunk, wb.worktree_path,
            wb.fail_reason, wb.needs_human, wb.working_started_at, wb.started_at, wb.created_at,
            wb.stalled_seconds, wb.stall_since,
@@ -128,6 +130,10 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     ...args, pageSize, (curPage - 1) * pageSize);
 
   const bindings = rawBindings.map((r: any) => {
+    const slug = WORKSPACES.get(r.ws)?.slug || r.ws || "";
+    const workUrl = PLANE_URL && slug && r.plane_project_id && r.work_item_id
+      ? `${PLANE_URL}/${slug}/projects/${r.plane_project_id}/issues/${r.work_item_id}/`
+      : null;
     const dir = bindingArtifactDir(r.id);
     const loopState = readLoopState(dir);
     const artifacts = listBindingArtifacts(dir);
@@ -152,6 +158,7 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
 
     return {
       ...r,
+      work_url: workUrl,
       session_tree: sessionTree,
       auto_review_tree: autoReviewTree,
       blocked_terminals: blockedTerminals,

@@ -305,6 +305,7 @@ export interface Binding {
   status: string;
   mr_iid: number | null;
   mr_url: string | null;
+  work_url?: string | null;
   /** 1 是 App 项目，0 是普通项目，null 表示还没识别出来。 */
   is_app: number | null;
   platform_hint: string | null;

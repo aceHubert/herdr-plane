@@ -434,6 +434,9 @@ function rowHtml(r) {
   const platform = r.is_app === 1
     ? `<span class="app">${esc(r.platform_hint || "App")}</span>`
     : (r.is_app === 0 ? `<span class="muted">${esc(r.platform_hint || "General")}</span>` : '<span class="muted">识别中</span>');
+  const idCell = r.work_url
+    ? `<a class="mr-link" href="${esc(r.work_url)}" target="_blank" rel="noopener">#${r.id}</a>`
+    : `#${r.id}`;
   const mrCell = r.mr_iid
     ? (r.mr_url
         ? `<a class="mr-link" href="${esc(r.mr_url)}" target="_blank" rel="noopener">!${r.mr_iid}</a>`
@@ -446,7 +449,7 @@ function rowHtml(r) {
     : "";
 
   return `<tr>
-    <td class="mono muted">#${r.id}</td>
+    <td class="mono muted">${idCell}</td>
     <td class="mono" title="${esc(r.prompt_title)}">${esc(r.ident)}</td>
     <td>${esc(r.repo_name)}</td>
     <td class="muted">${esc(r.ws || "—")}</td>

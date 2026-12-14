@@ -7,7 +7,7 @@
 //   ws error（服务器正常，推送连接出问题）—— 只显示推送连接的错误信息。
 import { div, type Context, type FocusHandle, type NativeElement, type Task } from "gpui-kit";
 import { Scrollbar, h_flex, v_flex } from "gpui-base";
-import { checking, closeOverlay, openOverlay, window } from "herdr";
+import { appHome, checking, closeOverlay, openOverlay, readTextFile, window } from "herdr";
 import { connect as netConnect } from "net";
 import { WebSocket } from "websocket";
 import {
@@ -72,6 +72,12 @@ const FIXED_COLS_W = COLS.reduce((sum, col) => sum + col.w, 0);
 const TABLE_MIN_W = FIXED_COLS_W + TREE_MIN_W;
 const TABLE_SCROLL_ID = "ph-table-scroll";
 
+type WorkLink = Pick<Binding, "id" | "ident" | "ws" | "created_at" | "work_url">;
+
+function workLinkKey(service: string, row: WorkLink): string {
+  return JSON.stringify([service, row.id, row.ident, row.ws, row.created_at]);
+}
+
 /** 设置框已经弹出来了，同一次失败里不再弹第二个。模块级变量，各副本共用。 */
 let dialogOpen = false;
 
@@ -124,6 +130,7 @@ export class Panel {
   /** 地址、筛选或页码一变就加一，用来丢弃过期的结果。 */
   private generation = 0;
   private currentUrl = "";
+  private localWorkLinks = new Map<string, string>();
   private stream: WsSocket | null = null;
   private lastFrameMs = 0;
   private classifying = false;
@@ -142,6 +149,22 @@ export class Panel {
     this.page = positiveInt(this.props.page) ?? 1;
     this.pageSize = Math.min(200, positiveInt(this.props.pageSize) ?? 50);
     if (checking()) return;      // check 模式没有网络，也等不到异步结果：只渲染首屏
+    cx.spawn(async (cx) => {
+      // 可选的本机映射供未下发链接的旧服务使用，不从其他服务按编号猜测。
+      try {
+        const raw = await readTextFile(`${appHome()}/data/${MOD}/work-links.json`);
+        if (!raw) return;
+        for (const [service, rows] of Object.entries(JSON.parse(raw))) {
+          if (!Array.isArray(rows)) continue;
+          for (const row of rows) {
+            if (row?.ident && row.ws && Number.isFinite(row.created_at) && typeof row.work_url === "string") {
+              this.localWorkLinks.set(workLinkKey(service, row), row.work_url);
+            }
+          }
+        }
+        cx.notify();
+      } catch { /* 文件缺失或损坏时，仍可正常查看队列和使用服务提供的链接。 */ }
+    });
     this.startTimer(cx);
     this.reloadView(cx);
   }
@@ -503,6 +526,23 @@ export class Panel {
       .when(needsScroll, (e) => e.child(Scrollbar.horizontal(TABLE_SCROLL_ID).absolute().inset_0().mode("always")));
   }
 
+  /** 绑定 ID 只在当前服务内唯一，不能用其他服务的同号工单补链接。 */
+  private workItemCell(row: WorkLink): NativeElement {
+    const { id } = row;
+    const url = row.work_url === undefined ? this.localWorkLinks.get(workLinkKey(this.currentUrl, row)) : row.work_url;
+    const label = `#${id}`;
+    const cell = text(label, { size: 12, mono: true }).id(`ph-work-${id}`).w_full().min_w(0).truncate();
+    if (typeof url !== "string" || !/^https?:\/\/[^\s/?#]+(?:\/[^\s]*)?$/i.test(url)) {
+      const reason = url === undefined
+        ? "当前服务未提供 Plane 链接，请更新该服务的守护进程"
+        : "工单链接不可用，请检查 Plane 地址、工作区和工单信息";
+      return cell.text_color(C.muted).tooltip(`${label} · ${reason}`);
+    }
+    return cell.text_color(C.mr).cursor_pointer().tooltip(`${label} · 打开 Plane 工单`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => cx.open_url(url));
+  }
+
   /** 一行工单，各列的内容与网页的 rowHtml 逐列相同。 */
   private row(r: Binding, snap: Snapshot, last: boolean): NativeElement {
     const nowS = (Date.now() + this.clockOffsetMs) / 1000;
@@ -529,7 +569,7 @@ export class Panel {
     const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0 || r.loop_state !== null;
 
     const contents: NativeElement[] = [
-      cellText(`#${r.id}`, { size: 12, color: C.muted, mono: true }),
+      this.workItemCell(r),
       cellText(r.ident, { mono: true }).text_ellipsis_middle(),
       cellText(r.repo_name).text_ellipsis_middle(),
       cellText(r.ws || "—", { color: C.muted }),

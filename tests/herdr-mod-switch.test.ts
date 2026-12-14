@@ -7,12 +7,33 @@ const cases = {
   http: "旧服务的队列响应晚到，面板保留新服务的队列",
   ws: "旧服务的推送握手晚失败，新服务仍保持实时连接",
   viewer: "切换服务后，已打开的日志与报告仍使用原服务",
+  workItem: "工单 ID 打开各服务返回的 Plane 地址，缺失或无效的地址不可点击",
 };
 type Scenario = keyof typeof cases;
+
+/** 保留真实单元格注册的点击处理器和提示，其余样式方法只需支持链式调用。 */
+function mockDiv() {
+  const cell = {
+    click: undefined as ((event: unknown, cx: unknown) => void) | undefined,
+    tip: "",
+  };
+  return new Proxy(cell, {
+    get(target, key, receiver) {
+      if (key in target) return Reflect.get(target, key, receiver);
+      return (value: unknown) => {
+        if (key === "on_click") target.click = value as typeof cell.click;
+        if (key === "tooltip") target.tip = String(value);
+        return receiver;
+      };
+    },
+  });
+}
 
 async function runScenario(scenario: Scenario): Promise<void> {
   const first = "http://first.test:8901";
   const second = "http://second.test:8901";
+  const archived = { id: 7, ws: "team", ident: "test-20", created_at: 123.45 };
+  const archivedUrl = "https://old.test/team/projects/p/issues/archived/";
   const saved = new Map<string, unknown>();
   const overlays: Array<{ props: Record<string, unknown> }> = [];
   const requests: string[] = [];
@@ -21,12 +42,15 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const oldSocket = Promise.withResolvers<WsSocket>();
   const socket: WsSocket = { read: () => new Promise(() => {}), close: async () => {} };
   mock.module("herdr", () => ({
+    appHome: () => "/app",
+    readTextFile: async (path: string) => path === "/app/data/plane-herdr/work-links.json"
+      ? JSON.stringify({ [first]: [{ ...archived, work_url: archivedUrl }] }) : null,
     shared: (key: string) => saved.get(key),
     setShared: (key: string, value: unknown) => saved.set(key, value),
     checking: () => false, window: () => ({ visible: true }), settings: () => ({}),
     openOverlay: (options: typeof overlays[number]) => overlays.push(options), closeOverlay: () => {},
   }));
-  mock.module("gpui-kit", () => ({ div: () => {} }));
+  mock.module("gpui-kit", () => ({ div: mockDiv }));
   mock.module("gpui-base", () => ({ h_flex: () => {}, v_flex: () => {}, Scrollbar: {}, ScrollHandle: {} }));
   mock.module("websocket", () => ({
     WebSocket: { connect: (url: string) => {
@@ -48,8 +72,10 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const { Panel } = await import(`${modDir}/panel.ts`);
   const { Viewer } = await import(`${modDir}/viewer.ts`);
   const { saveService } = await import(`${modDir}/state.ts`);
+  const opened: string[] = [];
   const cx = {
     focus_handle: () => ({}), notify: () => {},
+    open_url: (url: string) => opened.push(url), stop_propagation: () => {},
     timer: { after: () => ({ cancel() {} }), every: () => ({ cancel() {} }) },
     spawn: (fn: (context: unknown) => Promise<void>) => fn(cx),
   };
@@ -60,17 +86,28 @@ async function runScenario(scenario: Scenario): Promise<void> {
     sync(cx: unknown): void;
     openLog(row: typeof binding, terminal: string): void;
     openReports(row: typeof binding): void;
+    workItemCell(row: { id: number; work_url?: string | null } & Partial<typeof archived>): ReturnType<typeof mockDiv>;
     snapshot: { workspaces: string[] } | null;
     conn: string;
     destroy(): Promise<void>;
   };
   const binding = { id: 7, ident: "TEST-7", hc_session: "test" };
+  const firstWork = "http://plane-one.test/team/projects/a/issues/first/";
+  const secondWork = "https://plane-two.test/team/projects/b/issues/second/";
   saveService(null, "第一台", first);
   panel.init(cx);
   await settle();
   if (scenario === "viewer") {
     panel.openLog(binding, "worker");
     panel.openReports(binding);
+  } else if (scenario === "workItem") {
+    panel.workItemCell(archived).click?.({}, cx);
+    panel.workItemCell({ ...archived, work_url: firstWork }).click?.({}, cx);
+    assert.deepEqual(opened, [archivedUrl, firstWork]);
+    assert.equal(panel.workItemCell({ ...archived, work_url: null }).click, undefined);
+    assert.equal(panel.workItemCell({ ...archived, created_at: 124 }).click, undefined);
+    assert.equal(panel.workItemCell({ ...archived, ident: "other-20" }).click, undefined);
+    assert.equal(panel.workItemCell({ ...archived, ws: "other" }).click, undefined);
   }
   saveService(null, "第二台", second);
   panel.sync(cx);
@@ -89,6 +126,18 @@ async function runScenario(scenario: Scenario): Promise<void> {
     await settle();
     assert.equal(panel.conn, "live");
     assert.ok(requests.every((url) => !url.endsWith("/healthz")));
+  } else if (scenario === "workItem") {
+    panel.workItemCell({ id: 7, work_url: secondWork }).click?.({}, cx);
+    assert.deepEqual(opened, [archivedUrl, firstWork, secondWork]);
+    const legacy = panel.workItemCell(archived);
+    assert.equal(legacy.click, undefined);
+    assert.match(legacy.tip, /当前服务/);
+    const missing = panel.workItemCell({ id: 7, work_url: null });
+    assert.equal(missing.click, undefined);
+    assert.match(missing.tip, /工单/);
+    for (const url of ["file:///tmp/unsafe", "javascript:alert(1)", "/relative"]) {
+      assert.equal(panel.workItemCell({ id: 7, work_url: url }).click, undefined);
+    }
   } else {
     assert.equal(overlays.length, 2);
     const before = requests.length;
