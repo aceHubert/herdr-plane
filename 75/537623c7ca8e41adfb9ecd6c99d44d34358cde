@@ -1,0 +1,16 @@
+docs/histories/2026-12/20261214-1449-macos-foreground-command.md
+  h_8158b585b672a3 1-41
+start-plane-herdr.command
+  h_8158b585b672a3 64-66,72-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "75537623c7ca8e41adfb9ecd6c99d44d34358cde",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
