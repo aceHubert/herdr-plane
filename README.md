@@ -277,6 +277,7 @@ flowchart TD
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
 | `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent（Linux 为 systemd unit）通过 `HERDR_ENV_FILE` 指向它 |
 | `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
+| `start-plane-herdr.command` | macOS 前台登录会话启动脚本（双击或加入系统「登录项」，将守护进程托管至 Herdr 持久终端 `herdr-daemon`） |
 | `src/mod/`（Herdr 面板，TypeScript，`bun run mods` 编译） | `~/.config/herdr-app/mods/plane-herdr/`（不进守护进程 bundle） |
 
 `src/` 模块划分（依赖单向无环：基础设施 → 外部系统访问层 → 调度域 → HTTP 层 → `src/main.ts` 入口；`bin/` 只放 herdr-ctl CLI）：
@@ -336,6 +337,25 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.pli
    属于部署环境问题，不在本文范围。
 
 Linux 无界面服务器的安装与运维见 [LINUX.md](LINUX.md)。
+
+### macOS 前台会话启动（可选，替代 LaunchAgent）
+
+在需要运行 iOS/Android/鸿蒙模拟器、Keychain 或浏览器验收的 Mac 桌面机上，后台 LaunchAgent 与前台终端在环境变量和 macOS 隐私权限（TCC）上可能存在差异。可用仓库根目录的 [`start-plane-herdr.command`](start-plane-herdr.command) 直接在前台桌面登录会话运行，保证自动执行与人工终端操作环境一致：
+
+1. **停用后台 LaunchAgent**（如之前启用过，避免双实例抢端口）：
+   ```bash
+   bun run stop
+   rm -f ~/Library/LaunchAgents/com.herdr.mac-daemon.plist
+   ```
+2. **启动服务**：
+   - 在 Finder 中双击 `start-plane-herdr.command`，或在终端执行 `open ./start-plane-herdr.command`。
+   - 脚本会在当前前台 `Aqua` 会话确保 `herdr-core` 运行，并通过当前用户的登录 Shell 将守护进程托管到名为 `herdr-daemon` 的 Herdr 持久终端。就绪后弹出的 Terminal 窗口可直接关闭，不影响服务常驻。
+3. **开机自动前台启动**：
+   - 在 macOS「系统设置 → 通用 → 登录项（登录时打开）」点击 `+` 添加 `start-plane-herdr.command`（无人值守机器可配合「用户与群组 → 自动登录」）。
+4. **日常查看与注意事项**：
+   - 查看日志：`hc read herdr-daemon --lines 100`；交互接管：`hc attach herdr-daemon`；重启：`hc kill herdr-daemon && open ./start-plane-herdr.command`。
+   - 远程机若已在前台运行 `herdr-core`，SSH 连入后可直接用 `hc run` 托管 `herdr-daemon`，但**不要在 SSH 会话中重启 `herdr-core`**（否则会退回非图形会话触发 Keychain `-25308`，见 [`docs/macos-herdr-keychain.md`](docs/macos-herdr-keychain.md)）。
+   - 依赖 `~/.bash_profile` / `~/.zshrc` 中 shell 函数或别名的工具（如 `odr-cli`），Agent 子进程（`bash -c` / `zsh -c`）不会继承函数，应改为 `~/.local/bin/` 下的可执行脚本。
 
 ## 二、Workspace 配置（单/多）
 
