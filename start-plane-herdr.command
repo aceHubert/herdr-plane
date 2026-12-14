@@ -61,14 +61,14 @@ PORT="$(bun -e '
 ' "$ENV_FILE" 2>/dev/null || echo 8901)"
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
-    echo "plane-herdr 已在前台会话就绪（http://127.0.0.1:$PORT/，终端：$DAEMON_NAME）。"
-    echo "本窗口现在可以安全关闭；查看日志可执行：hc read $DAEMON_NAME --lines 100"
+  if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then
+    echo "plane-herdr 已在前台会话就绪（http://127.0.0.1:${PORT}/，终端：${DAEMON_NAME}）。"
+    echo "本窗口现在可以安全关闭；查看日志可执行：hc read ${DAEMON_NAME} --lines 100"
     exit 0
   fi
   sleep 0.5
 done
 
-echo "警告：未在 5 秒内通过 http://127.0.0.1:$PORT/healthz 检查，请查看终端输出：" >&2
-hc read "$DAEMON_NAME" --lines 40 >&2 || true
+echo "警告：未在 5 秒内通过 http://127.0.0.1:${PORT}/healthz 检查，请查看终端输出：" >&2
+hc read "${DAEMON_NAME}" --lines 40 >&2 || true
 exit 1
