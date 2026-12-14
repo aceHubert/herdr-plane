@@ -421,16 +421,16 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
     const row = insertRow({ needs_human: 1, status: "failed", fail_reason: "worker_exited:developing:server_stop" });
     const dir = path.join(root, "binding-" + row.id);
     fs.mkdirSync(dir, { recursive: true });
-    const deliveryReport = path.join(dir, "report-r3-a1.md");
+    const deliveryReport = path.join(dir, "report-r1-a1.md");
     fs.writeFileSync(deliveryReport, [
       "## META",
-      "Round: 3",
+      "Round: 1",
       "## VERDICT",
       "FAIL",
       "## SUMMARY",
-      "第 3 轮复验摘要",
+      "真机验收受阻",
       "## ISSUES",
-      "- [BLOCKING] index.less:49 固定底栏遮挡页尾按钮并造成误导航",
+      "- [BLOCKING] 无在线真机，请接入设备后验证",
     ].join("\\n"));
     const fixReport = path.join(dir, "report-fix-r1-a1.md");
     fs.writeFileSync(fixReport, [
@@ -455,7 +455,7 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
 
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
       phase: "developing",
-      delivery: { sha: "fbaa11320000", round: 3, needs_human: true, report_path: deliveryReport },
+      delivery: { sha: "fbaa11320000", round: 1, needs_human: true, report_path: deliveryReport },
       mr_fix: { batch_id: "b1", note_ids: [1], commit_sha: "abcd1234", last_error: "fix_review_failed", history: [{ report_path: fixReport }] },
       auto_review: { round: 2, status: "aborted", feedback: "缺少单元测试覆盖边界条件" },
     }));
@@ -475,8 +475,9 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
       truncated: extractReviewIssues(longReport, 50),
     }));
   `);
-  assert.ok(d.delivered.plain.includes("❌ 阶段：本地验收（review-worker）第 3 轮未通过（已达上限，跳过自动合并）"), d.delivered.plain);
-  assert.ok(d.delivered.plain.includes("问题摘要：\n- [BLOCKING] index.less:49 固定底栏遮挡页尾按钮并造成误导航"), d.delivered.plain);
+  assert.ok(d.delivered.plain.includes("❌ 阶段：本地验收（review-worker）第 1 轮未通过（需人工审查，跳过自动合并）"), d.delivered.plain);
+  assert.doesNotMatch(d.delivered.plain, /已达上限/);
+  assert.ok(d.delivered.plain.includes("问题摘要：\n- [BLOCKING] 无在线真机，请接入设备后验证"), d.delivered.plain);
   assert.ok(d.delivered.plain.includes("herdr-ctl reports "), d.delivered.plain);
 
   assert.ok(d.fixNeedsHuman.plain.includes("阶段：MR 评论返修（review-worker）"), d.fixNeedsHuman.plain);

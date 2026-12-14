@@ -216,6 +216,10 @@ function syncStall(r: any, stall: WorkingStallInfo | null, wallElapsed: number, 
   return { ...r, stall_since: now };
 }
 
+const REVIEW_FIX_RULE = "每轮 verify 接受报告并返回 fix 时，结合需求、本轮 SHA 和检查结果逐条复核 [BLOCKING]。"
+  + "存在当前 worktree 内可修的代码、测试或仓库配置问题时，记录 start-fix，仅修复已核实的项目问题并复验新提交。"
+  + "确认无可修项时当轮结束验收，不凑提交、不重送复验，直接进入第 6 步。";
+
 function buildDevPrompt(row: any, artifactDir: string, base: string): string {
   return (
     `处理 Plane Work Item ${row.ident}（Binding ID: ${row.id}，Work Item ID: ${row.work_item_id}，` +
@@ -236,8 +240,8 @@ function buildDevPrompt(row: any, artifactDir: string, base: string): string {
     `4. 首次本地提交完成后，在当前主会话执行 hc run --bg，使用 ${REVIEW_TEMPLATE} 创建验收子终端。` +
     `将当前主终端 ID 传给 reviewer 用于回调。记录子终端 ID，校验 first_message.sent，` +
     `执行 herdr-ctl review request 与 start-timer，随后结束当前对话轮次并保持主会话存活。\n` +
-    `5. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后用 herdr-ctl review verify 去重校验；FAIL 且未达轮次上限时记录 start-fix、原 worktree 修复并用 git commit --amend --no-edit 保持单 commit，再通过 hc send 向原 reviewer 发起复验（正常路径不重建终端）。\n` +
-    `6. PASS 或达轮次上限（--needs-human）时，执行 herdr-ctl review prepare-delivery 校验 HEAD === SHA 后 git push -u origin ${row.branch}。将改动摘要、验证结果、Agent 验收摘要（needs_human 时追加「## 未解决的验收问题」区块）、Refs ${row.ident} 写入 ${artifactDir}/mr-description.md，末行原样保留 Plane-Binding: ${row.id}，然后执行 herdr-ctl mr create --binding ${row.id} --title "feat(${row.ident}): <简短标题>" --description-file ${artifactDir}/mr-description.md（修复类标题使用 fix）。命令返回 MR 的 iid 和 URL，再调用 herdr-ctl review record-delivered 并在 Plane 贴 MR 链接。\n` +
+    `5. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后用 herdr-ctl review verify 去重校验。${REVIEW_FIX_RULE}返修时用 git commit --amend --no-edit 保持单 commit，通过 hc send 向原 reviewer 发起复验。\n` +
+    `6. 执行 herdr-ctl review prepare-delivery，使用本轮 SHA 和报告。PASS 用 --verdict pass，确认无可修项提前结束或返回 publish_needs_human 时必须用 --verdict fail --needs-human。仅在交付校验通过且 HEAD === SHA 后 git push -u origin ${row.branch}。将改动摘要、验证结果、Agent 验收摘要（needs_human 时追加「## 未解决的验收问题」区块，写明阻塞证据和人工处理条件）、Refs ${row.ident} 写入 ${artifactDir}/mr-description.md，末行原样保留 Plane-Binding: ${row.id}，然后执行 herdr-ctl mr create --binding ${row.id} --title "feat(${row.ident}): <简短标题>" --description-file ${artifactDir}/mr-description.md（修复类标题使用 fix）。命令返回 MR 的 iid 和 URL，再调用 herdr-ctl review record-delivered 并在 Plane 贴 MR 链接。\n` +
     `7. 完成 record-delivered 与 Plane 评论后，结束当前对话轮次。`
   );
 }
@@ -291,12 +295,12 @@ function buildMrReviewBatchPrompt(params: {
     `   - action=reuse：从返回值取 reviewer_id，直接执行 hc send <reviewer_id> 给该原终端发送本批首轮验收任务，并传入新 Batch ID（${batch.batch_id}）、Round=1、Attempt=1、当前 SHA、差异基线（diff_base 与 diff_range，incremental 时附带 baseline_report_path）、report_path（${artifactDir}/report-${batch.batch_id}-r1-a1.md）与主终端 ID（$HC_TERMINAL_ID）；\n` +
     `   - action=spawn_new：没有可用 reviewer 时，按返回的 suggested_name 执行 hc run --bg --json --name <suggested_name> --cwd ${row.worktree_path} ${batch.review_template} "<验收任务>" 创建子终端并校验 first_message.sent。\n` +
     `   - 随后带 --batch ${batch.batch_id} --sha "$SHA" --reviewer <reviewer_id> 执行 herdr-ctl review request 与 start-timer，结束本轮对话等待回调。\n` +
-    `4. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后带 --batch ${batch.batch_id} 执行 verify（忽略 duplicate / stale）；FAIL 且未达 ${batch.max_rounds} 轮则记录 start-fix 修复并继续复用原 reviewer（必要时替换新子终端）发起复验；同轮异常重试或切换忙/阻塞 reviewer 时带 --sha 与 --reviewer 执行 record-error / replace-attempt。\n` +
+    `4. 收到 [REVIEW_DONE] / [REVIEW_TIMEOUT] 后带 --batch ${batch.batch_id} 执行 herdr-ctl review verify（忽略 duplicate / stale）。${REVIEW_FIX_RULE}返回 needs_human_stop 时也进入第 6 步。复验优先复用原 reviewer，同轮异常重试或切换 reviewer 时带 --sha 与 --reviewer 执行 record-error / replace-attempt。\n` +
     `5. 仅在取得本批有效 PASS（或 reuse_pass）后，核对 HEAD === SHA 再 git push -u origin ${row.branch} 更新原 MR，用 herdr-ctl mr comment --binding ${row.id} --body-file <回复文件路径> 回复本批修改与验收结果（正文以 [Agent] 开头；不要自行读取或使用 GitLab Token），并执行：\n` +
     `   herdr-ctl review finish-mr-fix --dir ${artifactDir} --batch ${batch.batch_id} --sha "$(git rev-parse HEAD)" --report <pass_report_path_or_empty> [--reused-pass] --summary "<简短摘要>"\n` +
     `   执行完成后结束当前对话轮次。\n` +
-    `6. 若达本批轮次上限仍 FAIL 或执行异常耗尽：严禁推送覆盖原 MR，保留本地提交与报告现场，执行：\n` +
-    `   herdr-ctl review fail-mr-fix --dir ${artifactDir} --batch ${batch.batch_id} --reason "<失败原因>" --summary "<摘要>"\n` +
+    `6. 若达本批轮次上限仍 FAIL、确认无可修项提前结束，或执行异常耗尽：严禁推送覆盖原 MR，保留本地提交与报告现场，执行：\n` +
+    `   herdr-ctl review fail-mr-fix --dir ${artifactDir} --batch ${batch.batch_id} --reason "<本批阻塞原因>" --summary "<验证证据和人工处理条件>"\n` +
     `   随后结束当前对话轮次，等待人工介入。`
   );
 }

@@ -103,6 +103,80 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
   });
 });
 
+test("同一 MR 的连续评论批次可分别在首轮和复验轮提前转人工，保留原交付和本批报告", () => {
+  withTempDir("herdr-mr-early-stop-", root => {
+    const prompts = path.join(root, "prompts");
+    const mockHc = writeExecutableScript(root, "mock-hc", `#!/bin/sh
+if [ "$1" = send ]; then printf '%s\\0' "$3" >> "$PROMPTS"; fi
+exit 0
+`);
+    const res = runIsolated(`
+      import assert from "node:assert/strict";
+      import { initDb, dbRun, dbGet } from "./src/db.ts";
+      import { recordReviewNote } from "./src/gitlab.ts";
+      import { buildContext } from "./src/mr-notify.ts";
+      import { reconcileAndDispatchMrOpen, reconcileWorkingBindings } from "./src/orchestrator.ts";
+      import * as rp from "./src/review_protocol.ts";
+      initDb();
+      const id = Number(dbRun(
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "wi", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-worker", 0, 1, 10, "mr_open", 100
+      ).lastInsertRowid);
+      const row = () => dbGet("SELECT * FROM work_bindings WHERE id = ?", id);
+      const dir = rp.bindingArtifactDir(id);
+      rp.ensureLoopStateForBinding(dir, row());
+      const original = rp.recordDeliveredMr(dir, { mrIid: 10, mrUrl: "https://gl/mr/10" }).delivery;
+      const opts = {
+        terminals: [{ address: "t1", name: "plane-demo-1", parent: null, state: "live", status: "idle" }],
+        maxReviewRounds: 3, idleTimeoutSec: 600,
+      };
+      for (const stopAt of [1, 2]) {
+        const now = 1000 * stopAt;
+        recordReviewNote({ bindingId: id, author: "alice", noteText: "@plane 修改 " + stopAt,
+          fileLoc: "", noteUrl: "", gitlabNoteId: stopAt, createdAt: now - 30 });
+        await reconcileAndDispatchMrOpen({ ...opts, now });
+        assert.equal(row().status, "working");
+        const batchId = rp.readLoopState(dir).mr_fix.batch_id;
+        const reason = stopAt === 1 ? "缺少签名证书" : "真机未接入";
+        for (let round = 1; round <= stopAt; round++) {
+          const sha = round === 1 ? "aaaaaaa" : "bbbbbbb";
+          const reportPath = rp.defaultReportPath(dir, round, 1, batchId);
+          rp.recordReviewRequest(dir, { batchId, round, attempt: 1, sha, reviewerId: "t2" });
+          rp.writeReportAtomic(reportPath, {
+            bindingId: id, batchId, workItem: "demo-1", round, attempt: 1, commit: sha, reviewer: "t2",
+            verdict: "FAIL", summary: "未通过", issues: "- [BLOCKING] " + (round === stopAt ? reason : "遗漏边界判断"),
+          });
+          const report = rp.verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" });
+          assert.equal(report.next_action, "fix");
+          if (round < stopAt) {
+            rp.recordFixStart(dir, { batchId, round, fromSha: sha, reportPath });
+            rp.recordCommitAfterFix(dir, "bbbbbbb", batchId);
+          }
+        }
+        assert.ok(rp.failMrFixBatch(dir, { batchId, reason, now: now + 1 }).ok);
+        await reconcileWorkingBindings({ ...opts, now: now + 2 });
+        const state = rp.readLoopState(dir);
+        assert.deepEqual(state.delivery, original);
+        assert.equal(state.mr_fix.status, "needs_human");
+        assert.equal(state.mr_fix.pending_request, null);
+        assert.equal(state.mr_fix.history.length, stopAt);
+        assert.equal(state.batch_history.length, stopAt);
+        const fresh = row();
+        assert.deepEqual([fresh.status, fresh.mr_iid, fresh.needs_human], ["mr_open", 10, 1]);
+        const ctx = buildContext(fresh, "fix_needs_human", { key: batchId });
+        assert.equal(ctx.raw["review.issues"], "- [BLOCKING] " + reason);
+      }
+    `, { QUEUE_DB: ":memory:", HC_BIN: mockHc, PROMPTS: prompts, ARTIFACTS_ROOT: path.join(root, "artifacts") });
+    assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+    const messages = fs.readFileSync(prompts, "utf8").split("\0").filter(Boolean);
+    assert.equal(messages.length, 2);
+    for (const prompt of messages) {
+      assert.match(prompt, /每轮.*逐条复核.*\[BLOCKING\].*当轮结束验收/);
+      assert.match(prompt, /严禁推送覆盖原 MR[\s\S]*fail-mr-fix .*--batch mrfix-/);
+    }
+  });
+});
+
 test("reconcileAndDispatchMrOpen：复用空闲会话派发评论、空闲到期回收与缺失 worktree 标 needs_human", () => {
   withTempDir("herdr-orch-mropen-", (root) => {
     const callsLog = path.join(root, "hc.log");

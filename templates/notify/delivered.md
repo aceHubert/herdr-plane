@@ -6,7 +6,7 @@
 工单：[{{work.ident}}]({{work.url}})
 MR：[!{{mr.iid}}]({{mr.url}})　{{branch}} → {{trunk}}　提交 {{commit.shortSha}}
 {{#needsHuman}}
-❌ 阶段：{{stage}}第 {{review.round}} 轮未通过（已达上限，跳过自动合并）
+❌ 阶段：{{stage}}第 {{review.round}} 轮未通过（需人工审查，跳过自动合并）
 {{#hasReviewIssues}}
 问题摘要：
 {{review.issues}}

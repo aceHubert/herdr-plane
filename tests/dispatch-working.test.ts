@@ -84,8 +84,68 @@ test("dispatchWorking：从最新远程提交建工单分支后，在 worktree �
     assert.equal(fs.readFileSync(calls + ".sha", "utf8").trim(), remoteSha);
     assert.equal(gitSync(["branch", "--show-current"], repo), "master");
     assert.ok(prompt.includes(remoteSha));
+    assert.match(prompt, /逐条复核.*\[BLOCKING\].*start-fix/);
+    assert.match(prompt, /prepare-delivery.*--verdict fail --needs-human.*mr create/);
     assert.doesNotMatch(prompt, /git worktree add/);
     assert.deepEqual(openMr(env), { status: "mr_open", mr_iid: 8 });
+  });
+});
+
+test("首次验收受阻：沿用首轮 SHA 和失败报告建 MR，Webhook 绑定后保留人工标记", () => {
+  withTempDir("dispatch-human-", root => {
+    cloneProject(root);
+    const { row, env } = dispatch(root);
+    const wt = row.worktree_path;
+    fs.writeFileSync(path.join(wt, "feature.txt"), "feature\n");
+    gitSync(["add", "feature.txt"], wt);
+    gitSync(["commit", "-m", "feat: demo"], wt);
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
+    const result = runIsolated(`
+      import assert from "node:assert/strict";
+      import { initDb, dbGet } from "./src/db.ts";
+      import { handleGitlabMrEvent } from "./src/gitlab.ts";
+      import { reconcileAutoMergeReview } from "./src/orchestrator.ts";
+      import * as rp from "./src/review_protocol.ts";
+      initDb();
+      const row = dbGet("SELECT * FROM work_bindings WHERE ident = 'demo-7'");
+      const dir = rp.bindingArtifactDir(row.id);
+      const sha = process.env.TEST_SHA;
+      const reportPath = rp.defaultReportPath(dir, 1, 1);
+      rp.recordReviewRequest(dir, { round: 1, attempt: 1, sha, reviewerId: "t2" });
+      rp.writeReportAtomic(reportPath, {
+        bindingId: row.id, workItem: row.ident, round: 1, attempt: 1, commit: sha,
+        reviewer: "t2", verdict: "FAIL", summary: "无法完成真机验收", issues: "- [BLOCKING] 无在线真机",
+      });
+      const report = rp.verifyAndRecordReport(dir, { reportPath, fromReviewerId: "t2" });
+      assert.equal(report.status, "accepted");
+      assert.equal(report.next_action, "fix");
+      // 模拟主会话确认无法通过仓库修改解决，直接准备人工交付。
+      assert.equal(rp.prepareDelivery(dir, {
+        sha: report.sha, verdict: report.verdict, round: report.round, reportPath: report.report_path, needsHuman: true,
+      }).ok, true);
+      const url = "https://git.example/demo/8";
+      await handleGitlabMrEvent({
+        project: { id: 42, path: "demo" },
+        object_attributes: { action: "open", iid: 8, source_branch: row.branch, url,
+          description: "Plane-Binding: " + row.id, last_commit: { id: sha } },
+      });
+      const state = rp.recordDeliveredMr(dir, { mrIid: 8, mrUrl: url });
+      assert.equal(state.delivery.needs_human, true);
+      assert.equal(state.delivery.report_path, reportPath);
+      assert.equal(state.delivery.verdict, "fail");
+      assert.equal(state.delivery.sha, sha);
+      assert.equal(state.history.length, 1);
+      assert.equal(state.pending_request, null);
+      assert.ok(!state.last_passed_sha);
+      await reconcileAutoMergeReview({
+        terminals: [], autoMergeDelaySec: 0,
+        getMergeRequestReviewStateFn: async () => assert.fail("人工交付不应触发自动审核轮询"),
+      });
+      assert.equal(rp.readLoopState(dir).auto_review.abort_reason, "binding_needs_human");
+      console.log(JSON.stringify(dbGet("SELECT status, mr_iid, needs_human FROM work_bindings WHERE id = ?", row.id)));
+    `, { ...env, TEST_SHA: sha, AUTO_MERGE_ENABLED: "1" });
+    assert.equal(result.exitCode, 0, result.stderr + result.stdout);
+    assert.deepEqual(result.json(), { status: "mr_open", mr_iid: 8, needs_human: 1 });
   });
 });
 
