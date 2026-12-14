@@ -1,0 +1,51 @@
+src/mod/panel.ts
+  s_7dd9d2b4886748::t_0aba986984db4a 10,75-80,133,152-167,530-532
+  s_7dd9d2b4886748::t_74f16bcd034ec5 529,533-545,572
+README.md
+  s_7dd9d2b4886748::t_74f16bcd034ec5 238-240
+  s_7dd9d2b4886748::t_0aba986984db4a 241
+tests/herdr-mod-switch.test.ts
+  s_7dd9d2b4886748::t_0aba986984db4a 35-36,45-47,89,104-110,131-132
+  s_7dd9d2b4886748::t_14c322c01d8dc5 10,14-31,53,75,78,95-96,103,129-130,133-140
+docs/histories/2026-12/20261212-1720-clickable-id-plane-workitem.md
+  s_7dd9d2b4886748::t_7723b50491a159 5-22,31-53
+  s_7dd9d2b4886748::t_089fb10cebb565 23
+  s_7dd9d2b4886748::t_01f9c76f8b8122 2-4
+  s_7dd9d2b4886748::t_9f3997e9a3b525 24-26,28-30
+  s_7dd9d2b4886748::t_13416fcba782a7 1,27
+src/mod/api.ts
+  s_85c7bc3a42fd9c::t_8cccc506f80f98 308
+src/web/dashboard.html
+  s_85c7bc3a42fd9c::t_3f4db49e514516 437-439,452
+src/web/dashboard.ts
+  s_85c7bc3a42fd9c::t_b35052ff728104 19,123-124,133-136,161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ba5d8fc807c6464b0b4acf487a6bfff5a83a5406",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_7dd9d2b4886748": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26498-0776-7332-94e0-67804ac7a062",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    },
+    "s_85c7bc3a42fd9c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2694e-ac59-70b3-9afc-6eaa47430b82",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
