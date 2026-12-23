@@ -40,7 +40,6 @@ import {
   PHASE_ZH,
   STATUS,
   STATUS_BY_KEY,
-  alpha,
   alertBox,
   badge,
   button,
@@ -598,7 +597,7 @@ export class Panel {
     ];
     return h_flex().id(`ph-row-${r.id}`).w_full().items_center()
       .when(!last, (e) => e.border_b(1).border_color(C.border))
-      .hover((s) => s.bg(alpha(C.accent, 5)))
+      .hover((s) => s.bg(C.hover))
       .children(COLS.map((col, index) => this.tableCell(col.w).child(contents[index])));
   }
 

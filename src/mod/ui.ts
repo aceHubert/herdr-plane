@@ -1,16 +1,17 @@
 // 面板共用的小部件。
-// 配色、字号、圆角照搬 Web 控制台（src/web/dashboard.html），不跟 Herdr 的主题走，两边看起来一样。
+// 中性基底色固定采用 Herdr App 默认黑灰主题（graphite），状态与强调色保留原鲜明配色以确保辨识度。
 import { div, type Color, type Context, type NativeElement } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { settings } from "herdr";
 
 export const C = {
-  bg: "#0b0f14",
-  panel: "#121821",
-  panel2: "#0e141c",
-  border: "#1f2a37",
-  text: "#d7dee8",
-  muted: "#7d8a9a",
+  bg: "#101114",        // graphite.chrome
+  panel: "#17191d",     // graphite.surface / background
+  panel2: "#131518",    // graphite.canvas
+  border: "#ffffff18",  // graphite.border
+  hover: "#ffffff0e",   // graphite.hover
+  text: "#eeeeef",      // graphite.foreground
+  muted: "#98999b",     // graphite.muted
   accent: "#58a6ff",
   queued: "#8b949e",
   working: "#58a6ff",
@@ -20,7 +21,7 @@ export const C = {
   failed: "#f85149",
   timeout: "#db6d28",
   closed: "#6e7681",
-  log: "#b9c4d0",
+  log: "#d2d4d9",       // graphite.terminal_foreground
 } as const satisfies Record<string, Color>;
 
 /** 工单的八种状态，顺序与网页的筛选标签一致。 */
@@ -162,7 +163,7 @@ export function closeButton(id: string, onClick: (cx: Context) => void): NativeE
   return h_flex().id(id).size(24).flex_none().items_center().justify_center().rounded(6)
     .text_size(13).text_color(C.muted)
     .cursor_pointer()
-    .hover((s) => s.bg(alpha(C.text, 8)).text_color(C.text))
+    .hover((s) => s.bg(C.hover).text_color(C.text))
     .on_click((_e, cx) => onClick(cx))
     .child("✕");
 }
