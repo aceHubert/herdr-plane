@@ -1,0 +1,18 @@
+docs/histories/2026-12/20261223-1736-mod-graphite-theme.md
+  h_8158b585b672a3 1-42
+src/mod/panel.ts
+  h_8158b585b672a3 600
+src/mod/ui.ts
+  h_8158b585b672a3 2,8-14,24,166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f6dc6b088422c3e6349fa1d2a04613152c910be4",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
