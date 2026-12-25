@@ -7,7 +7,7 @@
 //   ws error（服务器正常，推送连接出问题）—— 只显示推送连接的错误信息。
 import { div, type Context, type FocusHandle, type NativeElement, type Task } from "gpui-kit";
 import { Scrollbar, h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, openOverlay, readTextFile, window } from "herdr";
+import { appHome, checking, closeOverlay, openOverlay, panes, readTextFile, run, spaces, window } from "herdr";
 import { connect as netConnect } from "net";
 import { WebSocket } from "websocket";
 import {
@@ -365,6 +365,27 @@ export class Panel {
       props: { dialog: "settings", fixedUrl: normalizeBaseUrl(this.props.url).url } });
   }
 
+  /** 全局复用已有控制台，只有首次保留时才需要当前工作区。 */
+  private keepButton(overlay: string): NativeElement | null {
+    const home = panes().find(p => p.mod === MOD);
+    const space = home ? undefined : spaces().find(s => s.active);
+    if (!home && !space) return null;
+    return div().id("ph-keep").flex_none().px(8).py(2).rounded(5)
+      .text_size(12).text_color(C.muted).cursor_pointer()
+      .hover(s => s.bg(C.hover).text_color(C.text))
+      .on_click(() => {
+        if (home) {
+          run("pane.focus", { pane: home.pane });
+        } else if (space) {
+          const url = normalizeBaseUrl(this.props.url).url;
+          run("tab.new", { space: space.id, name: MOD, mod: MOD,
+            props: { status: this.filter, page: this.page, pageSize: this.pageSize, ...(url ? { url } : {}) } });
+        }
+        closeOverlay(overlay);
+      })
+      .child(home ? "↗ go to" : "↗ keep");
+  }
+
   private setFilter(filter: string, cx: Context): void {
     if (filter === this.filter) return;
     this.filter = filter;
@@ -458,6 +479,7 @@ export class Panel {
     const connColor = this.conn === "live" ? C.merged : this.conn === "offline" ? C.failed : C.mr;
     // 左侧显示浮窗标题，右侧信息从更新时间开始。
     const overlay = typeof this.props.overlay === "string" ? this.props.overlay : "";
+    const keep = overlay ? this.keepButton(overlay) : null;
     return h_flex().flex_none().h(40).px(18).gap(12).items_center().border_b(1).border_color(C.border)
       .when(Boolean(overlay), (e) => e.child(
         h_flex().gap(6).flex_none().items_center()
@@ -471,6 +493,7 @@ export class Panel {
         .child(dot(connColor, 8))
         .child(text(CONN_TEXT[this.conn], { color: C.muted })))
       .child(button("ph-settings", serviceLabel, () => this.openSettings()).max_w(200).truncate())
+      .when(keep !== null, e => e.child(keep as NativeElement))
       .when(Boolean(overlay), (e) => e.child(closeButton("ph-close", () => closeOverlay(overlay))));
   }
 

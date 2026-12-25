@@ -9,6 +9,7 @@ const cases = {
   ws: "旧服务的推送握手晚失败，新服务仍保持实时连接",
   viewer: "切换服务后，已打开的日志与报告仍使用原服务",
   dialogs: "控制台、服务设置、日志和报告均允许 Herdr 在点击外部时关闭",
+  keep: "控制台浮层保留筛选和分页转为标签页，跨工作区复用已有控制台",
   workItem: "工单 ID 打开各服务返回的 Plane 地址，缺失或无效的地址不可点击",
   display: "面板显示统一工单池和可选审核池，按绑定展示并复制完整 worktree 路径",
   sessions: "会话树每个终端一行，折叠保留主控，日志与接管始终指向当前终端",
@@ -51,6 +52,8 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const archivedUrl = "https://old.test/team/projects/p/issues/archived/";
   const saved = new Map<string, unknown>();
   const overlays: Array<{ kind: string; modal?: boolean; props: Record<string, unknown> }> = [];
+  const commands: unknown[] = [];
+  const panes = [{ mod: "other", pane: "other", tab: "local" }];
   const requests: string[] = [];
   const handshakes: string[] = [];
   const oldHttp = Promise.withResolvers<Response>();
@@ -63,7 +66,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
     shared: (key: string) => saved.get(key),
     setShared: (key: string, value: unknown) => saved.set(key, value),
     checking: () => false, window: () => ({ visible: true }), settings: () => ({}),
-    openOverlay: (options: typeof overlays[number]) => overlays.push(options), closeOverlay: () => {},
+    openOverlay: (options: typeof overlays[number]) => overlays.push(options),
+    closeOverlay: (id: string) => commands.push(["close", id]),
+    spaces: () => [{ id: "here", active: true, tabs: [{ id: "local" }] }],
+    panes: () => panes,
+    run: (name: string, args: unknown) => commands.push([name, args]),
   }));
   mock.module("gpui-kit", () => ({ div: mockDiv }));
   mock.module("gpui-base", () => ({ h_flex: mockDiv, v_flex: mockDiv, Scrollbar: {}, ScrollHandle: {} }));
@@ -115,6 +122,27 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const firstWork = "http://plane-one.test/team/projects/a/issues/first/";
   const secondWork = "https://plane-two.test/team/projects/b/issues/second/";
   saveService(null, "第一台", first);
+  if (scenario === "keep") {
+    assert.ok(!panel.header("服务").nodes.some(n => /↗|✕/.test(n.label)));
+    const popup = new Panel({ overlay: "dialog", status: "all", page: 3, pageSize: 20 }) as typeof panel;
+    popup.init(cx);
+    const buttons = () => popup.header("服务").nodes.filter(n => n.click);
+    assert.deepEqual(buttons().map(n => n.label), ["服务", "↗ keep", "✕"]);
+    buttons()[1].click?.({}, cx);
+    assert.deepEqual(commands, [
+      ["tab.new", { space: "here", mod: "plane-herdr", name: "plane-herdr", props: { status: "all", page: 3, pageSize: 20 } }],
+      ["close", "dialog"],
+    ]);
+    panes.push({ mod: "plane-herdr", pane: "existing", tab: "elsewhere" });
+    const go = buttons()[1];
+    assert.equal(go.label, "↗ go to");
+    go.click?.({}, cx);
+    assert.deepEqual(commands.slice(2), [["pane.focus", { pane: "existing" }], ["close", "dialog"]]);
+    panes.pop();
+    assert.equal(buttons()[1].label, "↗ keep");
+    await popup.destroy();
+    return;
+  }
   panel.init(cx);
   await settle();
   if (scenario === "viewer") {
