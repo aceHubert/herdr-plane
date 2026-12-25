@@ -1,0 +1,32 @@
+README.md
+  s_c999089ddddd24::t_e1b15d9674a30f 288
+docs/histories/2026-12/20261225-1644-global-console-keep.md
+  s_c999089ddddd24::t_ab13af3e8936a5 1-41
+src/mod/panel.ts
+  s_c999089ddddd24::t_076176dbdc1c02 368,370-372,379
+  s_c999089ddddd24::t_1f83ce683e6645 10,369,373-378,380-388,482,496
+tests/herdr-mod-switch.test.ts
+  s_c999089ddddd24::t_2d4610e34984cf 12,56,136,141-142
+  s_c999089ddddd24::t_f968387eccd5b1 55,69-73,125-135,137-140,143-145
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a79a96bd326c118c271253996fec8ed8e8149a2e",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_c999089ddddd24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2abbf-dbb7-75c2-8555-e0b5c9df4667",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
