@@ -74,7 +74,7 @@ test("loadEnvFile：遵循 已有环境变量 > .env.local > .env 的优先级",
   });
 });
 
-test("loadEnvFile：显式路径优先，固定目录优先于旧服务，XDG 与 .env.local 生效", () => {
+test("loadEnvFile：显式路径优先，固定目录优先于服务文件，XDG 与 .env.local 生效", () => {
   withTempDir("herdr-env-order-", home => {
     const xdg = path.join(home, "custom config");
     const base = path.join(home, ".config", "plane-herdr", ".env");
@@ -109,7 +109,7 @@ test("loadEnvFile：显式路径优先，固定目录优先于旧服务，XDG �
   });
 });
 
-test("loadEnvFile：未迁移时回退读取 LaunchAgent plist（含 XML 实体反转义）", () => {
+test("loadEnvFile：固定配置缺失时回退读取 LaunchAgent plist（含 XML 实体反转义）", () => {
   withTempDir("herdr-envplist-", (dir) => {
     const envDir = path.join(dir, `a&b'c"d`);
     fs.mkdirSync(envDir, { recursive: true });

@@ -321,7 +321,7 @@ flowchart TD
 | `templates/protocol/worker-protocol.md` | 作为文本打包，派发时附在 Worker 首条任务中，不作为 Herdr 模板安装 |
 | `templates/examples/custom-worker.md` | 仅供复制自建模板，不安装 |
 | `templates/notify/*.md`（各事件的通知模板） | 打包到守护进程，可在 `~/.config/plane-herdr/notify/<event>.md` 逐项覆盖 |
-| `.env.example` | 首次配置时复制到 `~/.config/plane-herdr/.env`，可用同目录 `.env.local` 覆盖 |
+| `.env.example` | 固定路径 `~/.config/plane-herdr/.env` 优先，其次为仓库根 `.env`。可用同目录 `.env.local` 覆盖 |
 | `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（含 Bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE` 和可选的 `XDG_CONFIG_HOME`） |
 | `start-plane-herdr.command` | macOS 前台登录会话启动脚本（双击或加入系统「登录项」，将守护进程托管至 Herdr 持久终端 `herdr-daemon`） |
 | `src/mod/`（Herdr 面板，TypeScript，`bun run mods` 编译） | `~/.config/herdr-app/mods/plane-herdr/`（不进守护进程 bundle） |
@@ -360,11 +360,12 @@ src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 
 ## 一、安装
 
-守护进程和 `herdr-ctl` 共用 `~/.config/plane-herdr/.env`。设置了 `XDG_CONFIG_HOME` 时，配置文件和自定义通知模板位于 `$XDG_CONFIG_HOME/plane-herdr/`。下文的 `.env` 和 `.env.local` 均指这个目录中的文件。
+**配置位置二选一**。安装脚本、模板渲染脚本和 Mac 前台启动器优先选固定路径，缺失时使用仓库根目录的 `.env`。两处都有文件时安装脚本会提醒。配置和备份始终保留在原处，卸载（包括 `--purge`）也会保留。
 
-**已有仓库配置**。跳过下方首次配置步骤，直接运行 `./install.sh`。固定路径还没有 `.env` 时，脚本会原样移动仓库里的 `.env` 和可选的 `.env.local`，目录权限为 0700，文件权限为 0600。两边都存在时以固定路径为准，脚本保留仓库文件并提醒核对。备份文件留在原处。卸载（包括 `--purge`）保留用户配置。
+- **开发机**可在仓库根目录执行 `cp .env.example .env` 和 `chmod 600 .env`。文件已由 Git 忽略。`./install.sh` 将它的绝对路径写入 LaunchAgent plist 或 systemd unit，`herdr-ctl` 在其他目录也能通过服务文件找到它。尚未生成服务文件时，可用 `HERDR_ENV_FILE="$PWD/.env" bun run dev` 调试。
+- **服务器或前台启动的 Mac** 推荐使用 `~/.config/plane-herdr/.env`。设置了 `XDG_CONFIG_HOME` 时，固定配置和自定义通知模板位于 `$XDG_CONFIG_HOME/plane-herdr/`。前台运行且没有服务文件时，使用仓库配置需要在调用 CLI 的终端显式指定 `HERDR_ENV_FILE`。
 
-**首次配置**。先填写真实地址、密钥和各角色的启动命令，详见「Agent 启动配置」。
+**首次使用固定路径**。已有配置可直接跳到安装步骤。新建配置时请填写真实地址、密钥和各角色的启动命令，详见「Agent 启动配置」。
 
 ```bash
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr"
@@ -374,7 +375,20 @@ chmod 600 "$dir/.env"
 vi "$dir/.env"
 ```
 
-**安装或升级**。macOS 上迁移后需要重新加载 plist，让 LaunchAgent 使用新路径。Linux 见 [LINUX.md](LINUX.md)。
+**可选的手动迁移**。需要从仓库切换到固定路径时，在仓库根目录执行以下命令。目标已有同名文件时先人工核对，避免覆盖。
+
+```bash
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr"
+mkdir -p -m 700 "$dir"
+if [ ! -e "$dir/.env" ] && [ ! -e "$dir/.env.local" ]; then
+  mv .env "$dir/.env" && chmod 600 "$dir/.env"
+  if [ -f .env.local ]; then
+    mv .env.local "$dir/.env.local" && chmod 600 "$dir/.env.local"
+  fi
+fi
+```
+
+**安装或升级**。macOS 上配置路径改变后需要重新加载 plist。Linux 见 [LINUX.md](LINUX.md)。
 
 ```bash
 ./install.sh          # 打包 daemon bundle 到 ~/bin、安装模板、生成 LaunchAgent plist 并校验，不启动服务
@@ -548,8 +562,10 @@ Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项�
    新建项目后由项目管理员在仓库目录下执行一次 [`scripts/plane-add-bot.ts`](scripts/plane-add-bot.ts)：
 
    ```bash
-   bun --env-file="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env" scripts/plane-add-bot.ts --api-key <管理员令牌> <项目标识或 UUID>
-   bun --env-file="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env" scripts/plane-add-bot.ts --api-key <管理员令牌> --workspace <slug> <项目标识或 UUID>    # 配置了多个 workspace 时
+   config="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env"
+   [ -f "$config" ] || config="$PWD/.env"
+   bun --env-file="$config" scripts/plane-add-bot.ts --api-key <管理员令牌> <项目标识或 UUID>
+   bun --env-file="$config" scripts/plane-add-bot.ts --api-key <管理员令牌> --workspace <slug> <项目标识或 UUID>    # 配置了多个 workspace 时
    ```
 
    这是给管理员的独立工具，不属于守护进程。令牌是项目管理员本人的个人访问令牌，只在命令里传入
@@ -599,7 +615,7 @@ Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项�
 
 完整配置及注释见 [`.env.example`](.env.example)。新增或调整 [`src/config.ts`](src/config.ts) 的环境变量时，同步更新该示例。
 
-守护进程与 `herdr-ctl` 先用显式指定的 `HERDR_ENV_FILE`，否则查找 `${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env`，未迁移时才兼容读取旧 plist 或 systemd unit 的 `HERDR_ENV_FILE`。不会按当前工作目录查找配置。键值优先级为已有环境变量 > 同目录 `.env.local` > `.env`。固定配置文件权限应为 0600，权限不符会提醒，启动继续。
+守护进程与 `herdr-ctl` 先用显式指定的 `HERDR_ENV_FILE`，否则查找 `${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env`，固定配置缺失时读取 plist 或 systemd unit 的 `HERDR_ENV_FILE`。不会按当前工作目录查找配置。键值优先级为已有环境变量 > 同目录 `.env.local` > `.env`。固定配置文件权限应为 0600，权限不符会提醒，启动继续。
 
 修改配置后执行 `bun run restart`。启动命令变更还需执行 `bun run templates`。如果配置路径、Bun 路径或 `EXTRA_PATH` 改变，重跑 `./install.sh`，macOS 需执行 `bun run stop && bun run start` 重新加载 plist，Linux 的 `bun run restart` 会先执行 `systemctl daemon-reload`。
 

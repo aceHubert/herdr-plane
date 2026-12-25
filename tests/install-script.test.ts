@@ -15,15 +15,15 @@ const INSTALL_SH = path.join(REPO_ROOT, "install.sh");
  */
 function runInstall(
   root: string,
-  opts: { bunInstallExit: number; bunBuildExit: number; xdg?: string },
+  opts: { bunInstallExit: number; bunBuildExit: number; xdg?: string; noRepoEnv?: boolean },
 ): { exitCode: number; stdout: string; stderr: string } {
-  // 迁移会移动 .env，测试必须使用独立的安装脚本副本和临时 HOME。
+  // 独立的安装脚本副本和临时 HOME，避免读写开发机配置。
   const repo = path.join(root, "repo");
   const home = path.join(root, "home");
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(home, { recursive: true });
   fs.copyFileSync(INSTALL_SH, path.join(repo, "install.sh"));
-  fs.writeFileSync(path.join(repo, ".env"), "MARK=repo\n");
+  if (!opts.noRepoEnv) fs.writeFileSync(path.join(repo, ".env"), "MARK=repo\n");
   fs.writeFileSync(path.join(repo, ".env.local"), "MARK=local\n");
   fs.writeFileSync(path.join(repo, ".env.bak.123"), "backup");
   const binDir = path.join(root, "bin");
@@ -63,29 +63,37 @@ esac
   };
 }
 
-test("install.sh：先迁移基础和覆盖文件，收紧权限，备份保留原地", () => {
-  withTempDir("herdr-migrate-", root => {
+test("install.sh：仅有仓库配置时原地使用，不创建固定文件", () => {
+  withTempDir("herdr-repo-env-", root => {
     const res = runInstall(root, { bunInstallExit: 1, bunBuildExit: 0 });
     const dir = path.join(root, "home", ".config", "plane-herdr");
-    assert.match(res.stdout, /已迁移/);
-    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.ok(res.stdout.includes("使用配置文件: " + path.join(root, "repo", ".env")));
     for (const [file, marker] of [[".env", "repo"], [".env.local", "local"]]) {
-      assert.equal(fs.existsSync(path.join(root, "repo", file)), false);
-      assert.equal(fs.readFileSync(path.join(dir, file), "utf8"), "MARK=" + marker + "\n");
-      assert.equal(fs.statSync(path.join(dir, file)).mode & 0o777, 0o600);
+      assert.equal(fs.existsSync(path.join(dir, file)), false);
+      assert.equal(fs.readFileSync(path.join(root, "repo", file), "utf8"), "MARK=" + marker + "\n");
     }
     assert.equal(fs.readFileSync(path.join(root, "repo", ".env.bak.123"), "utf8"), "backup");
   });
 });
 
-test("install.sh：XDG 已有配置时两边都不改动", () => {
+test("install.sh：两个位置都没有基础文件时即使有 .env.local 也退出", () => {
+  withTempDir("herdr-missing-env-", root => {
+    const res = runInstall(root, { bunInstallExit: 1, bunBuildExit: 0, noRepoEnv: true });
+    assert.equal(res.exitCode, 1);
+    assert.match(res.stderr, /未找到 .*plane-herdr\/\.env 或 .*repo\/\.env/);
+    assert.equal(fs.existsSync(path.join(root, "bun-calls.log")), false);
+  });
+});
+
+test("install.sh：两边都有配置时优先 XDG 并提醒，两边都不改动", () => {
   withTempDir("herdr-no-overwrite-", root => {
     const xdg = path.join(root, "custom config");
     const dir = path.join(xdg, "plane-herdr");
     fs.mkdirSync(dir, { recursive: true });
     for (const f of [".env", ".env.local"]) fs.writeFileSync(path.join(dir, f), "original");
     const res = runInstall(root, { bunInstallExit: 1, bunBuildExit: 0, xdg });
-    assert.match(res.stderr, /不覆盖/);
+    assert.ok(res.stderr.includes("以 " + path.join(dir, ".env") + " 为准"));
+    assert.ok(res.stdout.includes("使用配置文件: " + path.join(dir, ".env")));
     for (const f of [".env", ".env.local"]) {
       assert.equal(fs.readFileSync(path.join(dir, f), "utf8"), "original");
       assert.ok(fs.existsSync(path.join(root, "repo", f)));
@@ -93,7 +101,7 @@ test("install.sh：XDG 已有配置时两边都不改动", () => {
   });
 });
 
-test("install.sh：隔离安装后 CLI 在其他项目下只读固定配置，服务与模板脚本默认共用该路径", () => {
+test("安装、服务、模板和跨目录 CLI 共用固定配置或服务文件指向的仓库配置", () => {
   withTempDir("herdr-bundle-", root => {
     const repo = path.join(root, "repo");
     const home = path.join(root, "home");
@@ -126,22 +134,62 @@ echo '{"templates":[{"name":"ok","description":"plane-worker[read] test"}]}'
     fs.writeFileSync(fixed, "ORCHESTRATOR_COMMAND=codex\nWORKER_COMMAND=agy\nMERGE_REVIEWER_COMMAND=codex\n", { mode: 0o600 });
     fs.writeFileSync(fixed + ".local", "HC_BIN=" + hc + "\n", { mode: 0o600 });
     fs.writeFileSync(path.join(root, ".env"), "HC_BIN=/invalid/cwd\n");
-    fs.writeFileSync(path.join(repo, ".env"), "HC_BIN=/invalid/repo\n");
+    const repoEnv = path.join(repo, ".env");
+    fs.writeFileSync(repoEnv, "WORKER_COMMAND=codex\nHC_BIN=/invalid/repo\n");
+    fs.writeFileSync(repoEnv + ".local", "WORKER_COMMAND=claude\nHC_BIN=" + hc + "\n");
     const run = (...argv: string[]) => {
       const r = Bun.spawnSync(argv, { cwd: root, env, stdout: "pipe", stderr: "pipe" });
       assert.equal(r.exitCode, 0, r.stderr.toString());
       return r;
     };
-    run("/bin/bash", path.join(repo, "install.sh"));
-    const list = run(path.join(home, ".local/bin/herdr-ctl"), "dispatch", "list");
-    assert.equal(JSON.parse(list.stdout.toString())[0].name, "ok");
-    assert.equal(list.stderr.toString().match(/仓库仍有/g)?.length, 1);
-    const service = path.join(root, "service");
-    run(process.execPath, "--no-env-file", path.join(repo, "scripts/gen-service.ts"), "--out", service);
-    assert.ok(fs.readFileSync(service, "utf8").includes(fixed));
-    const out = path.join(root, "rendered");
-    run(process.execPath, "--no-env-file", path.join(repo, "scripts/install-herdr-templates.ts"), "--out", out);
-    assert.match(fs.readFileSync(path.join(out, "plane-default-worker.md"), "utf8"), /command: agy/);
+    const installed = process.platform === "darwin"
+      ? path.join(home, "Library/LaunchAgents/com.herdr.mac-daemon.plist")
+      : path.join(home, ".config/plane-herdr/plane-herdr.service");
+    for (const [selected, worker] of [[fixed, "agy"], [repoEnv, "claude"]]) {
+      if (selected === repoEnv) env.XDG_CONFIG_HOME = path.join(root, "empty");
+      run("/bin/bash", path.join(repo, "install.sh"));
+      assert.ok(fs.readFileSync(installed, "utf8").includes(selected));
+      const list = run(path.join(home, ".local/bin/herdr-ctl"), "dispatch", "list");
+      assert.equal(JSON.parse(list.stdout.toString())[0].name, "ok");
+      assert.equal(list.stderr.toString().match(/默认以/g)?.length ?? 0, selected === fixed ? 1 : 0);
+      const service = path.join(root, "service");
+      run(process.execPath, "--no-env-file", path.join(repo, "scripts/gen-service.ts"), "--out", service);
+      assert.ok(fs.readFileSync(service, "utf8").includes(selected));
+      const out = path.join(root, "rendered");
+      run(process.execPath, "--no-env-file", path.join(repo, "scripts/install-herdr-templates.ts"), "--out", out);
+      assert.ok(fs.readFileSync(path.join(out, "plane-default-worker.md"), "utf8").includes("command: " + worker));
+    }
+  });
+});
+
+test("前台脚本从任意目录启动时，主进程和健康检查都优先用固定配置，再用仓库配置", () => {
+  withTempDir("herdr-foreground-", root => {
+    const repo = path.join(root, "test repo");
+    const xdg = path.join(root, "config");
+    const fixed = path.join(xdg, "plane-herdr", ".env");
+    const repoEnv = path.join(repo, ".env");
+    const launcher = path.join(repo, "start-plane-herdr.command");
+    const bin = path.join(root, "tools");
+    fs.mkdirSync(repo);
+    fs.copyFileSync(path.join(REPO_ROOT, "start-plane-herdr.command"), launcher);
+    fs.symlinkSync(path.join(REPO_ROOT, "src"), path.join(repo, "src"));
+    fs.mkdirSync(path.dirname(fixed), { recursive: true });
+    fs.writeFileSync(repoEnv, "PORT=8101\n");
+    fs.writeFileSync(path.join(root, ".env"), "PORT=8100\n");
+    writeExecutableScript(bin, "uname", "#!/bin/sh\necho Darwin\n");
+    fs.symlinkSync(process.execPath, path.join(bin, "bun"));
+    writeExecutableScript(bin, "launchctl", "#!/bin/sh\nexit 1\n");
+    writeExecutableScript(bin, "hc", '#!/bin/sh\nif [ "$1" = run ]; then printf "%s\\n" "$@" > "$HOME/args"; fi\n');
+    writeExecutableScript(bin, "curl", '#!/bin/sh\necho "$2" > "$HOME/url"\n');
+    for (const [file, port] of [[repoEnv, "8101"], [fixed, "8102"]]) {
+      if (file === fixed) fs.writeFileSync(fixed, "PORT=8102\n", { mode: 0o600 });
+      const r = Bun.spawnSync(["/bin/bash", launcher], {
+        cwd: root, env: { HOME: root, XDG_CONFIG_HOME: xdg, PATH: bin + ":/usr/bin:/bin" },
+      });
+      assert.equal(r.exitCode, 0, r.stderr.toString());
+      assert.ok(fs.readFileSync(path.join(root, "args"), "utf8").split("\n").includes(file));
+      assert.equal(fs.readFileSync(path.join(root, "url"), "utf8").trim(), "http://127.0.0.1:" + port + "/healthz");
+    }
   });
 });
 

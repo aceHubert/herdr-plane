@@ -14,8 +14,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-if [ ! -f "$ENV_FILE" ]; then
-  echo "未找到 $ENV_FILE。请在仓库中运行 ./install.sh 迁移旧 .env 和 .env.local，或创建配置目录后从 .env.example 复制并填写配置。" >&2
+if [ ! -f "$ENV_FILE" ] && [ -f "$REPO_DIR/.env" ]; then
+  ENV_FILE="$REPO_DIR/.env"
+elif [ ! -f "$ENV_FILE" ]; then
+  echo "未找到 $ENV_FILE 或 $REPO_DIR/.env，请从 .env.example 复制一份，设为 0600 并填写真实配置。" >&2
   exit 1
 fi
 

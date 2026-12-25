@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
-import { DEFAULT_ENV_FILE, envFileChain } from "../src/env-file";
+import { envFileChain, installEnvFile } from "../src/env-file";
 import { COMMAND_ENV_KEYS, renderHerdrTemplate, resolveTemplateCommand, resolveToolsUsePrompt } from "../src/herdr-templates";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -48,7 +48,7 @@ function loadMergedEnv(envFile: string): Record<string, string | undefined> {
   return merged;
 }
 
-const envFile = arg("env", DEFAULT_ENV_FILE);
+const envFile = arg("env", installEnvFile(ROOT));
 const srcDir = arg("src", path.join(ROOT, "templates", "herdr"));
 const outDir = arg("out", path.join(HOME, ".config", "herdr-core", "templates"));
 const force = hasFlag("force") || Bun.env.FORCE === "1";

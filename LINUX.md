@@ -41,7 +41,7 @@ hc 终端的环境来自 herdr-core 进程，传给 `hc run` 的环境变量不�
 
 ## 安装与启动
 
-按 [README 的 Agent 启动配置](README.md#三agent-启动配置) 在用户配置目录的 `.env` 填写 `ORCHESTRATOR_COMMAND`、`WORKER_COMMAND` 和 `MERGE_REVIEWER_COMMAND`。默认由 `plane-orchestrator` 在工单 worktree 中派发 `plane-default-worker`、`plane-app-worker` 或自建模板。所有平台共用 `MAX_CONCURRENT` 个工单槽（默认 3），每个工单的 Worker 并发不限。升级前先处理在途工单，按示例迁移配置，旧模板由人工清理。
+按 [README 的 Agent 启动配置](README.md#三agent-启动配置) 在所选 `.env` 填写 `ORCHESTRATOR_COMMAND`、`WORKER_COMMAND` 和 `MERGE_REVIEWER_COMMAND`。默认由 `plane-orchestrator` 在工单 worktree 中派发 `plane-default-worker`、`plane-app-worker` 或自建模板。所有平台共用 `MAX_CONCURRENT` 个工单槽（默认 3），每个工单的 Worker 并发不限。升级前先处理在途工单，按示例迁移配置，旧模板由人工清理。
 
 ```bash
 # 仅首次配置，已有仓库 .env 时跳过这四步，直接运行安装脚本
@@ -57,7 +57,9 @@ sudo systemctl enable --now plane-herdr
 curl -fsS http://127.0.0.1:8901/healthz   # 预期 ok
 ```
 
-**旧版迁移**。固定路径为 `~/.config/plane-herdr/.env`。设置了 `XDG_CONFIG_HOME` 时配置及通知模板位于其下的 `plane-herdr/`，systemd unit 本身仍在原路径。固定文件缺失时，`./install.sh` 移动仓库 `.env` 及可选的 `.env.local`，权限设为 0600。两边都有文件时保留原件，以固定路径为准。已有服务执行 `bun run restart` 加载变更。卸载和 `--purge` 均保留配置目录。
+**配置位置**。服务器推荐 `~/.config/plane-herdr/.env`，开发机可在仓库根目录执行 `cp .env.example .env`。设置了 `XDG_CONFIG_HOME` 时固定配置与通知模板位于其下的 `plane-herdr/`，systemd unit 本身仍在原路径。安装脚本优先选固定路径，缺失时将仓库根 `.env` 的绝对路径写入 unit，不移动或复制配置。同目录的 `.env.local` 可覆盖个别键。
+
+**手动迁移可选**。确认目标目录没有同名文件后，用 `mv` 移动 `.env` 和可选的 `.env.local`，对每个文件执行 `chmod 600`。详见 [README 安装步骤](README.md#一安装)。路径变化后重新运行 `./install.sh` 和 `bun run restart`。卸载和 `--purge` 均保留配置。
 
 日常运维：`bun run start` 启动、`bun run stop` 停止、`bun run restart` 重启（先 `daemon-reload`），`bun run status` 看状态，`bun run logs` 跟踪 journald 日志（等价于 `journalctl -u plane-herdr -f`）。卸载：运行 `./uninstall.sh`（或 `bun run uninstall-local`；默认保留队列数据与 Herdr 模板，加 `--purge` 一并清理队列数据）。
 

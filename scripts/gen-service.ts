@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
-import { DEFAULT_ENV_FILE, envFileChain } from "../src/env-file";
+import { envFileChain, installEnvFile } from "../src/env-file";
 import { ENV_FILE_KEY, LAUNCH_AGENT_PATH, renderLaunchAgent, resolveStableBunPath } from "../src/launchd";
 import { renderSystemdUnit, SYSTEMD_UNIT_PATH } from "../src/systemd";
 
@@ -23,7 +23,7 @@ function arg(name: string, dft: string): string {
   return i >= 0 && Bun.argv[i + 1] ? path.resolve(Bun.argv[i + 1]) : dft;
 }
 
-const envFile = arg("env", DEFAULT_ENV_FILE);
+const envFile = arg("env", installEnvFile(ROOT));
 const out = arg("out", IS_MAC ? LAUNCH_AGENT_PATH : SYSTEMD_UNIT_PATH);
 const daemonPath = arg("daemon", path.join(HOME, "bin/herdr_mac_daemon.js"));
 
