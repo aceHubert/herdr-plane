@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mock } from "bun:test";
 import type { WsSocket } from "../src/mod/api.ts";
+import manifest from "../src/mod/mod.json";
 
 const cases = {
   http: "旧服务的队列响应晚到，面板保留新服务的队列",
   ws: "旧服务的推送握手晚失败，新服务仍保持实时连接",
   viewer: "切换服务后，已打开的日志与报告仍使用原服务",
+  dialogs: "控制台、服务设置、日志和报告均允许 Herdr 在点击外部时关闭",
   workItem: "工单 ID 打开各服务返回的 Plane 地址，缺失或无效的地址不可点击",
   display: "面板显示统一工单池和可选审核池，按绑定展示并复制完整 worktree 路径",
   sessions: "会话树每个终端一行，折叠保留主控，日志与接管始终指向当前终端",
@@ -48,7 +50,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const archived = { id: 7, ws: "team", ident: "test-20", created_at: 123.45 };
   const archivedUrl = "https://old.test/team/projects/p/issues/archived/";
   const saved = new Map<string, unknown>();
-  const overlays: Array<{ props: Record<string, unknown> }> = [];
+  const overlays: Array<{ kind: string; modal?: boolean; props: Record<string, unknown> }> = [];
   const requests: string[] = [];
   const handshakes: string[] = [];
   const oldHttp = Promise.withResolvers<Response>();
@@ -97,6 +99,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
   const panel = new Panel({}) as unknown as {
     init(cx: unknown): void;
     sync(cx: unknown): void;
+    openSettings(): void;
     openLog(row: typeof binding, terminal: string): void;
     openReports(row: typeof binding): void;
     workItemCell(row: { id: number; work_url?: string | null } & Partial<typeof archived>): ReturnType<typeof mockDiv>;
@@ -154,6 +157,15 @@ async function runScenario(scenario: Scenario): Promise<void> {
     assert.match(missing.tip, /工单/);
     for (const url of ["file:///tmp/unsafe", "javascript:alert(1)", "/relative"]) {
       assert.equal(panel.workItemCell({ id: 7, work_url: url }).click, undefined);
+    }
+  } else if (scenario === "dialogs") {
+    panel.openSettings();
+    panel.openLog(binding, "worker");
+    panel.openReports(binding);
+    assert.equal(overlays.length, 3);
+    for (const spec of [manifest.overlay, ...overlays]) {
+      assert.equal(spec.kind, "dialog");
+      assert.ok(!("modal" in spec && spec.modal));
     }
   } else if (scenario === "sessions") {
     const worker = {

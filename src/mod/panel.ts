@@ -359,10 +359,9 @@ export class Panel {
 
   // ---- 操作 -------------------------------------------------------------------------------------------------
 
-  /** 连接设置框是一个 560 宽的模态对话框，带 dialog: "settings" 标记（见 main.ts 的分发）。
-   *  mod.json 里 overlay 的默认尺寸是给「命令面板 → 打开面板」用的窗口，所以这里要写明宽度。 */
+  /** 设置框单独指定宽度，沿用 Herdr 对话框默认的点击外部关闭行为。 */
   private openSettings(): void {
-    openOverlay({ mod: MOD, kind: "dialog", modal: true, width: 560,
+    openOverlay({ mod: MOD, kind: "dialog", width: 560,
       props: { dialog: "settings", fixedUrl: normalizeBaseUrl(this.props.url).url } });
   }
 

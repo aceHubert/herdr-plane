@@ -283,7 +283,8 @@ flowchart TD
   - 如果返回的是 `null`，请核对该服务的 Plane 地址、工作区、项目和工单信息。
   - 暂时无法更新旧服务时，面板可从本机 `~/.config/herdr-app/data/plane-herdr/work-links.json` 读取已核实的历史链接。JSON 以服务完整地址为键，值为包含 `id`、`ident`、`ws`、`created_at` 和 `work_url` 的记录数组。仅当接口缺少该字段且工单身份完全一致时使用。重新打开面板会重读文件，新工单不会自动加入。
 - **打开方式**：
-  - 快捷键：按上一步绑定的快捷键（如 `Cmd+Option+T`）以悬浮窗口打开，再按一次收起；
+  - 快捷键：按上一步绑定的快捷键（如 `Cmd+Option+T`）以居中对话框打开，再按一次收起；
+  - 点击对话框外的空白区域或按 `Esc` 可关闭最上层对话框，适用于控制台、服务设置、日志和报告。标签页和固定布局中的控制台保持打开。
   - 命令面板：呼出 Herdr 命令面板（默认 `Cmd+Shift+P`），执行「plane-herdr 控制台」打开，再执行一次或点右上角 `✕` 收起；
   - 开成一个标签页：`herdr-app do tab.new '{"name":"plane-herdr","mod":"plane-herdr"}'`；
   - 固定在个人布局里：加一块 `{ "type": "block", "content": { "mod": "plane-herdr" } }`。会话节点的状态、日志和复制按钮显示在同一行。
