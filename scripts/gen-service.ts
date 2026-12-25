@@ -3,14 +3,14 @@
  * 生成守护进程的服务配置（install.sh 调用，不启动服务）：
  *   macOS：~/Library/LaunchAgents/com.herdr.mac-daemon.plist
  *   Linux：~/.config/plane-herdr/plane-herdr.service（再用 systemctl link 链接到 /etc/systemd/system/）
- * 用法：bun scripts/gen-service.ts [--env <.env 路径>] [--out <输出路径>] [--daemon <bundle 路径>]
- * 只注入 PATH、HOME 与 HERDR_ENV_FILE，其余配置由 daemon 启动时从 .env 与同目录 .env.local 读取。
+ * 用法：bun --no-env-file scripts/gen-service.ts [--env <.env 路径>] [--out <输出路径>] [--daemon <bundle 路径>]
+ * 注入 PATH、HOME、HERDR_ENV_FILE 和可选的 XDG_CONFIG_HOME，业务配置由 daemon 启动时读取。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
-import { envFileChain } from "../src/env-file";
+import { DEFAULT_ENV_FILE, envFileChain } from "../src/env-file";
 import { ENV_FILE_KEY, LAUNCH_AGENT_PATH, renderLaunchAgent, resolveStableBunPath } from "../src/launchd";
 import { renderSystemdUnit, SYSTEMD_UNIT_PATH } from "../src/systemd";
 
@@ -23,7 +23,7 @@ function arg(name: string, dft: string): string {
   return i >= 0 && Bun.argv[i + 1] ? path.resolve(Bun.argv[i + 1]) : dft;
 }
 
-const envFile = arg("env", path.join(ROOT, ".env"));
+const envFile = arg("env", DEFAULT_ENV_FILE);
 const out = arg("out", IS_MAC ? LAUNCH_AGENT_PATH : SYSTEMD_UNIT_PATH);
 const daemonPath = arg("daemon", path.join(HOME, "bin/herdr_mac_daemon.js"));
 
@@ -66,6 +66,7 @@ const content = IS_MAC
     envFile,
     pathEnv,
     home: HOME,
+    xdgConfigHome: Bun.env.XDG_CONFIG_HOME,
     stdoutPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.log"),
     stderrPath: path.join(HOME, "Library/Logs/herdr-mac-daemon.err.log"),
   })
@@ -75,6 +76,7 @@ const content = IS_MAC
     envFile,
     pathEnv,
     home: HOME,
+    xdgConfigHome: Bun.env.XDG_CONFIG_HOME,
     user: os.userInfo().username,
   }, ENV_FILE_KEY);
 

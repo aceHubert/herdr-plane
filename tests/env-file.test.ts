@@ -74,7 +74,42 @@ test("loadEnvFile：遵循 已有环境变量 > .env.local > .env 的优先级",
   });
 });
 
-test("loadEnvFile：HERDR_ENV_FILE 缺失时回退读取 LaunchAgent plist（含 XML 实体反转义）", () => {
+test("loadEnvFile：显式路径优先，固定目录优先于旧服务，XDG 与 .env.local 生效", () => {
+  withTempDir("herdr-env-order-", home => {
+    const xdg = path.join(home, "custom config");
+    const base = path.join(home, ".config", "plane-herdr", ".env");
+    const fixed = path.join(xdg, "plane-herdr", ".env");
+    const local = fixed + ".local";
+    const custom = path.join(home, "explicit.env");
+    const plist = path.join(home, "Library", "LaunchAgents", "com.herdr.mac-daemon.plist");
+    for (const file of [base, fixed, plist]) fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(plist, `<key>HERDR_ENV_FILE</key><string>${custom}</string>`);
+    fs.writeFileSync(base, "MARK=base\n", { mode: 0o600 });
+    fs.writeFileSync(fixed, "MARK=xdg\nOTHER=yes\n", { mode: 0o600 });
+    fs.writeFileSync(local, "MARK=local\n", { mode: 0o600 });
+    fs.writeFileSync(custom, "MARK=explicit\n");
+    const probe = (env: Record<string, string>) => {
+      const r = runIsolated(`
+        import { loadEnvFile } from "./src/env-file.ts";
+        const files = loadEnvFile();
+        loadEnvFile();
+        console.log(JSON.stringify([files, Bun.env.MARK, Bun.env.OTHER]));
+      `, { HOME: home, ...env });
+      assert.equal(r.exitCode, 0, r.stderr);
+      return r;
+    };
+    assert.deepEqual(probe({}).json(), [[base], "base", null]);
+    const env = { XDG_CONFIG_HOME: xdg };
+    assert.deepEqual(probe(env).json(), [[local, fixed], "local", "yes"]);
+    assert.deepEqual(probe({ ...env, HERDR_ENV_FILE: custom }).json(), [[custom], "explicit", null]);
+    assert.deepEqual(probe({ ...env, HERDR_ENV_FILE: custom + ".missing" }).json(), [[], null, null]);
+    assert.doesNotMatch(probe(env).stderr, /0600/);
+    fs.chmodSync(fixed, 0o644);
+    assert.equal(probe(env).stderr.match(/0600/g)?.length, 1);
+  });
+});
+
+test("loadEnvFile：未迁移时回退读取 LaunchAgent plist（含 XML 实体反转义）", () => {
   withTempDir("herdr-envplist-", (dir) => {
     const envDir = path.join(dir, `a&b'c"d`);
     fs.mkdirSync(envDir, { recursive: true });

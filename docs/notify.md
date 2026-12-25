@@ -69,7 +69,15 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 
 守护进程启动时若发现停留在 `sending` 的记录，会在日志提示，这些记录同样不会重发。
 
-**模板**：每个事件一个文件 `templates/notify/<event>.md`。与 `.env` 一样原地使用：守护进程从 `HERDR_ENV_FILE` 所在仓库读取 `templates/notify/`，不复制。每次发送时读取，修改后无需重启或重装；文件缺失时使用打包进守护进程的默认模板。
+**自定义模板**。守护进程每次发送时先读 `~/.config/plane-herdr/notify/<event>.md`。设置了 `XDG_CONFIG_HOME` 时，用它替换 `~/.config`。即使显式指定 `HERDR_ENV_FILE`，模板目录也保持不变。缺失或不可读的文件逐个回退到构建时打包的 `templates/notify/<event>.md`。修改用户模板无需重启，修改内置模板需要重新打包部署。
+
+例如，首次自定义交付通知时在仓库根目录执行以下命令，然后编辑复制出的文件。
+
+```bash
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/notify"
+mkdir -p "$dir"
+cp -n templates/notify/delivered.md "$dir/delivered.md"
+```
 
 - 首行是各渠道共用的纯文本标题。默认模板用不同的 emoji 标识事件类型，可在首行直接更改。其余行是 Markdown 正文。
 - `{{变量}}` 替换；`{{#flag}}…{{/flag}}` 在条件为真时保留，`{{^flag}}…{{/flag}}` 在条件为假时保留。独占一行的控制标记不占行。未知变量或条件使本次通知记为 `failed / INVALID_MESSAGE`，不发送。
@@ -103,7 +111,7 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 
 ## 渠道与配置
 
-凭据写在 `.env`，示例见 `.env.example` 的「消息通知」一节。
+凭据写在用户配置目录的 `.env` 或 `.env.local`，示例见 `.env.example` 的「消息通知」一节。
 
 | 渠道名 | 必要环境变量 | 单渠道方法 |
 | --- | --- | --- |

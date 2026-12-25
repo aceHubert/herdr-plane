@@ -1,12 +1,36 @@
 /**
- * .env 加载：LaunchAgent（macOS）或 systemd unit（Linux）只注入 HERDR_ENV_FILE，其余配置由 dotenv 读取。
- * 优先级：已有环境变量 > 同目录 .env.local > HERDR_ENV_FILE 指向的 .env。
+ * 配置文件按显式路径、用户配置目录、旧服务配置依次定位，不从工作目录加载。
+ * 键的优先级为已有环境变量 > 同目录 .env.local > .env。
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
 import { ENV_FILE_KEY, LAUNCH_AGENT_PATH } from "./launchd";
 import { parseSystemdEnv, SYSTEMD_UNIT_PATH } from "./systemd";
+
+export const CONFIG_DIR = path.join(Bun.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "plane-herdr");
+export const DEFAULT_ENV_FILE = path.join(CONFIG_DIR, ".env");
+
+// 安装后的 bundle 不在源码目录。构建时保留仓库路径仅用于提示遗留配置。
+declare const __PLANE_HERDR_REPO__: string;
+const repoDir = typeof __PLANE_HERDR_REPO__ === "string" ? __PLANE_HERDR_REPO__ : path.resolve(import.meta.dir, "..");
+let checkedConfig = false;
+
+function checkConfigOnce(): void {
+  if (checkedConfig) return;
+  checkedConfig = true;
+  const legacy = path.join(repoDir, ".env");
+  if (legacy !== DEFAULT_ENV_FILE && fs.existsSync(legacy)) {
+    console.warn(`[config] 仓库仍有 ${legacy}，固定配置 ${DEFAULT_ENV_FILE} 已存在。请检查并清理重复配置。`);
+  }
+  for (const file of envFileChain(DEFAULT_ENV_FILE)) {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat && (stat.mode & 0o7777) !== 0o600) {
+      console.warn(`[config] ${file} 权限应为 0600，请执行 chmod 600 "${file}"`);
+    }
+  }
+}
 
 function xmlUnescape(value: string): string {
   return value
@@ -42,7 +66,11 @@ export function envFileChain(file: string): string[] {
 
 /** 定位并加载 .env 与 .env.local。返回实际加载的文件路径（高优先级在前）。 */
 export function loadEnvFile(): string[] {
-  const files = envFileChain(Bun.env[ENV_FILE_KEY] || envFileFromLaunchAgent() || envFileFromSystemdUnit());
+  const fixed = fs.existsSync(DEFAULT_ENV_FILE);
+  if (fixed) checkConfigOnce();
+  // 仅兼容尚未迁移的 plist / unit，旧部署迁移完后可删除此回退。
+  const file = Bun.env[ENV_FILE_KEY] || (fixed ? DEFAULT_ENV_FILE : envFileFromLaunchAgent() || envFileFromSystemdUnit());
+  const files = envFileChain(file);
   if (!files.length) return [];
   // dotenv 多文件时先出现的值生效，且不覆盖已有环境变量。
   const { error } = dotenv.config({ path: files, quiet: true });

@@ -20,6 +20,7 @@ export interface SystemdUnitOptions {
   bunPath: string;
   daemonPath: string;
   envFile: string;
+  xdgConfigHome?: string;
   pathEnv: string;
   home: string;
   user: string;
@@ -27,6 +28,7 @@ export interface SystemdUnitOptions {
 
 export function renderSystemdUnit(o: SystemdUnitOptions, envKey = "HERDR_ENV_FILE"): string {
   const env: [string, string][] = [["PATH", o.pathEnv], ["HOME", o.home], [envKey, o.envFile]];
+  if (o.xdgConfigHome) env.push(["XDG_CONFIG_HOME", o.xdgConfigHome]);
   return `# 由 scripts/gen-service.ts 生成，请勿手改。业务配置见 HERDR_ENV_FILE 指向的 .env。
 [Unit]
 Description=plane-herdr 调度守护进程
@@ -37,7 +39,7 @@ Wants=network-online.target
 Type=simple
 User=${o.user.replaceAll("%", "%%")}
 ${env.map(([k, v]) => `Environment=${quote(`${k}=${v}`)}`).join("\n")}
-ExecStart=${quote(o.bunPath, { dollar: true })} ${quote(o.daemonPath, { dollar: true })}
+ExecStart=${quote(o.bunPath, { dollar: true })} --no-env-file ${quote(o.daemonPath, { dollar: true })}
 Restart=always
 RestartSec=5
 # 没有 systemd 用户实例时，守护进程拉起的 hc core 与 Agent 终端会留在本服务的 cgroup。

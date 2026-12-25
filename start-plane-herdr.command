@@ -4,7 +4,8 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
-ENV_FILE="$REPO_DIR/.env"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+ENV_FILE="$CONFIG_HOME/plane-herdr/.env"
 DAEMON_NAME="herdr-daemon"
 LOGIN_SHELL="${SHELL:-/bin/zsh}"
 
@@ -14,7 +15,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
-  echo "未找到 $ENV_FILE，请先执行 cp .env.example .env 并填写配置。" >&2
+  echo "未找到 $ENV_FILE。请在仓库中运行 ./install.sh 迁移旧 .env 和 .env.local，或创建配置目录后从 .env.example 复制并填写配置。" >&2
   exit 1
 fi
 
@@ -38,7 +39,7 @@ command -v bun >/dev/null 2>&1 || { echo "未找到 bun，请确认已安装并�
 hc server start
 
 # 2. 检查 herdr-daemon 持久终端状态：存活则跳过，已退出则清理后重建
-DAEMON_STATE="$(hc get --json "$DAEMON_NAME" 2>/dev/null | bun -e '
+DAEMON_STATE="$(hc get --json "$DAEMON_NAME" 2>/dev/null | bun --no-env-file -e '
   const raw = await Bun.stdin.text();
   try { console.log(JSON.parse(raw)?.state ?? ""); } catch { console.log(""); }
 ' || true)"
@@ -50,15 +51,15 @@ else
     hc rm "$DAEMON_NAME" >/dev/null 2>&1 || true
   fi
   hc run --bg --keep --name "$DAEMON_NAME" --cwd "$REPO_DIR" -- \
-    "$LOGIN_SHELL" -lc "export HERDR_ENV_FILE=\"$ENV_FILE\"; exec bun \"$REPO_DIR/src/main.ts\""
+    "$LOGIN_SHELL" -lc 'export HERDR_ENV_FILE="$1" XDG_CONFIG_HOME="$2"; exec bun --no-env-file "$3"' \
+    plane-herdr "$ENV_FILE" "$CONFIG_HOME" "$REPO_DIR/src/main.ts"
 fi
 
 # 3. 读取端口（默认 8901）并等待健康检查就绪
-PORT="$(bun -e '
-  const text = await Bun.file(process.argv[1]).text();
-  const m = text.match(/^\s*PORT\s*=\s*["'\'']?(\d+)["'\'']?/m);
-  console.log(m ? m[1] : "8901");
-' "$ENV_FILE" 2>/dev/null || echo 8901)"
+PORT="$(HERDR_ENV_FILE="$ENV_FILE" bun --no-env-file -e '
+  const { PORT } = await import(process.argv[1]);
+  console.log(PORT);
+' "$REPO_DIR/src/config.ts")"
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then

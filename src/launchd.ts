@@ -49,6 +49,7 @@ export interface LaunchAgentOptions {
   bunPath: string;
   daemonPath: string;
   envFile: string;
+  xdgConfigHome?: string;
   pathEnv: string;
   home: string;
   stdoutPath: string;
@@ -57,6 +58,7 @@ export interface LaunchAgentOptions {
 
 export function renderLaunchAgent(o: LaunchAgentOptions): string {
   const env: [string, string][] = [["PATH", o.pathEnv], ["HOME", o.home], [ENV_FILE_KEY, o.envFile]];
+  if (o.xdgConfigHome) env.push(["XDG_CONFIG_HOME", o.xdgConfigHome]);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- 由 scripts/gen-launchd.ts 生成，请勿手改。业务配置见 ${xmlEscape(o.envFile).replace(/-(?=-)/g, "- ")} -->
@@ -70,6 +72,7 @@ export function renderLaunchAgent(o: LaunchAgentOptions): string {
   <key>ProgramArguments</key>
   <array>
     <string>${xmlEscape(o.bunPath)}</string>
+    <string>--no-env-file</string>
     <string>${xmlEscape(o.daemonPath)}</string>
   </array>
   <key>EnvironmentVariables</key>

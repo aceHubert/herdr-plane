@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * 渲染并安装 Herdr 角色模板到 ~/.config/herdr-core/templates/（由 install.sh 或 `bun run templates` 调用）。
- * 用法：bun scripts/install-herdr-templates.ts [--env <.env 路径>] [--src <模板源目录>] [--out <安装目录>] [--force]
+ * 用法：bun --no-env-file scripts/install-herdr-templates.ts [--env <.env 路径>] [--src <模板源目录>] [--out <安装目录>] [--force]
  * 环境变量优先级与 daemon 一致：已有进程环境变量 > 同目录 .env.local > .env。
  * 模板 frontmatter 的 command 用 {{变量名}} 引用启动命令（ORCHESTRATOR_COMMAND / WORKER_COMMAND /
  * MERGE_REVIEWER_COMMAND，三个变量对每份模板都可用），所指变量缺失或非法时直接报错退出，不写入占位模板。
@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import dotenv from "dotenv";
-import { envFileChain } from "../src/env-file";
+import { DEFAULT_ENV_FILE, envFileChain } from "../src/env-file";
 import { COMMAND_ENV_KEYS, renderHerdrTemplate, resolveTemplateCommand, resolveToolsUsePrompt } from "../src/herdr-templates";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -48,7 +48,7 @@ function loadMergedEnv(envFile: string): Record<string, string | undefined> {
   return merged;
 }
 
-const envFile = arg("env", path.join(ROOT, ".env"));
+const envFile = arg("env", DEFAULT_ENV_FILE);
 const srcDir = arg("src", path.join(ROOT, "templates", "herdr"));
 const outDir = arg("out", path.join(HOME, ".config", "herdr-core", "templates"));
 const force = hasFlag("force") || Bun.env.FORCE === "1";

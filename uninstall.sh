@@ -63,6 +63,7 @@ fi
 remove_path "$HOME/bin/herdr_mac_daemon.js"
 remove_path "$HOME/bin/herdr_mac_daemon.ts"
 remove_path "$HOME/bin/herdr-ctl"
+remove_path "$HOME/bin/herdr-ctl.js"
 remove_path "$HOME/.local/bin/herdr-ctl"
 remove_path "$HOME/.config/herdr-app/mods/plane-herdr"
 
@@ -77,7 +78,7 @@ fi
 
 echo ""
 echo "卸载完成。以下内容已保留："
-echo "  - 仓库源码与 .env / .env.local"
+echo "  - 仓库源码与用户配置目录：${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/（含 .env、.env.local 和通知模板）"
 echo "  - Herdr 角色模板：$HOME/.config/herdr-core/templates/"
 if [ "$PURGE" -eq 0 ]; then
   echo "  - 队列数据库与验收记录：$HOME/.local/share/herdr-queue/（如需一并删除，请运行 ./uninstall.sh --purge）"

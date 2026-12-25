@@ -16,6 +16,7 @@ test("renderLaunchAgent：对 XML 特殊字符与注释双连字符转义，且�
       bunPath: "/opt/bin/bun & <v1>",
       daemonPath: `/Users/dev/my "app"/daemon's.js`,
       envFile: `/Users/dev/a---b/c&d'e"f/.env`,
+      xdgConfigHome: "/Users/dev/my & config",
       pathEnv: "/usr/local/bin:/opt/a&b/bin:/bin",
       home: "/Users/dev's <home>",
       stdoutPath: "/tmp/out & 1.log",
@@ -47,11 +48,12 @@ test("renderLaunchAgent：对 XML 特殊字符与注释双连字符转义，且�
 
     assert.equal(parsed.Label, LAUNCHD_LABEL);
     assert.equal(parsed.LimitLoadToSessionType, "Aqua");
-    assert.deepEqual(parsed.ProgramArguments, [opts.bunPath, opts.daemonPath]);
+    assert.deepEqual(parsed.ProgramArguments, [opts.bunPath, "--no-env-file", opts.daemonPath]);
     assert.deepEqual(parsed.EnvironmentVariables, {
       PATH: opts.pathEnv,
       HOME: opts.home,
       [ENV_FILE_KEY]: opts.envFile,
+      XDG_CONFIG_HOME: opts.xdgConfigHome,
     });
     assert.equal(parsed.RunAtLoad, true);
     assert.equal(parsed.KeepAlive, true);

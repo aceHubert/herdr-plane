@@ -13,7 +13,7 @@
 | `plane-app-worker` | App 分析、实现、构建和独立验收，按设备加锁测试 | `WORKER_COMMAND` |
 | `plane-merge-reviewer` | 独立审核 MR，通过 `herdr-ctl mr` 合并、打回或升级人工 | `MERGE_REVIEWER_COMMAND` |
 
-参照仓库根目录的 `.env.example`，在 `.env` 或 `.env.local` 配置启动命令。切换 Agent CLI 或模型时只需更新配置，在仓库根目录运行 `bun run templates` 即可。安装脚本将模板渲染到 `~/.config/herdr-core/templates/`。`bun run install-local` 也会执行这一步。
+参照仓库根目录的 `.env.example`，在 `~/.config/plane-herdr/.env` 或同目录 `.env.local` 配置启动命令（若设置了 `XDG_CONFIG_HOME`，用它替换 `~/.config`）。切换 Agent CLI 或模型时只需更新配置，在仓库根目录运行 `bun run templates` 即可。安装脚本将模板渲染到 `~/.config/herdr-core/templates/`。`bun run install-local` 也会执行这一步。
 
 安装时按 `已有进程环境变量 > .env.local > .env` 取值。模板头部的 `command` 可用 `{{变量名}}` 引用表中任一变量，也可直接写完整命令。引用的变量缺失或非法时，安装会中止。
 
@@ -35,7 +35,7 @@ description: plane-worker[read,verify] 只读分析和独立复核 API 字段、
 
 ## 消息通知
 
-守护进程直接读取 `templates/notify/` 下的通知模板，修改后无需重装。
+守护进程每次发送时先读 `~/.config/plane-herdr/notify/<event>.md`（支持 `XDG_CONFIG_HOME`），缺失时用构建时打包的 `templates/notify/` 默认模板。
 
 - 交付与返修包括 `delivered.md`、`delivery_blocked.md`、`fix_done.md`、`fix_needs_human.md`。
 - 运行异常包括 `failed.md`、`blocked.md`。

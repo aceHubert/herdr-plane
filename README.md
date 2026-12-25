@@ -316,13 +316,13 @@ flowchart TD
 | 文件 | 安装到 |
 |---|---|
 | `src/`（入口 `src/main.ts`，`bun build` 打包） | `~/bin/herdr_mac_daemon.js` 单文件 bundle（改码后重跑 `./install.sh` 即生效） |
-| `bin/herdr-ctl.ts` | `~/bin/herdr-ctl`（shebang `env bun`，无扩展名直接执行） |
+| `bin/herdr-ctl.ts` | `~/bin/herdr-ctl.js` 与启动脚本 `~/bin/herdr-ctl`，禁用 Bun 自动加载工作目录的配置 |
 | `templates/herdr/*.md` 与可选的 `templates/herdr/local/*.md` | 渲染到 `~/.config/herdr-core/templates/` 下同名文件 |
 | `templates/protocol/worker-protocol.md` | 作为文本打包，派发时附在 Worker 首条任务中，不作为 Herdr 模板安装 |
 | `templates/examples/custom-worker.md` | 仅供复制自建模板，不安装 |
-| `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
-| `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent（Linux 为 systemd unit）通过 `HERDR_ENV_FILE` 指向它 |
-| `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
+| `templates/notify/*.md`（各事件的通知模板） | 打包到守护进程，可在 `~/.config/plane-herdr/notify/<event>.md` 逐项覆盖 |
+| `.env.example` | 首次配置时复制到 `~/.config/plane-herdr/.env`，可用同目录 `.env.local` 覆盖 |
+| `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（含 Bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE` 和可选的 `XDG_CONFIG_HOME`） |
 | `start-plane-herdr.command` | macOS 前台登录会话启动脚本（双击或加入系统「登录项」，将守护进程托管至 Herdr 持久终端 `herdr-daemon`） |
 | `src/mod/`（Herdr 面板，TypeScript，`bun run mods` 编译） | `~/.config/herdr-app/mods/plane-herdr/`（不进守护进程 bundle） |
 
@@ -360,13 +360,25 @@ src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 
 ## 一、安装
 
-运行 `./install.sh` 前，先在 `.env` 中配置各角色的启动命令，详见「Agent 启动配置」。
+守护进程和 `herdr-ctl` 共用 `~/.config/plane-herdr/.env`。设置了 `XDG_CONFIG_HOME` 时，配置文件和自定义通知模板位于 `$XDG_CONFIG_HOME/plane-herdr/`。下文的 `.env` 和 `.env.local` 均指这个目录中的文件。
+
+**已有仓库配置**。跳过下方首次配置步骤，直接运行 `./install.sh`。固定路径还没有 `.env` 时，脚本会原样移动仓库里的 `.env` 和可选的 `.env.local`，目录权限为 0700，文件权限为 0600。两边都存在时以固定路径为准，脚本保留仓库文件并提醒核对。备份文件留在原处。卸载（包括 `--purge`）保留用户配置。
+
+**首次配置**。先填写真实地址、密钥和各角色的启动命令，详见「Agent 启动配置」。
 
 ```bash
-cp .env.example .env  # 首次安装：填写真实地址与密钥
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr"
+mkdir -p -m 700 "$dir"
+cp -n .env.example "$dir/.env"
+chmod 600 "$dir/.env"
+vi "$dir/.env"
+```
+
+**安装或升级**。macOS 上迁移后需要重新加载 plist，让 LaunchAgent 使用新路径。Linux 见 [LINUX.md](LINUX.md)。
+
+```bash
 ./install.sh          # 打包 daemon bundle 到 ~/bin、安装模板、生成 LaunchAgent plist 并校验，不启动服务
-launchctl bootout gui/$(id -u)/com.herdr.mac-daemon 2>/dev/null
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist   # plist 有改动时需重新 bootstrap
+bun run stop && bun run start
 ```
 
 > Webhook 来自其他机器，`.env` 的 `HOST` 不能保持默认的 `127.0.0.1`，改为 `0.0.0.0` 或 Mac 的内网 IP，
@@ -376,7 +388,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.pli
 
 1. **编辑 `.env`**。把所有 `CHANGEME` 换成真实地址与密钥。生成的 plist `PATH` 已包含 bun、hc 所在目录及常用 bin 目录，Agent CLI 在其他目录时用 `EXTRA_PATH` 追加，再重跑 `./install.sh`。
 2. **防休眠**：`sudo pmset -c sleep 0`（插电不休眠，防漏 Webhook、防中断模拟器）。
-3. **启动**：`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist`
+3. **核对服务**。
    验证：`launchctl print gui/$(id -u)/com.herdr.mac-daemon | grep state` 为 running，
    `tail -f ~/Library/Logs/herdr-mac-daemon.log` 出现 `[ready]`。
 4. **Webhook 入口**：Plane 与 GitLab 的服务器都要能访问 daemon 的 `HOST:PORT`，后台填写的地址形如
@@ -470,7 +482,7 @@ Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项�
 
 遇到 `worktree_prepare_failed:fetch`，检查调度机的远端访问权限和主分支是否存在，恢复后执行 `herdr-ctl retry <id>`。若是 `worktree_prepare_failed:conflict`，先核对同名分支和目录的归属。准备失败后，`retry` 和 `clean` 都会保留现场，需要先处理冲突再重试。
 
-**旧版本升级**。先完结或人工接管在途工单。新版不兼容旧验收命令、启动变量与分池配置。对照 [`.env.example`](.env.example) 更新各机器的 `.env` 和 `.env.local`，检查自建模板的命令占位符，运行 `./install.sh` 同步守护进程、CLI、协议和模板，再用 `bun run restart` 重启服务。安装脚本保留旧名模板，确认无会话依赖后由人工清理。旧版遗留的 `ci-<ident>` 临时模拟器同样需要人工核实处理。
+**旧版本升级**。先完结或人工接管在途工单。新版不兼容旧验收命令、启动变量与分池配置。对照 [`.env.example`](.env.example) 更新各机器的 `.env` 和 `.env.local`，检查自建模板的命令占位符，运行 `./install.sh` 同步守护进程、CLI、协议和模板，再按「一、安装」重新加载服务。安装脚本保留旧名模板，确认无会话依赖后由人工清理。旧版遗留的 `ci-<ident>` 临时模拟器同样需要人工核实处理。
 
 四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
@@ -536,13 +548,13 @@ Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项�
    新建项目后由项目管理员在仓库目录下执行一次 [`scripts/plane-add-bot.ts`](scripts/plane-add-bot.ts)：
 
    ```bash
-   bun scripts/plane-add-bot.ts --api-key <管理员令牌> <项目标识或 UUID>
-   bun scripts/plane-add-bot.ts --api-key <管理员令牌> --workspace <slug> <项目标识或 UUID>    # 配置了多个 workspace 时
+   bun --env-file="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env" scripts/plane-add-bot.ts --api-key <管理员令牌> <项目标识或 UUID>
+   bun --env-file="${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env" scripts/plane-add-bot.ts --api-key <管理员令牌> --workspace <slug> <项目标识或 UUID>    # 配置了多个 workspace 时
    ```
 
    这是给管理员的独立工具，不属于守护进程。令牌是项目管理员本人的个人访问令牌，只在命令里传入
    （`--api-key -` 时从标准输入读），不从环境变量读取。Plane 地址与 workspace 复用环境变量 `PLANE_URL`、
-   `PLANE_WORKSPACE`（在仓库目录下运行时取自 `.env`；`PLANE_WORKSPACES` 只配一个时取它，配了多个时必须用
+   `PLANE_WORKSPACE`（上例通过 `--env-file` 传入配置文件，`PLANE_WORKSPACES` 只配一个时取它，配了多个时必须用
    `--workspace` 指定），也可以用 `--url`、`--workspace` 覆盖。
    `--all` 处理 workspace 内全部未归档项目，`--dry-run` 只检查不修改，已在项目里的自动跳过。
    默认授予项目管理员角色，与已有项目一致，`--role member|guest` 可收紧。
@@ -587,7 +599,9 @@ Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项�
 
 完整配置及注释见 [`.env.example`](.env.example)。新增或调整 [`src/config.ts`](src/config.ts) 的环境变量时，同步更新该示例。
 
-守护进程启动时读取 `HERDR_ENV_FILE` 指向的 `.env`，同目录存在 `.env.local` 时一并读取。优先级为已有环境变量 > `.env.local` > `.env`。`herdr-ctl` 从已安装的 plist（Linux 为 systemd unit）读取同一路径。修改 `.env` 或 `.env.local` 后执行 `bun run restart` 重启即可生效。plist 与 unit 由 `scripts/gen-service.ts` 生成，请勿手改。仅在仓库移动、bun 路径变化或 `EXTRA_PATH` 调整后，重跑 `./install.sh`：macOS 执行 `bun run stop && bun run start` 重新加载 plist，Linux 的 `bun run restart` 会先执行 `systemctl daemon-reload`。
+守护进程与 `herdr-ctl` 先用显式指定的 `HERDR_ENV_FILE`，否则查找 `${XDG_CONFIG_HOME:-$HOME/.config}/plane-herdr/.env`，未迁移时才兼容读取旧 plist 或 systemd unit 的 `HERDR_ENV_FILE`。不会按当前工作目录查找配置。键值优先级为已有环境变量 > 同目录 `.env.local` > `.env`。固定配置文件权限应为 0600，权限不符会提醒，启动继续。
+
+修改配置后执行 `bun run restart`。启动命令变更还需执行 `bun run templates`。如果配置路径、Bun 路径或 `EXTRA_PATH` 改变，重跑 `./install.sh`，macOS 需执行 `bun run stop && bun run start` 重新加载 plist，Linux 的 `bun run restart` 会先执行 `systemctl daemon-reload`。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|

@@ -7,7 +7,7 @@
 - 修改管理命令时查看 `bin/herdr-ctl.ts`。控制台页面和只读 API 位于 `src/web/`，其中 `dashboard.html` 随守护进程打包。
 - Herdr 面板（队列面板与连接设置框）的源码位于 `src/mod/`，是 TypeScript，由 `bun run mods` 编译并安装到 `~/.config/herdr-app/mods/plane-herdr/`，不进守护进程的 bundle。
 - 主控、通用 Worker、App Worker 与独立合并审核的内置模板位于 `templates/herdr/*.md`。自建模板放在 Git 忽略的 `templates/herdr/local/*.md`，参考 `templates/examples/custom-worker.md`。派发逻辑见 `src/dispatch.ts`，Worker 协议从 `templates/protocol/worker-protocol.md` 作为文本打包，协议和示例不安装为 Herdr 模板。
-- 运行配置写在 Git 忽略的 `.env`（注释见 `.env.example`），macOS 的 LaunchAgent plist 与 Linux 的 systemd unit 由 `scripts/gen-service.ts` 生成，服务端部署文件位于 `server-deploy/`，MCP 配置示例位于 `mcp/`。
+- 运行配置写在 `~/.config/plane-herdr/.env`（注释见 `.env.example`），macOS 的 LaunchAgent plist 与 Linux 的 systemd unit 由 `scripts/gen-service.ts` 生成，服务端部署文件位于 `server-deploy/`，MCP 配置示例位于 `mcp/`。
 - `scripts/plane-add-bot.ts` 是给 Plane 项目管理员的独立工具（把机器人账号加入新项目），不属于守护进程：管理员令牌只在命令行传入、不从环境变量读取，Plane 地址与 workspace 复用环境变量 `PLANE_URL`、`PLANE_WORKSPACE`；不要把它接入守护进程配置或 `package.json` 命令。见 README「四、Plane 后台配置」。
 
 ## 本地开发与构建
@@ -35,7 +35,9 @@ TypeScript 使用 ES 模块、两空格缩进、双引号和分号。函数和�
 
 ## 配置与凭据
 
-从相应的 `.example` 复制本地配置。提交配置变更时只更新示例中的占位值，将真实的 Plane API 密钥、GitLab 令牌和 Webhook 密钥保存在 Git 忽略的本地文件中。
+首次配置请创建权限为 0700 的目录，执行 `cp .env.example ~/.config/plane-herdr/.env`，再将配置文件权限设为 0600。设置了 `XDG_CONFIG_HOME` 时，用该路径替换 `~/.config`。同目录 `.env.local` 可覆盖个别键，进程环境变量优先。显式 `HERDR_ENV_FILE` 优先于固定路径，旧服务文件仅用于兼容。使用 `bun run dev` 或 `bun --no-env-file` 启动，避免 Bun 自动加载工作目录配置。
+
+升级时 `./install.sh` 会迁移仓库内的旧配置并保留备份。真实 Plane API 密钥、GitLab 令牌和 Webhook 密钥只保存在用户配置中，仓库仅提交示例占位值。
 
 ## Execution Plans & Histories
 

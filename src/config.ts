@@ -1,7 +1,7 @@
-/** 配置：环境变量与 .env / .env.local（路径由 LaunchAgent / systemd unit 的 HERDR_ENV_FILE 注入），本模块是所有模块的唯一常量来源。 */
+/** 配置：环境变量与用户配置目录下的 .env / .env.local，可用 HERDR_ENV_FILE 显式指定。 */
 import os from "node:os";
 import path from "node:path";
-import { loadEnvFile } from "./env-file";
+import { CONFIG_DIR, loadEnvFile } from "./env-file";
 
 export const ENV_FILES = loadEnvFile();
 const env = Bun.env;
@@ -113,12 +113,8 @@ export const NOTIFY_EVENTS = new Set<NotifyEvent>(
     : env.NOTIFY_EVENTS.split(",").map(s => s.trim())
       .filter((s): s is NotifyEvent => (NOTIFY_EVENT_NAMES as readonly string[]).includes(s)),
 );
-/**
- * 通知模板目录：.env 所在仓库的 templates/notify/（与 .env 一样原地使用，不复制）。
- * 未加载 .env 时为空，缺失的文件回退到打包进 bundle 的内置模板。
- */
-const BASE_ENV_FILE = ENV_FILES.at(-1);
-export const NOTIFY_TEMPLATE_DIR = BASE_ENV_FILE ? path.join(path.dirname(BASE_ENV_FILE), "templates", "notify") : "";
+/** 每个事件先读用户覆盖文件，缺失时使用打包的默认模板。 */
+export const NOTIFY_TEMPLATE_DIR = path.join(CONFIG_DIR, "notify");
 
 export const BINDING_RE = /Plane-Binding:\s*(\d+)/;
 export const SAFE_REPO_RE = /^[a-zA-Z0-9._-]+$/;

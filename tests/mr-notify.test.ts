@@ -277,11 +277,15 @@ test("mr-notify：GitLab Webhook 重复投递同一交付只向飞书发送一�
   assert.deepEqual(d.rows, [{ dedup_key: "delivered:1:12", status: "accepted" }]);
 });
 
-test("config：通知模板目录默认取 .env 所在仓库的 templates/notify，未加载 .env 时回退内置模板", () => {
+test("config：通知从 XDG 配置目录逐事件覆盖，忽略显式 .env 所在仓库，缺失时回退内置模板", () => {
   const d = run(`
     import fs from "node:fs";
     import path from "node:path";
-    const repo = fs.mkdtempSync(path.join(process.env.TMPDIR, "mrn-repo-"));
+    const repo = path.join(process.env.HOME, "repo");
+    process.env.XDG_CONFIG_HOME = path.join(process.env.HOME, "custom");
+    const dir = path.join(process.env.XDG_CONFIG_HOME, "plane-herdr", "notify");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "failed.md"), "覆盖模板\\n正文");
     fs.mkdirSync(path.join(repo, "templates", "notify"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".env"), "");
     fs.writeFileSync(path.join(repo, "templates", "notify", "failed.md"), "仓库模板\\n正文");
@@ -289,13 +293,13 @@ test("config：通知模板目录默认取 .env 所在仓库的 templates/notify
     const { NOTIFY_TEMPLATE_DIR } = await import("./src/config.ts");
     const { loadTemplate, BUILTIN_TEMPLATES } = await import("./src/mr-notify.ts");
     console.log(JSON.stringify({
-      dirOk: NOTIFY_TEMPLATE_DIR === path.join(repo, "templates", "notify"),
+      dirOk: NOTIFY_TEMPLATE_DIR === dir,
       failed: loadTemplate("failed"),
       closedIsBuiltin: loadTemplate("closed") === BUILTIN_TEMPLATES.closed,
       emptyDirIsBuiltin: loadTemplate("failed", "") === BUILTIN_TEMPLATES.failed,
     }));
   `);
-  assert.deepEqual(d, { dirOk: true, failed: "仓库模板\n正文", closedIsBuiltin: true, emptyDirIsBuiltin: true });
+  assert.deepEqual(d, { dirOk: true, failed: "覆盖模板\n正文", closedIsBuiltin: true, emptyDirIsBuiltin: true });
 });
 
 test("mr-notify：配置了凭据的渠道都发送，飞书用 Markdown、其余用纯文本，邮件发往 EMAIL_TO，按渠道独立去重", () => {

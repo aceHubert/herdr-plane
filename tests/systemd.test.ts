@@ -12,6 +12,7 @@ const special = {
   envFile: `/home/dev/x%y/"q"/back\\slash $NOT_EXPANDED/.env`,
   pathEnv: "/usr/local/bin:/opt/a b/bin:/bin",
   home: "/home/dev",
+  xdgConfigHome: "/home/dev/alt config",
   user: "dev",
 };
 
@@ -20,13 +21,14 @@ test("renderSystemdUnit：Environment 转义后可由 parseSystemdEnv 原样读�
   assert.equal(parseSystemdEnv(unit, ENV_FILE_KEY), special.envFile);
   assert.equal(parseSystemdEnv(unit, "PATH"), special.pathEnv);
   assert.equal(parseSystemdEnv(unit, "HOME"), special.home);
+  assert.equal(parseSystemdEnv(unit, "XDG_CONFIG_HOME"), special.xdgConfigHome);
   assert.equal(parseSystemdEnv(unit, "MISSING"), "");
   assert.ok(unit.includes(`Environment="${ENV_FILE_KEY}=/home/dev/x%%y/\\"q\\"/back\\\\slash $NOT_EXPANDED/.env"`));
 });
 
 test("renderSystemdUnit：ExecStart 转义 $、%、引号，并保留重启不杀 Agent 的关键设置", () => {
   const unit = renderSystemdUnit(special, ENV_FILE_KEY);
-  assert.ok(unit.includes(`ExecStart="/opt/my bun/$$HOME/100%%/bun" "/home/dev/a \\"b\\"/c\\\\d.js"`), unit);
+  assert.ok(unit.includes(`ExecStart="/opt/my bun/$$HOME/100%%/bun" --no-env-file "/home/dev/a \\"b\\"/c\\\\d.js"`), unit);
   assert.match(unit, /^User=dev$/m);
   assert.match(unit, /^KillMode=process$/m);
   assert.match(unit, /^Restart=always$/m);
