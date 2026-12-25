@@ -1,0 +1,33 @@
+src/mod/panel.ts
+  s_c999089ddddd24::t_322f3283eb9be0 362,364
+docs/histories/2026-12/20261225-1624-mod-dialog-toolbar.md
+  s_c999089ddddd24::t_9ab239112d33e7 1-45
+tests/herdr-mod-switch.test.ts
+  s_c999089ddddd24::t_cc7b8969afad05 5,11,53,102,161-168
+  s_c999089ddddd24::t_d3c02c88b67e43 169
+src/mod/mod.json
+  s_c999089ddddd24::t_c2d0a76fda250d 4
+README.md
+  s_c999089ddddd24::t_322f3283eb9be0 286-287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "584516d6dec036f4ef564ce5e1e8d8a26136b0ff",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_c999089ddddd24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2abbf-dbb7-75c2-8555-e0b5c9df4667",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
