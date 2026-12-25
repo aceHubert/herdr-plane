@@ -108,7 +108,7 @@ test("ensureBindingRepo：本地平铺命中、SEARCH_ROOTS BFS remote 匹配、
       function insert(repoName) {
         const r = dbRun(
           "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + repoName, "p1", repoName + "-1", repoName, "/nonexistent/" + repoName, "/tmp/wt", "feat/1", "plane-1", "plane-worker", 1
+          "wi-" + repoName, "p1", repoName + "-1", repoName, "/nonexistent/" + repoName, "/tmp/wt", "feat/1", "plane-1", "custom-orchestrator", 1
         );
         return dbGet("SELECT * FROM work_bindings WHERE id = ?", Number(r.lastInsertRowid));
       }
@@ -139,26 +139,26 @@ test("ensureBindingRepo：本地平铺命中、SEARCH_ROOTS BFS remote 匹配、
 
     assert.equal(out.flat.ok, true);
     assert.equal(out.flat.row.repo_dir, flatDir);
-    assert.equal(out.flat.row.is_app, 1);
-    assert.equal(out.flat.row.template, "app-worker");
+    assert.equal(out.flat.row.is_app, null);
+    assert.equal(out.flat.row.template, "custom-orchestrator");
     assert.equal(out.flat.row.platform_hint, "iOS/Android");
 
     assert.equal(out.shallow.ok, true);
     assert.equal(out.shallow.row.repo_dir, shallowDir);
-    assert.equal(out.shallow.row.is_app, 1);
+    assert.equal(out.shallow.row.is_app, null);
     assert.equal(out.shallow.row.platform_hint, "HarmonyOS");
 
     assert.equal(out.nested.ok, false);
 
     assert.equal(out.flutter.ok, true);
     assert.equal(out.flutter.row.repo_dir, flutterDir);
-    assert.equal(out.flutter.row.is_app, 1);
+    assert.equal(out.flutter.row.is_app, null);
     assert.equal(out.flutter.row.platform_hint, "Flutter-App");
 
     assert.equal(out.general.ok, true);
     assert.equal(out.general.row.repo_dir, genDir);
-    assert.equal(out.general.row.is_app, 0);
-    assert.equal(out.general.row.template, "plane-worker");
+    assert.equal(out.general.row.is_app, null);
+    assert.equal(out.general.row.template, "custom-orchestrator");
     assert.equal(out.general.row.platform_hint, "General");
 
     assert.equal(out.missing.ok, false);

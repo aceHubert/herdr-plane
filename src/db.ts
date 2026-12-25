@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DB_PATH } from "./config";
 
-export const ACTIVE_STATUSES = ["queued", "working", "publishing", "mr_open"];
+export const ACTIVE_STATUSES = ["queued", "working", "publishing", "mr_open", "blocked"];
 
 if (DB_PATH !== ":memory:") {
   fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });

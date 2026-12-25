@@ -6,7 +6,7 @@
  *
  * HC_SNAPSHOT：调度循环每轮 reconcile 刷新的会话快照，Web 控制台据此展示
  * running 会话的存活 / blocked 状态（快照时间越新越可信）。 */
-import { HC } from "./config";
+import { HC, MERGE_REVIEW_TEMPLATE } from "./config";
 import { log } from "./log";
 import { sh } from "./sh";
 
@@ -29,6 +29,7 @@ export type HcTerminal = {
   signal?: number | null;
   agent?: string | null;
   template?: string | null;
+  labels?: Record<string, string> | null;
   turn?: number;
 };
 
@@ -42,6 +43,7 @@ export type HcTerminalInfo = {
   exit_code?: number | null;
   signal?: number | null;
   first_message?: { sent?: boolean } | null;
+  labels?: Record<string, string> | null;
 };
 
 export type SessionTreeNode = {
@@ -55,28 +57,20 @@ export type SessionTreeNode = {
   signal: number | null;
   agent: string | null;
   template: string | null;
+  job: string | null;
+  access: string | null;
+  rev: string | null;
   turn: number | null;
   children: SessionTreeNode[];
 };
 
-/** 生成合法的验收终端名 acc-<ident>（1-32 字符、a-z 0-9 . _ -、非 t\d+）。 */
-export function makeAccName(ident: string, bindingId: number): string {
-  let name = `acc-${ident}`.toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^-+|-+$/g, "");
-  if (name.length >= 1 && name.length <= 32 && !/^t\d+$/.test(name)) return name;
-  return `acc-b${bindingId}`;
-}
+// 新旧审核前缀都需要补查标签，旧前缀仅供识别和回收。
+const REVIEW_PREFIX = /^(?:mr-verify|mrv)-/;
 
-/** 生成合法的独立合并审核顶级终端名 mrv-<ident>；超长或非法时回退 mrv-b<bindingId>。 */
-export function makeMergeReviewName(ident: string, bindingId: number): string {
-  let name = `mrv-${ident}`.toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/-{2,}/g, "-")
-    .replace(/^-+|-+$/g, "");
-  if (name.length >= 1 && name.length <= 32 && !/^t\d+$/.test(name)) return name;
-  return `mrv-b${bindingId}`;
+/** 归属只取绑定标签。角色按模板识别，旧版 hc 未给模板时才参考角色前缀。 */
+export function isBindingReviewer(t: HcTerminal, bindingId: number): boolean {
+  return t.labels?.plane_binding === String(bindingId) && !t.labels.orch &&
+    (t.template ? t.template === MERGE_REVIEW_TEMPLATE : REVIEW_PREFIX.test(t.name ?? ""));
 }
 
 /** 从 status 字段（字符串或 { app, state } 对象）提取可读状态。 */
@@ -92,35 +86,56 @@ export function extractHcStatus(raw: unknown): string | null {
  * 调用方据此避免把失败误判成“全部退出”）。 */
 export function hcLsNames(): Set<string> | null {
   try {
-    const r = sh([HC, "ls"], 15000);
+    const r = sh([HC, "ls", "--json"], 15000);
     if (r.code !== 0) return null;
-    try {
-      const data = JSON.parse(r.stdout);
-      return new Set((data.terminals ?? []).map((t: any) => t.name).filter(Boolean));
-    } catch {
-      return new Set(r.stdout.split("\n").filter(l => l.includes("plane-") || l.includes("acc-") || l.includes("mrv-")).map(l => l.trim()));
-    }
+    const { terminals } = JSON.parse(r.stdout);
+    if (!Array.isArray(terminals)) return null;
+    return new Set(terminals.map(t => t.name).filter(Boolean));
   } catch (e) {
     log(`[warn] hc ls 失败: ${e}`);
     return null;
   }
 }
 
-export function hcLsAll(hcBin = HC): HcTerminal[] | null {
+// 旧版 hc ls 不返回标签。前缀仅缩小补查范围，改名后的主控直属子终端也要补查。
+const terminalLabels = new Map<string, { at: number; labels: Record<string, string> }>();
+
+export function hcLsAll(hcBin = HC, hydrateLabels = true): HcTerminal[] | null {
   try {
     const r = sh([hcBin, "ls", "--all", "--json"], 15000);
     if (r.code !== 0) return null;
     const data = JSON.parse(r.stdout);
-    return Array.isArray(data.terminals) ? data.terminals : [];
+    if (!Array.isArray(data.terminals)) return null;
+    const terminals: HcTerminal[] = data.terminals;
+    if (!hydrateLabels) return terminals;
+    const parents = new Set(terminals.filter(t => t.name?.startsWith("plane-")).flatMap(t => [t.address, t.name]));
+    const present = new Set<string>();
+    const now = Date.now();
+    for (const t of terminals) {
+      const name = t.name ?? "";
+      if (t.labels || (!/^(?:plane|w)-/.test(name) && !REVIEW_PREFIX.test(name) && !(t.parent && parents.has(t.parent)))) continue;
+      const key = JSON.stringify([hcBin, t.address, t.name]);
+      present.add(key);
+      const cached = terminalLabels.get(key);
+      if (!cached || (t.state === "live" && now - cached.at >= 30000)) {
+        const info = hcGetInfo(t.address, hcBin);
+        if (info) terminalLabels.set(key, { at: now, labels: info.labels ?? {} });
+      }
+      t.labels = terminalLabels.get(key)?.labels;
+    }
+    for (const key of terminalLabels.keys()) {
+      if (!present.has(key)) terminalLabels.delete(key);
+    }
+    return terminals;
   } catch (e) {
     log(`[warn] hc ls --all 失败: ${e}`);
     return null;
   }
 }
 
-export function hcGetInfo(name: string): HcTerminalInfo | null {
+export function hcGetInfo(name: string, hcBin = HC): HcTerminalInfo | null {
   try {
-    const r = sh([HC, "get", "--json", name], 15000);
+    const r = sh([hcBin, "get", "--json", name], 15000);
     if (r.code !== 0) return null;
     return JSON.parse(r.stdout) as HcTerminalInfo;
   } catch {
@@ -198,13 +213,15 @@ export type HcRunResult = {
 
 /** 以 --bg --json 启动终端，返回终端地址与首条任务送达确认状态。 */
 export function hcRunBg(params: {
+  bindingId: number;
   name: string;
   cwd: string;
   template: string;
   prompt: string;
 }): HcRunResult {
   const r = sh(
-    [HC, "run", "--bg", "--json", "--name", params.name, "--cwd", params.cwd, params.template, params.prompt],
+    [HC, "run", "--bg", "--json", "--name", params.name, "--cwd", params.cwd,
+      "--label", `plane_binding=${params.bindingId}`, params.template, params.prompt],
     60000,
   );
   if (r.code !== 0) {
@@ -226,6 +243,11 @@ export function hcKillAndRm(name: string, hcBin = HC): void {
   if (!name) return;
   try { sh([hcBin, "kill", name], 15000); } catch { /* 忽略 */ }
   try { sh([hcBin, "rm", name], 15000); } catch { /* 忽略 */ }
+}
+
+/** 明确标记为其他绑定的终端不能因同名或父子关系被接管。无标签旧终端保留精确匹配。 */
+export function bindingTerminals(terminals: HcTerminal[], bindingId: number): HcTerminal[] {
+  return terminals.filter(t => !t.labels?.plane_binding || t.labels.plane_binding === String(bindingId));
 }
 
 function buildTreeFromRoot(terminals: HcTerminal[], root: HcTerminal): SessionTreeNode {
@@ -260,6 +282,9 @@ function buildTreeFromRoot(terminals: HcTerminal[], root: HcTerminal): SessionTr
       signal: t.signal ?? null,
       agent: t.agent ?? null,
       template: t.template ?? null,
+      job: t.labels?.orch ?? null,
+      access: t.labels?.orch_access ?? null,
+      rev: t.labels?.orch_rev ?? null,
       turn: typeof t.turn === "number" ? t.turn : null,
       children: rawChildren.map(toNode),
     };
@@ -283,7 +308,9 @@ export function buildSessionTree(
   terminals: HcTerminal[],
   rootName: string,
   fallbackRootAddress?: string | null,
+  bindingId?: number,
 ): SessionTreeNode | null {
+  if (bindingId != null) terminals = bindingTerminals(terminals, bindingId);
   const byName = terminals.filter(t => t.name && t.name === rootName);
   let root: HcTerminal | undefined =
     byName.find(t => t.state === "live") ?? byName[byName.length - 1];

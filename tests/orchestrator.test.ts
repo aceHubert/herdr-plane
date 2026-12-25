@@ -2,10 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { runIsolated, withTempDir, writeExecutableScript } from "./_helpers.ts";
+import { gitSync, runIsolated, withTempDir, writeExecutableScript } from "./_helpers.ts";
+
+function initFixRepo(root: string, ident: string) {
+  const wt = path.join(root, "wt");
+  gitSync(["init", "-b", "feat/" + ident, wt], root);
+  gitSync(["commit", "--allow-empty", "-m", "已交付"], wt);
+  return wt;
+}
 
 test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立审核；主会话退出标 needs_human", () => {
   withTempDir("herdr-orch-work-", (root) => {
+    const wt = initFixRepo(root, "fix-done");
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
     const mockHc = writeExecutableScript(root, "mock-hc", "#!/bin/sh\nexit 0\n");
     const res = runIsolated(
       `
@@ -13,29 +22,28 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
       import { reconcileWorkingBindings, reconcileAndDispatchMrOpen, reconcileAutoMergeReview } from "./src/orchestrator.ts";
       import { recordReviewNote } from "./src/gitlab.ts";
       import {
-        bindingArtifactDir, initLoopState, startMrFixBatch, recordReviewRequest, writeReportAtomic,
-        defaultReportPath, verifyAndRecordReport, finishMrFixBatch, readLoopState, prepareDelivery,
-        recordDeliveredMr, ensureAutoReviewReady,
+        bindingArtifactDir, initLoopState, startMrFixBatch, writeReportAtomic,
+        defaultReportPath, recordAcceptance, finishMrFixBatch, readLoopState,
+        openIdleWindow, ensureAutoReviewReady,
       } from "./src/review_protocol.ts";
 
       initDb();
       const ins = (ident, startedAt) => {
         const r = dbRun(
-          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, started_at, working_started_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", 0, 1, 10, "working", startedAt, startedAt, startedAt
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, started_at, working_started_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", ident, "demo", "/r", process.env.WT, "feat/" + ident, "plane-" + ident, "plane-orchestrator", 1, 10, "working", startedAt, startedAt, startedAt
         );
         return Number(r.lastInsertRowid);
       };
 
-      // 1. 首次验收失败仍交付 MR。普通人工评论唤醒原会话，验收通过后才解除人工标记。
+      // 1. 人工接手的 MR 收到修改意见，唤醒原主控，验收通过后才解除人工标记。
       const idDone = ins("fix-done", 1000);
       const dirDone = bindingArtifactDir(idDone);
       initLoopState(dirDone, {
         bindingId: idDone, ident: "fix-done", trunk: "main", branch: "feat/fix-done",
-        worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        worktreePath: process.env.WT,
       });
-      prepareDelivery(dirDone, { sha: "bbbbbbb", verdict: "fail", needsHuman: true, round: 2, reportPath: "failed.md" });
-      const delivery = recordDeliveredMr(dirDone, { mrIid: 10, mrUrl: "https://gl/mr/10" }).delivery;
+      const delivery = openIdleWindow(dirDone, { timeoutSec: 600, workerTerminalId: "t1", delivered: true }).delivery;
       dbRun("UPDATE work_bindings SET status = 'mr_open', needs_human = 1 WHERE id = ?", idDone);
       ensureAutoReviewReady(dirDone, { sha: "bbbbbbb", now: 900 });
       const terminals = [{ address: "t1", name: "plane-fix-done", parent: null, state: "live", status: "idle" }];
@@ -49,20 +57,21 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
       await reconcileAndDispatchMrOpen({ ...opts, now: 1000 });
       const repairing = dbGet("SELECT status, needs_human FROM work_bindings WHERE id = ?", idDone);
       const batchId = readLoopState(dirDone).mr_fix.batch_id;
-      recordReviewRequest(dirDone, { batchId, round: 1, attempt: 1, sha: "aaaaaaa", reviewerId: "t2" });
-      writeReportAtomic(defaultReportPath(dirDone, 1, 1, batchId), {
-        bindingId: idDone, batchId, workItem: "fix-done", round: 1, attempt: 1,
-        commit: "aaaaaaa", reviewer: "t2", verdict: "PASS", summary: "ok", issues: "",
+      const sha = process.env.SHA;
+      const reportPath = defaultReportPath(dirDone, 1, batchId);
+      writeReportAtomic(reportPath, {
+        bindingId: idDone, batchId, workItem: "fix-done", round: 1,
+        commit: sha, reviewer: "t1", verdict: "PASS", summary: "ok", issues: "",
       });
-      verifyAndRecordReport(dirDone, { batchId, fromReviewerId: "t2" });
-      finishMrFixBatch(dirDone, { batchId, commitSha: "aaaaaaa", now: 1050 });
+      recordAcceptance(dirDone, { batchId, sha, reportPath, round: 1 });
+      finishMrFixBatch(dirDone, { batchId, commitSha: sha, now: 1050 });
 
       // 2. 返修中主终端中途退出（已过 BOOT_GRACE_SEC）
       const idDead = ins("fix-dead", 1000);
       const dirDead = bindingArtifactDir(idDead);
       initLoopState(dirDead, {
         bindingId: idDead, ident: "fix-dead", trunk: "main", branch: "feat/fix-dead",
-        worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        worktreePath: "",
       });
       startMrFixBatch(dirDead, { batchId: "b-dead", noteIds: [2], mode: "reuse", workerTerminalId: "t9", now: 1000 });
 
@@ -84,6 +93,7 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
         HC_BIN: mockHc,
         BOOT_GRACE_SEC: "30",
         AUTO_MERGE_ENABLED: "1",
+        WT: wt, SHA: sha,
       },
     );
     assert.equal(res.exitCode, 0, res.stderr);
@@ -91,11 +101,10 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
     assert.equal(d.progressed, true);
     assert.equal(d.stopped, "aborted");
     assert.deepEqual(d.repairing, { status: "working", needs_human: 1 });
-    assert.deepEqual(d.doneRow, { status: "mr_open", needs_human: 0, fail_reason: "", mr_iid: 10, worktree_path: "/w" });
+    assert.deepEqual(d.doneRow, { status: "mr_open", needs_human: 0, fail_reason: "", mr_iid: 10, worktree_path: wt });
     assert.equal(d.review.status, "waiting");
-    assert.equal(d.review.head_sha, "aaaaaaa");
+    assert.equal(d.review.head_sha, sha);
     assert.equal(d.review.ready_at, 1100);
-    assert.equal(d.original.verdict, "fail");
     assert.deepEqual(d.original, d.delivery);
     assert.equal(d.doneIdleDeadline, 1700);
     assert.deepEqual(d.deadRow, { status: "mr_open", needs_human: 1, fail_reason: "mr_fix_needs_human:worker_exited" });
@@ -103,76 +112,126 @@ test("reconcileWorkingBindings：人工评论返修验收通过后恢复独立�
   });
 });
 
-test("同一 MR 的连续评论批次可分别在首轮和复验轮提前转人工，保留原交付和本批报告", () => {
+test("评论返修受阻转 blocked，新评论复用或重启主控，保留原交付与 PASS 基线", () => {
   withTempDir("herdr-mr-early-stop-", root => {
+    const wt = initFixRepo(root, "demo-1");
+    gitSync(["update-ref", "refs/remotes/origin/main", "HEAD"], wt);
+    gitSync(["commit", "--allow-empty", "-m", "首次交付"], wt);
     const prompts = path.join(root, "prompts");
     const mockHc = writeExecutableScript(root, "mock-hc", `#!/bin/sh
-if [ "$1" = send ]; then printf '%s\\0' "$3" >> "$PROMPTS"; fi
+if [ "$1" = send ] && [ "$2" = t1 ]; then printf '%s\\0' "$3" >> "$PROMPTS"; fi
+if [ "$1" = run ]; then
+  while [ "$#" -gt 2 ]; do shift; done
+  printf '%s\\0%s\\0' "$1" "$2" >> "$PROMPTS"
+  echo '{"address":"t8","first_message":{"sent":true}}'
+fi
 exit 0
 `);
     const res = runIsolated(`
       import assert from "node:assert/strict";
+      import { gitSync } from "./tests/_helpers.ts";
       import { initDb, dbRun, dbGet } from "./src/db.ts";
       import { recordReviewNote } from "./src/gitlab.ts";
-      import { buildContext } from "./src/mr-notify.ts";
-      import { reconcileAndDispatchMrOpen, reconcileWorkingBindings } from "./src/orchestrator.ts";
+      import { reconcileAndDispatchMrOpen, reconcileWorkingBindings, reconcileAutoMergeReview } from "./src/orchestrator.ts";
       import * as rp from "./src/review_protocol.ts";
       initDb();
+      const wt = process.env.WT;
+      const head = () => gitSync(["rev-parse", "HEAD"], wt);
       const id = Number(dbRun(
-        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        "wi", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-worker", 0, 1, 10, "mr_open", 100
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "wi", "p1", "team-mr", "demo-1", "demo", "/r", wt, "feat/demo-1", "plane-demo-1", "plane-orchestrator", 1, 10, "mr_open", 100
       ).lastInsertRowid);
       const row = () => dbGet("SELECT * FROM work_bindings WHERE id = ?", id);
       const dir = rp.bindingArtifactDir(id);
-      rp.ensureLoopStateForBinding(dir, row());
+      rp.initLoopState(dir, {
+        bindingId: id, ident: row().ident, branch: row().branch, trunk: "main", worktreePath: wt,
+      });
+      const baseline = head();
+      const reportPath = rp.defaultReportPath(dir, 1);
+      rp.writeReportAtomic(reportPath, {
+        bindingId: id, workItem: "demo-1", round: 1, commit: baseline, reviewer: "t1",
+        verdict: "PASS", summary: "已交付", issues: "",
+      });
+      rp.recordAcceptance(dir, { sha: baseline, reportPath, round: 1 });
+      assert.ok(rp.prepareDelivery(dir, { sha: baseline, reportPath, round: 1 }).ok);
       const original = rp.recordDeliveredMr(dir, { mrIid: 10, mrUrl: "https://gl/mr/10" }).delivery;
       const opts = {
         terminals: [{ address: "t1", name: "plane-demo-1", parent: null, state: "live", status: "idle" }],
-        maxReviewRounds: 3, idleTimeoutSec: 600,
+        idleTimeoutSec: 600,
       };
-      for (const stopAt of [1, 2]) {
-        const now = 1000 * stopAt;
-        recordReviewNote({ bindingId: id, author: "alice", noteText: "@plane 修改 " + stopAt,
-          fileLoc: "", noteUrl: "", gitlabNoteId: stopAt, createdAt: now - 30 });
+      // 首批首轮受阻，第二批复验受阻，第三批重新启动主控并在本地提交上通过。
+      for (const index of [1, 2, 3]) {
+        const now = 1000 + 100 * index;
+        recordReviewNote({ bindingId: id, author: "alice", noteText: "@plane 修改 " + index,
+          fileLoc: "", noteUrl: "", gitlabNoteId: index, createdAt: now - 30 });
+        if (index === 3) opts.terminals = [];
         await reconcileAndDispatchMrOpen({ ...opts, now });
         assert.equal(row().status, "working");
-        const batchId = rp.readLoopState(dir).mr_fix.batch_id;
-        const reason = stopAt === 1 ? "缺少签名证书" : "真机未接入";
-        for (let round = 1; round <= stopAt; round++) {
-          const sha = round === 1 ? "aaaaaaa" : "bbbbbbb";
-          const reportPath = rp.defaultReportPath(dir, round, 1, batchId);
-          rp.recordReviewRequest(dir, { batchId, round, attempt: 1, sha, reviewerId: "t2" });
+        assert.equal(row().working_started_at, now);
+        const batch = rp.readLoopState(dir).mr_fix;
+        assert.equal(batch.baseline_sha, baseline);
+        assert.equal(batch.mode, index === 3 ? "respawn" : "reuse");
+        const batchId = batch.batch_id;
+        if (index === 3) {
+          assert.equal(batch.worker_terminal_id, "t8");
+          const sha = head();
+          const reportPath = rp.defaultReportPath(dir, 1, batchId);
           rp.writeReportAtomic(reportPath, {
-            bindingId: id, batchId, workItem: "demo-1", round, attempt: 1, commit: sha, reviewer: "t2",
-            verdict: "FAIL", summary: "未通过", issues: "- [BLOCKING] " + (round === stopAt ? reason : "遗漏边界判断"),
+            bindingId: id, batchId, workItem: "demo-1", round: 1, commit: sha, reviewer: "t8",
+            verdict: "PASS", summary: "真机验收通过", issues: "",
           });
-          const report = rp.verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" });
-          assert.equal(report.next_action, "fix");
-          if (round < stopAt) {
-            rp.recordFixStart(dir, { batchId, round, fromSha: sha, reportPath });
-            rp.recordCommitAfterFix(dir, "bbbbbbb", batchId);
-          }
+          rp.recordAcceptance(dir, { batchId, sha, reportPath, round: 1 });
+          assert.ok(rp.finishMrFixBatch(dir, { batchId, commitSha: sha, now: now + 1 }).ok);
+          await reconcileWorkingBindings({ ...opts, now: now + 2 });
+          assert.deepEqual([row().status, row().mr_iid, row().needs_human], ["mr_open", 10, 0]);
+          break;
+        }
+        const reason = index === 1 ? "缺少签名证书" : "真机未接入";
+        for (let round = 1; round <= index; round++) {
+          gitSync(["commit", "--allow-empty", "-m", "返修 " + index + "-" + round], wt);
+          const sha = head();
+          const reportPath = rp.defaultReportPath(dir, round, batchId);
+          rp.writeReportAtomic(reportPath, {
+            bindingId: id, batchId, workItem: "demo-1", round, commit: sha, reviewer: "t1",
+            verdict: "FAIL", summary: "未通过", issues: "- [BLOCKING] " + (round === index ? reason : "遗漏边界判断"),
+          });
+          rp.recordAcceptance(dir, { batchId, round, sha, reportPath });
         }
         assert.ok(rp.failMrFixBatch(dir, { batchId, reason, now: now + 1 }).ok);
         await reconcileWorkingBindings({ ...opts, now: now + 2 });
         const state = rp.readLoopState(dir);
         assert.deepEqual(state.delivery, original);
         assert.equal(state.mr_fix.status, "needs_human");
-        assert.equal(state.mr_fix.pending_request, null);
-        assert.equal(state.mr_fix.history.length, stopAt);
-        assert.equal(state.batch_history.length, stopAt);
+        assert.equal(state.mr_fix.history.length, index);
+        assert.equal(state.batch_history.length, index);
         const fresh = row();
-        assert.deepEqual([fresh.status, fresh.mr_iid, fresh.needs_human], ["mr_open", 10, 1]);
-        const ctx = buildContext(fresh, "fix_needs_human", { key: batchId });
-        assert.equal(ctx.raw["review.issues"], "- [BLOCKING] " + reason);
+        assert.deepEqual([fresh.status, fresh.mr_iid, fresh.needs_human, fresh.fail_reason], ["blocked", 10, 1, reason]);
+        assert.equal(rp.readResumeContext(dir).last_commit_sha, head());
+        recordReviewNote({ bindingId: id, author: "alice", noteText: "@plane resume",
+          fileLoc: "", noteUrl: "", gitlabNoteId: 100 + index, createdAt: now + 3 });
+        await reconcileAndDispatchMrOpen({ ...opts, now: now + 30 });
+        await reconcileAutoMergeReview({ ...opts, now: now + 30, autoMergeEnabled: true, autoMergeDelaySec: 0,
+          getMergeRequestReviewStateFn: async () => assert.fail("blocked 工单不应进入自动审核"),
+        });
+        assert.equal(row().status, "blocked");
+        assert.equal(rp.readLoopState(dir).mr_fix.batch_id, batchId);
       }
-    `, { QUEUE_DB: ":memory:", HC_BIN: mockHc, PROMPTS: prompts, ARTIFACTS_ROOT: path.join(root, "artifacts") });
+    `, { QUEUE_DB: ":memory:", WT: wt, HC_BIN: mockHc, PROMPTS: prompts, ARTIFACTS_ROOT: path.join(root, "artifacts") });
     assert.equal(res.exitCode, 0, res.stderr + res.stdout);
-    const messages = fs.readFileSync(prompts, "utf8").split("\0").filter(Boolean);
-    assert.equal(messages.length, 2);
-    for (const prompt of messages) {
-      assert.match(prompt, /每轮.*逐条复核.*\[BLOCKING\].*当轮结束验收/);
-      assert.match(prompt, /严禁推送覆盖原 MR[\s\S]*fail-mr-fix .*--batch mrfix-/);
+    const [first, second, template, third, ...extra] = fs.readFileSync(prompts, "utf8").split("\0").filter(Boolean);
+    assert.equal(extra.length, 0);
+    assert.equal(template, "plane-orchestrator");
+    assert.match(second, /缺少签名证书/);
+    assert.match(third, /真机未接入/);
+    assert.match(third, /accept-mrfix-.*-r2\.md/);
+    assert.ok(third.includes(gitSync(["rev-parse", "HEAD"], wt)));
+    for (const [i, prompt] of [first, second, third].entries()) {
+      assert.ok(prompt.includes("修改 " + (i + 1)));
+      assert.match(prompt, /Plane 工作区: team-mr\b/);
+      assert.match(prompt, /mrfix-/);
+      assert.match(prompt, /fail-mr-fix/);
+      assert.match(prompt, /batch-scope/);
+      assert.match(prompt, /record-acceptance/);
     }
   });
 });
@@ -184,7 +243,7 @@ test("reconcileAndDispatchMrOpen：复用空闲会话派发评论、空闲到期
       root,
       "mock-hc",
       `#!/bin/sh
-echo "$1 $2" >> "${callsLog}"
+echo "$1 $2 $3" >> "${callsLog}"
 exit 0
 `,
     );
@@ -198,8 +257,8 @@ exit 0
       initDb();
       const ins = (ident, wt) => {
         const r = dbRun(
-          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + ident, "p1", ident, "demo", "/r", wt, "feat/" + ident, "plane-" + ident, "plane-worker", 0, 1, 10, "mr_open", 100
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", ident, "demo", "/r", wt, "feat/" + ident, "plane-" + ident, "plane-orchestrator", 1, 10, "mr_open", 100
         );
         return Number(r.lastInsertRowid);
       };
@@ -258,6 +317,7 @@ exit 0
     assert.equal(d.missingNoteHandled, 0);
     const hcCalls = fs.readFileSync(callsLog, "utf8");
     assert.match(hcCalls, /send t1/);
+    assert.match(hcCalls, /Plane 工作区: 未记录（.*不得使用工具默认工作区/);
     assert.match(hcCalls, /rm t2/);
   });
 });
@@ -276,8 +336,8 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
         const row = {
           work_item_id: "wi-" + ident, plane_project_id: "p1", plane_workspace: "ws", ident,
           repo_name: "demo", repo_dir: "/r", worktree_path: "/w", branch: "feat/" + ident,
-          hc_session: "plane-" + ident, template: "plane-worker", prompt_title: "需求 " + ident,
-          is_app: 0, gitlab_project_id: 1, mr_iid: null, mr_url: "", status: "working",
+          hc_session: "plane-" + ident, template: "plane-orchestrator", prompt_title: "需求 " + ident,
+          gitlab_project_id: 1, mr_iid: null, mr_url: "", status: "working",
           started_at: 1000, working_started_at: 1000, created_at: 1000, ...extra,
         };
         const keys = Object.keys(row);
@@ -290,22 +350,24 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       const idPhase = ins("phase-3");
       const idFixErr = ins("fixerr-4", { mr_iid: 20, mr_url: "https://git.example.com/g/demo/-/merge_requests/20" });
 
-      // idPhase 处于 state.phase = needs_human，无需等防抖立即核对并提醒
+      // 已明确登记交付受阻，直接通知并保留现场，不做 GitLab 交付查询。
       const dirPhase = bindingArtifactDir(idPhase);
       initLoopState(dirPhase, {
         bindingId: idPhase, ident: "phase-3", trunk: "main", branch: "feat/phase-3",
-        worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        worktreePath: "/w",
       });
       const stPhase = readLoopState(dirPhase);
-      stPhase.phase = "needs_human";
-      stPhase.last_error = "review_error_exhausted";
+      stPhase.phase = "blocked";
+      stPhase.reason = stPhase.last_error = "device_busy";
+      stPhase.sha = "a".repeat(40);
+      stPhase.report = dirPhase + "/accept-r1.md";
       writeLoopState(dirPhase, stPhase);
 
       const sent = [];
       const mrChecks = [];
       const notifyDeps = {
         env: { FEISHU_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/test" },
-        events: new Set(["delivered", "blocked"]),
+        events: new Set(["delivered", "blocked", "delivery_blocked"]),
         fetchAssignees: async () => [],
         kit: {
           async pushMessage(factory, { channels }) {
@@ -326,11 +388,11 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "working", turn: 1 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "working", turn: 1 },
           { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
           { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
           { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+          { address: "t4c", name: "w-fixerr-4-1", parent: "t4", state: "live", status: "error", turn: 1 },
         ],
         stallDelaySec: 30,
         now: 1050,
@@ -344,11 +406,11 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "done", turn: 1 },
           { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
           { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
           { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+          { address: "t4c", name: "w-fixerr-4-1", parent: "t4", state: "live", status: "error", turn: 1 },
         ],
         stallDelaySec: 30,
         now: 1060,
@@ -362,11 +424,11 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "done", turn: 1 },
           { address: "t2", name: "plane-hasmr-2", parent: null, state: "live", status: "done", turn: 1 },
           { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
           { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+          { address: "t4c", name: "w-fixerr-4-1", parent: "t4", state: "live", status: "error", turn: 1 },
         ],
         stallDelaySec: 30,
         now: 1095,
@@ -380,10 +442,10 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "done", turn: 1 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "done", turn: 1 },
           { address: "t3", name: "plane-phase-3", parent: null, state: "live", status: "idle", turn: 1 },
           { address: "t4", name: "plane-fixerr-4", parent: null, state: "live", status: "idle", turn: 1 },
-          { address: "t4c", name: "acc-fixerr-4", parent: "t4", state: "live", status: "error", turn: 1 },
+          { address: "t4c", name: "w-fixerr-4-1", parent: "t4", state: "live", status: "error", turn: 1 },
         ],
         stallDelaySec: 30,
         now: 1110,
@@ -397,7 +459,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "working", turn: 2 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "working", turn: 2 },
         ],
         stallDelaySec: 30,
         now: 1120,
@@ -407,7 +469,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
         ],
         stallDelaySec: 30,
         now: 1130,
@@ -417,7 +479,7 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
       await reconcileWorkingBindings({
         terminals: [
           { address: "t1", name: "plane-stall-1", parent: null, state: "live", status: "idle", turn: 2 },
-          { address: "t1c", name: "acc-stall-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
+          { address: "t1c", name: "w-stall-1-1", parent: "t1", state: "live", status: "blocked", turn: 2 },
         ],
         stallDelaySec: 30,
         now: 1165,
@@ -446,18 +508,20 @@ test("reconcileWorkingBindings：全会话树无 working 且 MR 未建时防抖�
     );
     assert.equal(res.exitCode, 0, res.stderr + res.stdout);
     const d = res.json();
-    // t=1050 只有 phase=needs_human 立即核对并提醒
+    // t=1050 只有 phase=blocked 立即通知，后续不再发送。
     assert.equal(d.after1050.sent, 1);
-    assert.deepEqual(d.after1050.mrChecks, [3]);
+    assert.deepEqual(d.after1050.mrChecks, []);
+    assert.deepEqual(d.notifRows.filter((n: any) => n.binding_id === 3).map((n: any) => n.event), ["delivery_blocked"]);
+    assert.match(d.sentMsgs[0].content, /device\\?_busy/);
     // t=1060 未满防抖，无新增通知也无重复核对
     assert.equal(d.after1060.sent, 1);
-    assert.deepEqual(d.after1060.mrChecks, [3]);
+    assert.deepEqual(d.after1060.mrChecks, []);
     // t=1095 满防抖：idStall(blocked) + idHasMr(delivered) + idFixErr(blocked) 新增 3 条
     assert.equal(d.after1095.sent, 4);
-    assert.deepEqual(d.after1095.mrChecks, [3, 1, 2]);
+    assert.deepEqual(d.after1095.mrChecks, [1, 2]);
     // t=1110 再次轮询，绝对不重复发通知、也不重复查 GitLab
     assert.equal(d.after1110.sent, 4);
-    assert.deepEqual(d.after1110.mrChecks, [3, 1, 2]);
+    assert.deepEqual(d.after1110.mrChecks, [1, 2]);
     // idHasMr 已自动按正常交付转 mr_open，并回填 mr.sha 初始化 auto_review 等待态
     assert.deepEqual(d.hasMrRow, { status: "mr_open", mr_iid: 99 });
     assert.equal(d.hasMrAutoReview?.status, "waiting");
@@ -484,8 +548,8 @@ test("reconcileAndDispatchMrOpen：空闲主会话 blocked 且有待发评论时
       initDb();
       const ins = (ident) => {
         const r = dbRun(
-          "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, is_app, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + ident, "p1", "ws", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", "标题 " + ident, 0, 1, 15, "https://git.example.com/g/demo/-/merge_requests/15", "mr_open", 100
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", "ws", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-orchestrator", "标题 " + ident, 1, 15, "https://git.example.com/g/demo/-/merge_requests/15", "mr_open", 100
         );
         return Number(r.lastInsertRowid);
       };
@@ -561,8 +625,8 @@ exit 0
         const row = {
           work_item_id: "wi-" + ident, plane_project_id: "p1", plane_workspace: "ws", ident,
           repo_name: "demo", repo_dir: "/r", worktree_path: "/w", branch: "feat/" + ident,
-          hc_session: "plane-" + ident, template: "plane-worker", prompt_title: "需求 " + ident,
-          is_app: 0, gitlab_project_id: 1, mr_iid: null, mr_url: "", status,
+          hc_session: "plane-" + ident, template: "plane-orchestrator", prompt_title: "需求 " + ident,
+          gitlab_project_id: 1, mr_iid: null, mr_url: "", status,
           started_at: 1000, working_started_at: 1000, created_at: 1000, ...extra,
         };
         const keys = Object.keys(row);
@@ -576,9 +640,9 @@ exit 0
       // pause-1：1100 到 1200 停摆 100s，其余时间在干活
       // active-1：一直在干活
       // fix-1：mr_open，评论已就绪，等并发池有空位
-      const idQuota = ins("quota-1", "working");
+      const idQuota = ins("quota-1", "working", { platform_hint: "iOS" });
       const idPause = ins("pause-1", "working");
-      const idActive = ins("active-1", "working");
+      const idActive = ins("active-1", "working", { platform_hint: "Android" });
       const idFix = ins("fix-1", "mr_open", { mr_iid: 30, mr_url: "https://git.example.com/g/demo/-/merge_requests/30", working_started_at: null });
       dbRun("INSERT INTO review_notes (binding_id, author, note, created_at) VALUES (?,?,?,?)", idFix, "alice", "@plane fix", 900);
 

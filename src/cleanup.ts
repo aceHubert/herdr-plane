@@ -1,22 +1,22 @@
-/** 清理：绑定结束后的日志归档 / 会话树销毁 / worktree / 分支 / 临时模拟器回收。
+/** 清理：绑定结束后的日志归档 / 会话树销毁 / worktree / 分支 / 设备锁回收。
  *  注意：artifacts 目录（报告与归档日志）在清理后仍保留，供 Web 排障回看。 */
 import fs from "node:fs";
 import path from "node:path";
 import {
+  bindingTerminals,
   buildSessionTree,
   buildSubtreeById,
   flattenSessionTree,
   hcLsAll,
   hcReadLog,
+  isBindingReviewer,
   isStrictDescendant,
-  makeAccName,
-  makeMergeReviewName,
   removeSubtreePostOrder,
   type HcTerminal,
   type RemoveSubtreeResult,
   type SessionTreeNode,
 } from "./hc";
-import { HC } from "./config";
+import { DB_PATH, HC } from "./config";
 import { dbGet } from "./db";
 import { log } from "./log";
 import {
@@ -47,24 +47,28 @@ export function cleanupTmpArtifacts(ident: string): void {
   } catch { /* 忽略 */ }
 }
 
-export function cleanupTempSimulators(ident: string): void {
-  // 没有 Xcode 的机器（如 Linux）上不会有 iOS 模拟器，直接跳过。
-  if (!Bun.which("xcrun")) return;
-  const targetName = `ci-${ident}`;
+/** 仅回收本绑定遗留的设备锁，不操作设备或跟随符号链接。 */
+export function cleanupDeviceLocks(bindingId: number, writeLog = log): void {
+  if (DB_PATH === ":memory:" || !Number.isSafeInteger(bindingId) || bindingId < 1) return;
+  const root = path.join(path.dirname(DB_PATH), "device-locks");
   try {
-    const r = sh(["xcrun", "simctl", "list", "devices", "-j"], 15000);
-    if (r.code !== 0) return;
-    for (const devList of Object.values<any>(JSON.parse(r.stdout).devices ?? {})) {
-      for (const dev of devList) {
-        if (dev?.name === targetName && dev?.udid) {
-          sh(["xcrun", "simctl", "shutdown", dev.udid], 15000);
-          sh(["xcrun", "simctl", "delete", dev.udid], 15000);
-          log(`[sim-cleanup] 已回收残留模拟器 ${targetName} (${dev.udid})`);
-        }
+    if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const dir = path.join(root, entry.name);
+      try {
+        const owner = path.join(dir, "owner");
+        if (!fs.lstatSync(owner, { throwIfNoEntry: false })?.isFile()) continue;
+        const bindings = fs.readFileSync(owner, "utf8").split(/\r?\n/).filter(line => line.startsWith("binding="));
+        if (bindings.length !== 1 || bindings[0] !== `binding=${bindingId}`) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        writeLog(`[device-lock] binding=${bindingId} 已回收 ${entry.name}`);
+      } catch (e) {
+        writeLog(`[warn] binding=${bindingId} 回收设备锁 ${entry.name} 失败: ${e}`);
       }
     }
   } catch (e) {
-    log(`[warn] 清理临时模拟器失败: ${e}`);
+    writeLog(`[warn] 扫描设备锁失败: ${e}`);
   }
 }
 
@@ -113,11 +117,11 @@ function collectExactSubtreesPostOrder(
   return out;
 }
 
-/** 归档工单会话树（及 state.json 中登记的终端及其后代子树）可读日志，便于清理后排障。 */
-export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | null): string[] {
+function bindingLogTargets(row: any, terminals?: HcTerminal[] | null): Map<string, LogNodeMeta> {
   const dir = bindingArtifactDir(row.id);
   const state = readLoopState(dir);
-  const list = terminals ?? hcLsAll() ?? [];
+  const all = terminals ?? hcLsAll() ?? [];
+  const list = bindingTerminals(all, row.id);
   const tree = buildSessionTree(list, row.hc_session, state?.worker_terminal_id);
   const nodes = flattenSessionTree(tree);
 
@@ -128,11 +132,8 @@ export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | n
   const extraSubtreeNodes = collectExactSubtreesPostOrder(list, [
     row.hc_session,
     state?.worker_terminal_id,
-    state?.reviewer_terminal_id,
-    state?.mr_fix?.reviewer_terminal_id,
     state?.auto_review?.reviewer_terminal_id,
-    makeAccName(row.ident, row.id),
-    makeMergeReviewName(row.ident, row.id),
+    ...list.filter(t => t.labels?.plane_binding === String(row.id) && !targets.has(t.address)).map(t => t.address),
   ]);
   for (const n of extraSubtreeNodes) {
     if (!targets.has(n.address)) targets.set(n.address, nodeToMeta(n));
@@ -140,12 +141,11 @@ export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | n
   for (const extra of [
     row.hc_session,
     state?.worker_terminal_id,
-    state?.reviewer_terminal_id,
-    state?.mr_fix?.reviewer_terminal_id,
     state?.auto_review?.reviewer_terminal_id,
   ]) {
     if (!extra) continue;
     const hit = list.find(t => t.address === extra || t.name === extra);
+    if (!hit && all.some(t => t.address === extra || t.name === extra)) continue;
     const key = hit?.address ?? extra;
     if (!targets.has(key)) {
       targets.set(key, hit
@@ -162,6 +162,14 @@ export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | n
     }
   }
 
+  return targets;
+}
+
+/** 单独归档时覆盖全部登记终端，回收时仅归档实际要回收的节点。 */
+export function archiveBindingSessionLogs(
+  row: any, terminals?: HcTerminal[] | null, targets = bindingLogTargets(row, terminals),
+): string[] {
+  const dir = bindingArtifactDir(row.id);
   const archived: string[] = [];
   for (const [key, meta] of targets) {
     const r = hcReadLog(key, 400);
@@ -169,15 +177,6 @@ export function archiveBindingSessionLogs(row: any, terminals?: HcTerminal[] | n
     archived.push(archiveTerminalLog(dir, key, r.text, meta));
   }
   return archived;
-}
-
-function treeNodeIds(tree: SessionTreeNode | null): Set<string> {
-  const ids = new Set<string>();
-  for (const n of flattenSessionTree(tree)) {
-    ids.add(n.address);
-    if (n.name) ids.add(n.name);
-  }
-  return ids;
 }
 
 function belongsToForeignTree(
@@ -213,10 +212,10 @@ function collectOuterSubtrees(
   );
 }
 
-/** 采集最近提交 SHA、验收报告与归档日志路径，原子写入工单目录 resume-context.json。 */
+/** 采集最近提交 SHA、验收报告与归档日志路径，原子写入工单目录 resume.json。 */
 export function saveBindingResumeSnapshot(
   row: any,
-  opts?: { reason?: string; recycledAt?: number | null; terminals?: HcTerminal[] | null },
+  opts?: { reason?: string; recycledAt?: number | null; terminals?: HcTerminal[] | null; note?: string },
 ): ResumeContext {
   const dir = bindingArtifactDir(row.id);
   const state = readLoopState(dir);
@@ -229,7 +228,7 @@ export function saveBindingResumeSnapshot(
     if (h.code === 0) sha = h.stdout.trim();
   }
   if (!sha) {
-    sha = state?.mr_fix?.commit_sha || state?.delivery?.sha || prev?.last_commit_sha || "";
+    sha = state?.sha || state?.mr_fix?.commit_sha || state?.delivery?.sha || prev?.last_commit_sha || "";
   }
 
   const lastHistory = state?.history?.length ? state.history[state.history.length - 1] : null;
@@ -243,7 +242,9 @@ export function saveBindingResumeSnapshot(
     trunk: row.trunk || state?.trunk || prev?.trunk || "",
     worktree_path: row.worktree_path,
     last_commit_sha: sha,
-    needs_human: Boolean(row.needs_human || state?.delivery?.needs_human),
+    needs_human: Boolean(row.needs_human),
+    blocked_reason: row.status === "blocked" ? row.fail_reason || state?.reason || state?.mr_fix?.last_error : undefined,
+    note: opts?.note ?? prev?.note,
     report_paths: artifacts.reports.map(r => r.path),
     archived_log_paths: artifacts.archivedLogs.map(l => l.path),
     last_summary: lastSummary,
@@ -254,13 +255,19 @@ export function saveBindingResumeSnapshot(
   return saveResumeContext(dir, ctx);
 }
 
-/** 先归档实际归属的会话树（含脱离的 reviewer 后代子树）的可读日志，再按子节点优先的后序顺序回收终端（失败保留祖先、不误碰他树）。 */
+/** 先归档主控树与脱离的带标签 Worker，再按子节点优先的后序顺序回收（失败保留祖先）。 */
 export function cleanupBindingTerminals(
   row: any,
   terminals?: HcTerminal[] | null,
-  opts?: { excludeIds?: Set<string>; includeAutoReview?: boolean },
+  opts?: {
+    excludeIds?: Set<string>;
+    includeAutoReview?: boolean;
+    beforeRemove?: (targets: ReadonlyMap<string, LogNodeMeta>) => void;
+    writeLog?: typeof log;
+  },
 ): RemoveSubtreeResult {
-  const list = terminals ?? hcLsAll();
+  const all = terminals ?? hcLsAll();
+  const list = all && bindingTerminals(all, row.id);
   if (!list) {
     const target = row.hc_session || `binding-${row.id}`;
     log(`[warn] binding=${row.id} hc ls --all 不可用，跳过整树清理并保留关联以待重试`);
@@ -275,8 +282,6 @@ export function cleanupBindingTerminals(
   const includeAutoReview = opts?.includeAutoReview !== false;
   const dir = bindingArtifactDir(row.id);
   const state = readLoopState(dir);
-  const accName = makeAccName(row.ident, row.id);
-  const mergeReviewName = makeMergeReviewName(row.ident, row.id);
   const rawMainTree = buildSessionTree(list, row.hc_session, state?.worker_terminal_id);
   const mainTree = rawMainTree && (
     excludeIds?.has(rawMainTree.address) || (rawMainTree.name && excludeIds?.has(rawMainTree.name))
@@ -294,12 +299,10 @@ export function cleanupBindingTerminals(
   const subtrees = collectOuterSubtrees(
     list,
     [
-      state?.reviewer_terminal_id,
-      state?.mr_fix?.reviewer_terminal_id,
-      ...(includeAutoReview
-        ? [state?.auto_review?.reviewer_terminal_id, mergeReviewName]
-        : []),
-      accName,
+      ...list.filter(t => t.labels?.plane_binding === String(row.id) && !ownIds.has(t.address)
+        && (includeAutoReview || (!isBindingReviewer(t, row.id) && t.address !== state?.auto_review?.reviewer_terminal_id)))
+        .map(t => t.address),
+      ...(includeAutoReview ? [state?.auto_review?.reviewer_terminal_id] : []),
       row.hc_session,
       state?.worker_terminal_id,
     ],
@@ -307,18 +310,15 @@ export function cleanupBindingTerminals(
   );
 
   // 先对实际归属、未被 excludeIds 排除的节点归档日志，再执行后序清理
-  const archivedAddrs = new Set<string>();
+  const targets = new Map<string, LogNodeMeta>();
   for (const sub of subtrees) {
     for (const n of flattenSessionTree(sub)) {
-      if (archivedAddrs.has(n.address)) continue;
       if (excludeIds?.has(n.address) || (n.name && excludeIds?.has(n.name))) continue;
-      archivedAddrs.add(n.address);
-      const r = hcReadLog(n.address, 400);
-      if (r.text || r.code === 0) {
-        archiveTerminalLog(dir, n.address, r.text, nodeToMeta(n));
-      }
+      targets.set(n.address, nodeToMeta(n));
     }
   }
+  archiveBindingSessionLogs(row, list, targets);
+  opts?.beforeRemove?.(targets);
 
   const removed: string[] = [];
   const failed: RemoveSubtreeResult["failed"] = [];
@@ -330,25 +330,28 @@ export function cleanupBindingTerminals(
     failed.push(...res.failed);
     skippedAncestors.push(...res.skippedAncestors);
     if (!res.ok) {
-      log(`[warn] binding=${row.id} 终端子树 ${sub.address} 清理未完全成功（已保留祖先记录）`);
+      (opts?.writeLog ?? log)(`[warn] binding=${row.id} 终端子树 ${sub.address} 清理未完全成功（已保留祖先记录）`);
     }
   }
+  const ok = failed.length === 0 && skippedAncestors.length === 0;
+  if (ok) cleanupDeviceLocks(row.id, opts?.writeLog);
   return {
-    ok: failed.length === 0 && skippedAncestors.length === 0,
+    ok,
     removed,
     failed,
     skippedAncestors,
   };
 }
 
-/** 仅归档并回收独立合并审核顶级终端及其子树，不影响开发/验收主会话。 */
+/** 仅归档并回收独立合并审核顶级终端及其子树，不影响主控及 Worker。 */
 export function cleanupAutoReviewTerminals(
   row: any,
   terminals?: HcTerminal[] | null,
 ): RemoveSubtreeResult {
-  const list = terminals ?? hcLsAll();
+  const all = terminals ?? hcLsAll();
+  const list = all && bindingTerminals(all, row.id);
   if (!list) {
-    const target = makeMergeReviewName(row.ident, row.id);
+    const target = `binding-${row.id}`;
     return {
       ok: false,
       removed: [],
@@ -360,7 +363,7 @@ export function cleanupAutoReviewTerminals(
   const state = readLoopState(dir);
   const roots = [
     state?.auto_review?.reviewer_terminal_id,
-    makeMergeReviewName(row.ident, row.id),
+    ...list.filter(t => isBindingReviewer(t, row.id)).map(t => t.address),
   ];
   const subtrees = collectOuterSubtrees(list, roots);
   const archivedAddrs = new Set<string>();
@@ -401,9 +404,14 @@ export function hasUnclaimedWorkspace(row: { status: string; fail_reason?: strin
 /** 从已登记的工单工作树找回主仓，兼容主仓移动并修复 Git 关联后的旧绑定。 */
 function worktreeOwner(row: any): string | null {
   const wt = row.worktree_path;
+  // 后缀只在入队时生成，回收核对库中的分支、目录名和 Git 的实际检出。
+  const name = path.basename(wt);
+  const prefix = `${row.ident}-`;
+  const legacy = row.branch === `feat/${row.ident}`;
   if (!path.isAbsolute(wt) || !fs.lstatSync(wt).isDirectory()
     || !fs.lstatSync(path.join(wt, ".git"), { throwIfNoEntry: false })?.isFile()
-    || row.branch !== `feat/${row.ident}` || row.branch === row.trunk) return null;
+    || (!legacy && (row.branch !== `feat/${name}` || !name.startsWith(prefix) || !/^[0-9a-f]{6}$/.test(name.slice(prefix.length))))
+    || row.branch === row.trunk) return null;
   const branch = sh(["git", "-C", wt, "symbolic-ref", "HEAD"]);
   const common = sh(["git", "-C", wt, "rev-parse", "--git-common-dir"]);
   if (branch.code !== 0 || branch.stdout.trim() !== `refs/heads/${row.branch}`
@@ -434,6 +442,14 @@ export function recycleBindingWorktree(row: any, now: number): boolean {
         log(`[warn] binding=${row.id} 无法确认工作树归属，保留 ${wt}`);
         return false;
       }
+      // 返修受阻后，远端合并或关闭的是旧版本。干净的工作树也可能有仅存在于本机的提交。
+      if (state?.mr_fix?.status === "needs_human") {
+        const local = sh(["git", "-C", wt, "rev-list", "-1", "HEAD", "--not", "--remotes=origin"]);
+        if (local.code !== 0 || local.stdout.trim()) {
+          log(`[warn] binding=${row.id} 无法确认受阻返修的提交已推送，保留 ${wt}`);
+          return false;
+        }
+      }
       const result = sh(["git", "-C", repo, "worktree", "remove", wt], 120000);
       if (result.code !== 0 || fs.lstatSync(wt, { throwIfNoEntry: false })) {
         log(`[warn] binding=${row.id} 工作树回收失败（git exit=${result.code}），保留现场等待重试: ${wt}`);
@@ -454,8 +470,8 @@ export function recycleBindingWorktree(row: any, now: number): boolean {
 }
 
 export function cleanupBindingWorkspace(row: any): boolean {
-  if (hasUnclaimedWorkspace(row)) return false;
+  if (row.status === "blocked" || hasUnclaimedWorkspace(row)) return false;
   cleanupTmpArtifacts(row.ident);
-  if (row.is_app) cleanupTempSimulators(row.ident);
+  cleanupDeviceLocks(row.id);
   return recycleBindingWorktree(row, Date.now() / 1000);
 }

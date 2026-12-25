@@ -21,7 +21,7 @@ test("herdr-ctl mr comment：用开发角色 GITLAB_TOKEN 发表评论，正文�
       const inserted = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-1", "p1", "DEMO-1", "demo", "/repo", "/worktree", "feat/demo-1",
-        "plane-demo-1", "plane-worker", 77, 41, "https://gitlab.example.invalid/team/demo/-/merge_requests/41", "working", 1, "main",
+        "plane-demo-1", "plane-orchestrator", 77, 41, "https://gitlab.example.invalid/team/demo/-/merge_requests/41", "working", 1, "main",
       );
       const calls = [];
       globalThis.fetch = async (url, init) => {
@@ -74,7 +74,7 @@ test("herdr-ctl mr comment：--body 已带 [Agent] 时不重复加前缀", () =>
       const inserted = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-2", "p1", "DEMO-2", "demo", "/repo", "/worktree", "feat/demo-2",
-        "plane-demo-2", "plane-worker", 88, 42, "mr_open", 1, "main",
+        "plane-demo-2", "plane-orchestrator", 88, 42, "mr_open", 1, "main",
       );
       const bodies = [];
       globalThis.fetch = async (_url, init) => {
@@ -111,12 +111,12 @@ test("herdr-ctl mr comment：MR 尚未创建、正文为空、文件不可读时
       const noMr = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-3", "p1", "DEMO-3", "demo", "/repo", "/worktree", "feat/demo-3",
-        "plane-demo-3", "plane-worker", 99, "working", 1, "main",
+        "plane-demo-3", "plane-orchestrator", 99, "working", 1, "main",
       );
       const withMr = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-4", "p1", "DEMO-4", "demo", "/repo", "/worktree", "feat/demo-4",
-        "plane-demo-4", "plane-worker", 99, 43, "mr_open", 1, "main",
+        "plane-demo-4", "plane-orchestrator", 99, 43, "mr_open", 1, "main",
       );
       let requests = 0;
       globalThis.fetch = async () => { requests++; return Response.json({ id: 1 }, { status: 201 }); };

@@ -15,6 +15,7 @@ import autoMergeNeedsHumanTpl from "../templates/notify/auto_merge_needs_human.m
 import blockedTpl from "../templates/notify/blocked.md" with { type: "text" };
 import closedTpl from "../templates/notify/closed.md" with { type: "text" };
 import deliveredTpl from "../templates/notify/delivered.md" with { type: "text" };
+import deliveryBlockedTpl from "../templates/notify/delivery_blocked.md" with { type: "text" };
 import failedTpl from "../templates/notify/failed.md" with { type: "text" };
 import fixDoneTpl from "../templates/notify/fix_done.md" with { type: "text" };
 import fixNeedsHumanTpl from "../templates/notify/fix_needs_human.md" with { type: "text" };
@@ -23,6 +24,7 @@ import mergedTpl from "../templates/notify/merged.md" with { type: "text" };
 /** 内置默认模板：模板目录缺少对应文件时使用。 */
 export const BUILTIN_TEMPLATES: Record<NotifyEvent, string> = {
   delivered: deliveredTpl,
+  delivery_blocked: deliveryBlockedTpl,
   fix_done: fixDoneTpl,
   fix_needs_human: fixNeedsHumanTpl,
   failed: failedTpl,
@@ -122,7 +124,7 @@ export type NotifyDetail = {
   planeClosed?: boolean;
   /** 可选覆盖的 Plane 负责人显示名（多人用「、」拼接）；省略时在后台发送前实时从 Plane 查询。 */
   assignee?: string;
-  /** blocked 事件：卡住或需接入的终端地址、名称与简短中文原因。 */
+  /** blocked 事件的终端地址、名称，以及 blocked 或 delivery_blocked 的原因。 */
   terminalId?: string;
   terminalName?: string;
   blockedReason?: string;
@@ -135,12 +137,10 @@ export type NotifyDetail = {
 export type BindingRow = Record<string, any>;
 
 const PHASE_LABELS: Record<string, string> = {
-  developing: "开发（plane-worker）",
-  reviewing: "本地验收（review-worker）",
-  fixing: "本地验收返修（plane-worker）",
+  developing: "主控调度与开发",
+  fixing: "主控验收返修",
+  blocked: "交付受阻",
   ready_to_publish: "待发布交付",
-  mr_fixing: "MR 评论返修（plane-worker）",
-  mr_reviewing: "MR 评论返修验收（review-worker）",
   delivered: "已交付",
 };
 
@@ -184,9 +184,10 @@ export function extractReviewIssues(reportPath: string | undefined, maxChars = 4
 
 function resolveStageLabel(event: NotifyEvent, state: ReviewLoopState | null, row: BindingRow): string {
   switch (event) {
-    case "delivered": return "本地验收（review-worker）";
+    case "delivered": return "主控验收";
+    case "delivery_blocked": return row.mr_iid == null ? "首次交付" : "MR 评论返修";
     case "fix_done":
-    case "fix_needs_human": return "MR 评论返修（review-worker）";
+    case "fix_needs_human": return "MR 评论返修（主控验收）";
     case "auto_merge_needs_human": return "独立合并审核（merge-reviewer）";
     default: {
       const phase = state?.phase || String(row.fail_reason || "").split(":")[1] || "";
@@ -195,26 +196,17 @@ function resolveStageLabel(event: NotifyEvent, state: ReviewLoopState | null, ro
   }
 }
 
-function resolveReportPath(state: ReviewLoopState | null, event: NotifyEvent): string {
-  if (!state) return "";
-  if (event === "fix_needs_human" || event === "fix_done") {
-    const fix = state.mr_fix;
-    return fix?.history?.at(-1)?.report_path || fix?.pending_request?.report_path || "";
-  }
-  return state.delivery?.report_path || state.history?.at(-1)?.report_path || "";
-}
-
 const WORKER_EXIT_LABELS: Record<string, string> = {
-  exited: "主 Agent 终端已退出且未生成对应 MR",
-  killed: "主 Agent 终端被强制终止",
+  exited: "主控终端已退出且未生成对应 MR",
+  killed: "主控终端被强制终止",
   server_stop: "herdr-core 服务停止导致终端中断",
-  error: "主 Agent 终端运行异常退出",
-  missing: "主 Agent 终端已丢失",
-  gone: "主 Agent 终端已丢失",
+  error: "主控终端运行异常退出",
+  missing: "主控终端已丢失",
+  gone: "主控终端已丢失",
 };
 
 const MR_FIX_REASON_LABELS: Record<string, string> = {
-  worker_exited: "返修 Agent 终端已退出，未完成交付",
+  worker_exited: "主控终端已退出，未完成返修交付",
   fix_timeout: "返修有效执行时长超过上限",
   stall_timeout: "返修停摆超时（无 Agent 处于工作状态）",
   exhausted: "返修验收达到轮次上限仍未通过",
@@ -226,7 +218,7 @@ export function formatFailReason(rawReason: string): string {
   if (!code) return "";
   if (code === "repo_not_found") return `未找到对应 GitLab 仓库或本地克隆失败（${code}）`;
   if (code === "no_trunk") return `无法确定仓库默认主分支（${code}）`;
-  if (code === "worker_spawn_failed") return `启动开发 Agent 终端失败（${code}）`;
+  if (code === "worker_spawn_failed") return `启动主控终端失败（${code}）`;
   if (code === "mr_fix_worktree_missing") return `原 worktree 目录已不存在，无法续接返修（${code}）`;
   if (code.startsWith("worktree_prepare_failed:")) {
     const detail = code.slice("worktree_prepare_failed:".length).trim();
@@ -236,7 +228,7 @@ export function formatFailReason(rawReason: string): string {
   const kind = parts[0];
   if (kind === "worker_exited") {
     const rootReason = parts[2] || "";
-    const msg = WORKER_EXIT_LABELS[rootReason] || "主 Agent 终端退出且未生成对应 MR";
+    const msg = WORKER_EXIT_LABELS[rootReason] || "主控终端退出且未生成对应 MR";
     return `${msg}（${code}）`;
   }
   if (kind === "stall_timeout") return `停摆超时，无 Agent 处于工作状态超过上限（${code}）`;
@@ -295,16 +287,19 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
   const artifactDir = artifactsRoot ? bindingArtifactDir(row.id, artifactsRoot) : bindingArtifactDir(row.id);
   const state = readLoopState(artifactDir);
   const fix = state?.mr_fix ?? null;
-  const sha = (event === "fix_done" || event === "fix_needs_human")
-    ? (fix?.commit_sha || state?.delivery?.sha || "")
-    : (state?.delivery?.sha || "");
+  // 返修受阻时只展示本批验收记录，避免把上次已推送的提交当成本地进度。
+  const isFix = event === "fix_done" || event === "fix_needs_human"
+    || (event === "delivery_blocked" && row.mr_iid != null);
+  const latest = isFix ? fix?.history?.at(-1) : state?.history?.at(-1);
+  const sha = isFix ? fix?.commit_sha || latest?.sha || ""
+    : (event === "delivery_blocked" ? state?.sha : state?.delivery?.sha) || "";
   const autoReview = state?.auto_review ?? null;
   const slug = WORKSPACES.get(row.plane_workspace)?.slug || row.plane_workspace || "";
   const workUrl = PLANE_URL && slug && row.plane_project_id && row.work_item_id
     ? `${PLANE_URL}/${slug}/projects/${row.plane_project_id}/issues/${row.work_item_id}/` : "";
   const assignee = String(detail.assignee ?? "").trim();
-  const reviewIssues = (event === "delivered" && Number(row.needs_human ?? 0) === 1) || event === "fix_needs_human"
-    ? extractReviewIssues(resolveReportPath(state, event))
+  const reviewIssues = event === "delivery_blocked" || event === "fix_needs_human"
+    ? extractReviewIssues(isFix ? latest?.report_path : state?.report || latest?.report_path)
     : "";
   const autoReason = String(detail.autoReviewReason || autoReview?.feedback || row.fail_reason || "");
   const rawAutoFeedback = truncateText(String(autoReview?.feedback ?? ""));
@@ -322,6 +317,7 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     : "";
   const raw: Record<string, string> = {
     "binding.id": String(row.id ?? ""),
+    "worktree": String(row.worktree_path ?? ""),
     "work.ident": String(row.ident ?? ""),
     "work.title": String(row.prompt_title || row.ident || ""),
     "work.assignee": assignee,
@@ -331,7 +327,7 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     "mr.iid": row.mr_iid == null ? "" : String(row.mr_iid),
     "commit.shortSha": sha.slice(0, 8),
     "stage": resolveStageLabel(event, state, row),
-    "review.round": String(state?.delivery?.round ?? row.review_round ?? ""),
+    "review.round": String((event === "delivered" ? state?.delivery?.round : latest?.round) ?? ""),
     "review.issues": reviewIssues,
     "fix.batchId": String(fix?.batch_id ?? ""),
     "fix.noteCount": String(fix?.note_ids?.length ?? 0),
@@ -340,7 +336,9 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     "failDetail": effectiveFailDetail,
     "terminal.id": String(detail.terminalId || row.hc_session || ""),
     "terminal.name": String(detail.terminalName || row.hc_session || "-"),
-    "blocked.reason": String(detail.blockedReason || row.fail_reason || "终端暂停，等待人工介入"),
+    "blocked.reason": String(detail.blockedReason || row.fail_reason || (event === "delivery_blocked"
+      ? (isFix ? fix?.last_error : state?.reason) || "交付受阻，等待人工处理"
+      : "终端暂停，等待人工介入")),
     "autoReview.round": String(detail.autoReviewRound ?? autoReview?.round ?? ""),
     "autoReview.reason": autoReason,
     "autoReview.feedback": autoFeedback,
@@ -354,6 +352,8 @@ export function buildContext(row: BindingRow, event: NotifyEvent, detail: Notify
     planeClosed: Boolean(detail.planeClosed),
     hasMr: Boolean(row.mr_iid != null && String(row.mr_iid) !== "" && mrUrl),
     hasAssignee: Boolean(assignee),
+    hasCommit: Boolean(sha),
+    hasDelivery: Boolean(state?.delivery?.round),
     hasReviewIssues: Boolean(reviewIssues),
     hasAutoReviewFeedback: Boolean(autoFeedback),
     hasFailDetail: Boolean(effectiveFailDetail),

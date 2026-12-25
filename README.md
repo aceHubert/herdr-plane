@@ -1,11 +1,9 @@
 # plane-herdr：Plane + GitLab + herdr-core 调度系统（macOS / Linux · Bun）
 
-Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）里拉起开发 Agent
-开发 → 提交 GitLab MR → MR 合并后自动清理 worktree 并关闭 Plane 单；
-在 MR 评论中用 `@plane` 提出修改意见，可唤醒原 worktree 返修。人工处理完成后，单独评论 `@plane resume` 可恢复独立审核。
+给尚未开始的 Plane 工单打上 `agent-ready` 标签后，调度器为每个绑定启动一个主控。主控派发 Worker、验收并交付 GitLab MR，合并后由调度器检查关单条件并清理 worktree。
+验收受阻时，本地提交和 worktree 会保留。补齐条件后用 `herdr-ctl resume <id>` 继续交付。已有 MR 也可评论 `@plane <修改意见>` 发起新一批返修。
 
-**运行时为 Bun**（本机 1.4.5，经 nvm 的 npm 安装）：Webhook 服务用 `Bun.serve` 原生路由，
-队列用 `bun:sqlite`，零 npm 依赖、零 node_modules。
+**运行时为 Bun**，Webhook 服务使用 `Bun.serve` 原生路由，队列使用 `bun:sqlite`。
 
 ## 流转图
 
@@ -14,18 +12,23 @@ Plane Work Item 打上 `agent-ready` 标签 → 自动在 Herdr（herdr-core）�
 ```mermaid
 flowchart TD
     T["Plane 工单打上 agent-ready 标签<br/>（单条可用 repo:frontend/test-pr 覆盖仓库）"]
-    T -->|"① 投递 X-Plane-Signature"| W["Mac daemon :8901<br/>POST /webhooks/plane → Bun.serve"]
+    T -->|"① 投递 X-Plane-Signature"| W["Bun 守护进程 :8901<br/>POST /webhooks/plane"]
     W --> P["② 解析<br/>labels UUID/对象 → 名称<br/>action 兼容 created/updated<br/>仓库：repo: 标签 &gt; 项目 description 首个 repo: 声明 &gt; 项目名"]
-    P --> C{"本地已有仓库？<br/>① WORKSPACE_ROOT 平铺<br/>② SEARCH_ROOTS 递归搜索"}
-    C -->|"都没有"| CL["GitLab API 搜 clone URL<br/>git clone → WORKSPACE_ROOT"]
-    C -->|"是"| Q
-    CL --> Q["③ work_bindings 入队（防重）"]
-    Q --> S["④ 调度：app 池并发 1（iOS/安卓/鸿蒙串行）<br/>普通池并发 3 · Event 唤醒 + 10s 轮询"]
-    S --> G{"调度器拉取远程主分支<br/>创建并校验工单 worktree"}
+    P --> S0{"状态分组为 backlog、unstarted 或 triage？"}
+    S0 -->|是| Q["③ work_bindings 入队（防重）"]
+    S0 -->|否或无法解析| SKIP["记录 plane-skip，跳过入队"]
+    Q --> S["④ 检查并发槽<br/>MAX_CONCURRENT 默认 3 个工单"]
+    S --> C["解析仓库并检测平台<br/>本机找不到时从 GitLab 克隆"]
+    C --> D{"上游依赖已完结？"}
+    D -->|否，留在 queued 待下轮复查| S
+    D -->|是或查询失败| G{"调度器拉取远程主分支<br/>创建并校验工单 worktree"}
     G -->|失败| F["标记 failed，停止派发"]
-    G -->|成功| H["hc run --bg --name plane-仓库-seq<br/>--cwd 工单 worktree plane-worker | app-worker"]
-    H --> A["⑤ 按模板启动开发 Agent<br/>核对路径与分支 → 读取 Plane 工单<br/>置 In Progress → 开发 + 测试"]
-    A --> M["⑥ 提 GitLab MR<br/>Refs + Plane-Binding:id（待接入）"]
+    G -->|成功| H["⑤ 启动主控 plane-orchestrator<br/>核对路径与分支，读工单，置 In Progress"]
+    H --> A["按文件归属派发 Worker<br/>只读分析、修改或独立复验"]
+    A --> V{"主控检查差异、运行测试并登记验收"}
+    V -->|可返修且未超限| A
+    V -->|通过| M["⑥ 主控推送并建 GitLab MR<br/>Refs + Plane-Binding"]
+    V -->|受阻| B["blocked<br/>保留本地提交，不推送、不建 MR"]
 
     style T fill:#e1f5ff
     style M fill:#fff3e0
@@ -35,34 +38,68 @@ flowchart TD
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued : webhook 入队
+    [*] --> queued : Webhook 或巡检确认工单尚未开始
 
     queued --> queued : dep-wait（上游未完结，10s 轮询复查）
-    queued --> running : 并发池有空位、上游已完结且工单 worktree 校验通过
+    queued --> working : 并发池有空位、上游已完结且工单 worktree 校验通过
     queued --> failed : 主分支探测或 worktree 准备失败
-    running --> mr_open : MR open（Plane-Binding 绑定）
-    mr_open --> running : Note Hook @plane 修改意见<br/>（15s 聚合，原 worktree 唤醒重改）
-    running --> mr_open : 唤醒后推送完成
+    queued --> closed : herdr-ctl stop 取消排队
+    working --> mr_open : 首次绑定 MR 或返修交付完成
+    mr_open --> working : @plane 修改意见聚合后派发，或独立审核打回
+    working --> blocked : 首次交付或 MR 返修受阻，或 herdr-ctl stop
+    mr_open --> blocked : herdr-ctl stop 停止正在执行的返修
+    blocked --> working : herdr-ctl resume 或已有 MR 收到新修改意见
+    blocked --> mr_open : 人工首次建 MR 并绑定
+    blocked --> merged : 原 MR 合并
+    blocked --> closed : 原 MR 关闭或 herdr-ctl clean
+    blocked --> queued : herdr-ctl retry（清旧现场）
 
     mr_open --> merged : MR merge
-    merged --> Done : 该工单全部绑定终结<br/>调 Plane API 置 Done
+    merged --> Done : 该工单全部绑定终结且无人工标记<br/>调 Plane API 置 Done
 
-    running --> failed : Reaper：会话死亡且未提 MR
-    running --> timeout : 有效执行超 MAX_WORKING_SECONDS<br/>或停摆超 STALL_MAX_SECONDS，hc kill
-    running --> mr_open : 会话死亡但已有 MR
+    working --> failed : 会话死亡且未提 MR
+    working --> timeout : 有效执行超 MAX_WORKING_SECONDS<br/>或停摆超 STALL_MAX_SECONDS
     mr_open --> closed : MR 被 close / herdr-ctl clean
 
     failed --> queued : herdr-ctl retry（清旧现场）
     timeout --> queued : herdr-ctl retry
 
-    note right of running
-        Reaper 每轮巡检：
-        · hc status = blocked → 告警等人工
-        · 停摆满 STALL_RELEASE_SEC → 释放并发槽，执行时限暂停
-        · 会话不在 hc ls → 判定退出
-        · app 任务额外回收 ci- 临时模拟器
+    note right of blocked
+        阻止重复入队，不占并发槽，暂停执行计时
+        空闲到期回收终端树，保留 worktree 与分支
     end note
 ```
+
+### 人工停止工单
+
+用 `herdr-ctl ls` 核对绑定 ID，再执行 `herdr-ctl stop <id> [--reason "..."]`。例如：
+
+```bash
+herdr-ctl stop 6 --reason "误触发重派"
+```
+
+- `queued` 直接取消排队，状态变为 `closed`，不会操作同名会话或工作树。
+- `working` 先归档主控和 Worker 日志，再从子节点开始回收会话树。绑定进入 `blocked`，原因以 `manual_stop:` 开头。保留 worktree、暂存区、未提交改动、本地提交和验收资料。可用 `herdr-ctl resume <id>` 继续原任务或原评论批次。
+- `blocked` 只回收剩余会话，保留原原因。`mr_open` 有活动返修批次或正在执行的主控、Worker 时按 `working` 处理，否则只回收空闲会话。独立合并审核不在主控树内。已有 MR 的新评论仍可触发返修。
+- 已合并、关闭、失败或超时的绑定拒绝停止。回收失败或并发状态变化时命令报错，不覆盖绑定状态。用 `herdr-ctl ls` 和 `herdr-ctl reports <id>` 核对现场。
+
+命令向标准输出写入 JSON，包含绑定 ID、原状态、新状态、已回收终端地址、工作树路径和 HEAD。标准错误记录 `[manual-stop]`，人工停止不发送 `delivery_blocked` 通知。
+
+### 交付受阻时如何继续
+
+主控在本地提交后登记验收报告。若只剩仓库内无法解决的问题、Worker 反复异常，或已用尽 `MAX_FIX_ROUNDS` 次返修仍未通过，主控停止推送。首次交付调用 `review block` 并在 Plane 留言，工单保持 `In Progress`。已有 MR 的批次调用 `review fail-mr-fix` 并在原 MR 回复原因，远端保留上次推送的内容。
+
+调度器对账后将绑定置为 `blocked`、`needs_human=1`，触发 `delivery_blocked` 通知。用 `herdr-ctl ls` 找到绑定 ID。以下以绑定 6 为例，先查看报告，处理阻塞后再续接。
+
+```bash
+herdr-ctl reports 6
+herdr-ctl resume 6 --note "测试设备已空闲，请补跑设备测试"
+```
+
+- `resume` 仅接受 `blocked` 绑定，`--note` 可省略。恢复会重置执行计时，优先唤醒存活且空闲的主控，否则按 `resume.json` 启动新主控。上下文包含本地 SHA、历史验收报告、阻塞原因与人工说明。
+- 有 MR 时也可用 `@plane <修改意见>` 开启新批次，沿用本地提交，以最近可信的 PASS 为基线，缺少基线时检查整个 MR。通过后一并推送。合并和关闭事件仍会收口，有未推送提交时保留现场。
+- 尚无 MR 时也可人工接手，在原 worktree 推送并建 MR，描述末行保留 `Plane-Binding: <id>`。若决定放弃或从头重做，先备份需要的本地改动，再用 `herdr-ctl clean <id>` 关闭或 `herdr-ctl retry <id>` 清理后重排。
+- 收到 `blocked` 停摆通知时，先检查会话树。若 hc 终端状态为 `blocked`，用 `hc attach <会话>` 处理等待输入的提示。只有绑定进入 `blocked` 才使用上面的交付恢复命令。
 
 ### 3. 需求组织模式与状态流转（同需求 / 跨需求依赖 / 追加子项）
 
@@ -89,28 +126,29 @@ Plane 无父子状态级联：Agent 漏勾会留下「父 Done / 子 Todo」脏�
 
 ```mermaid
 flowchart LR
-    A["单 B 打 agent-ready<br/>（可与 A 同时打）"] --> C{"派发前查 relations<br/>（任务#1：Blocked by 检查）"}
+    A["单 B 打 agent-ready<br/>（可与 A 同时打）"] --> C{"调度器派发前查询上游依赖"}
     C -->|上游未完结| W["[dep-wait] 留在队列<br/>POLL 轮询复查"]
     C -->|上游已完成 / 查询失败| D["正常派发"]
     E["单 A：正常跑 → MR 合并<br/>→ Plane 自动关单"] -->|放行| C
 ```
 
 依赖链下 B 从**合并后的新 main** 开独立分支（已含 A 的成果），各有各的 MR 与回滚能力。
-> 注：Blocked by 自动检查为主会话任务#1；合入前靠纪律控制——只给「依赖已清」的单打标签。
+> 若查询失败，调度器会记录警告并放行，请人工确认上游依赖。
 
 #### 3.3 追加 Sub-work items：按父项所处阶段处理
 
 | 父项阶段 | 操作 | 原理 |
 |---|---|---|
-| Agent 还在跑（running） | `hc send plane-xxx "追加子项 X，读取并一并完成"` | 活会话直接补指令 |
-| MR 已提未合并（mr_open） | 同上 `hc send`，或在 MR 评论 `@plane 追加子项 X` | review 唤醒回同一 worktree |
-| 已合并关单（merged/Done） | ① 父单重开 In Progress ② 摘掉再重打 agent-ready | 标签变更触发重新派发；旧 binding 已终结不防重，**新 binding 从最新 main 增量执行** |
+| 主控还在跑（working） | `hc send plane-xxx "追加子项 X，读取并一并完成"` | 给主控补充指令 |
+| MR 已提未合并（mr_open） | 在 MR 评论 `@plane 追加子项 X` | 唤醒主控回同一 worktree |
+| 交付受阻（blocked） | 补齐条件后执行 `herdr-ctl resume <id> --note "追加子项 X"` | 从本地提交继续 |
+| 已合并关单（merged/Done） | 先摘掉 agent-ready，把父项改为 backlog 或 unstarted 分组，再打标签 | 旧绑定已终结，新绑定从最新主分支开始，使用新的分支和工作树 |
 
 > 注意：追加子项本身**不触发任何 webhook**（改的是子项、父项标签未变）——已关单后追加必须走手动重触发。
 
 ### 4. 独立审核与自动合并流转（可选，`AUTO_MERGE_ENABLED=1`）
 
-> 默认关闭（`AUTO_MERGE_ENABLED=0`），开启后由独立模型的 `merge-reviewer` 接管人工长期未处理的 MR。完整设计见执行计划 [`docs/exec-plans/completed/auto-merge-review-agent.md`](docs/exec-plans/completed/auto-merge-review-agent.md)。
+> 默认关闭（`AUTO_MERGE_ENABLED=0`）。开启后，只有 `mr_open` 绑定可进入独立审核，默认模板为 `plane-merge-reviewer`。完整设计见执行计划 [`docs/exec-plans/completed/auto-merge-review-agent.md`](docs/exec-plans/completed/auto-merge-review-agent.md)。
 
 ```mermaid
 flowchart TD
@@ -120,7 +158,8 @@ flowchart TD
 
     WAIT -->|"期间收到 @plane 修改意见"| FIX_H["原工作树返修并重新验收"]
     FIX_H -->|"验收通过并完成返修"| O
-    FIX_H -->|"返修失败，需人工处理"| NH
+    FIX_H -->|"返修受阻"| BLOCK["blocked，保留本地提交"]
+    BLOCK -->|"herdr-ctl resume 或新修改意见"| FIX_H
     WAIT -->|"期间人工 Merge / Close"| END_H["立即收口：清理终端与 worktree<br/>（合并后自动关 Plane 单）"]
 
     WAIT -->|"满延时且无待处理评论"| GATE{"拉起前 GitLab 门禁<br/>非 Draft / 无冲突 / 无人类新发言<br/>CI 成功（或无 CI 过宽限）"}
@@ -133,18 +172,19 @@ flowchart TD
     SYNC -->|"否"| UPDATE["临时工作树合入目标分支<br/>复核 MR 后推送源分支，快进工单工作树"]
     UPDATE -->|"新 SHA 重新等待 CI 和延时"| WAIT
     UPDATE -->|"合入、推送或快进失败"| NH
-    SYNC -->|"是，且 GitLab 确认可合并"| MRV["独立拉起 merge-reviewer<br/>（顶级终端 mrv-xxx · 独立模型 · 零信任）<br/>不复用 review-worker 报告，合并者视角独立重验"]
+    SYNC -->|"是，且 GitLab 确认可合并"| MRV["独立拉起 plane-merge-reviewer<br/>（顶级终端 mr-verify-245983 · 独立模型 · 零信任）<br/>根据 MR、代码与亲自运行的检查裁决"]
 
     MRV -.->|"运行中途人工 Merge / Close<br/>（Webhook 实时 + 轮询兜底）"| KILL["立即归档日志并 hc kill 审核 Agent<br/>走既有 merged / closed 收口"]
 
-    MRV --> DEC{"merge-reviewer 裁决<br/>（herdr-ctl mr · GITLAB_MERGE_TOKEN）"}
+    MRV --> DEC{"独立审核裁决<br/>（herdr-ctl mr · GITLAB_MERGE_TOKEN）"}
     DEC -->|"通过并合并"| MERGE["二次校验无新人工评论且 SHA 一致<br/>发审核摘要评论 + 原子合并 MR"]
     MERGE -->|"GitLab 确认已合并"| DONE["回收终端与工单 worktree<br/>检查 Plane 关单条件"]
     MERGE -->|"失败或结果未确认"| NH
 
     DEC -->|"打回修改"| CHK{"已达最大审核轮次上限？"}
-    CHK -->|"未达上限"| REWORK["发打回评论留痕<br/>注入返修意见唤醒 plane-worker"]
+    CHK -->|"未达上限"| REWORK["发打回评论留痕<br/>注入返修意见唤醒主控"]
     REWORK -->|"改完重推回到 mr_open"| O
+    REWORK -->|"返修受阻"| BLOCK
     CHK -->|"已达上限"| NH
 
     DEC -->|"高风险 / 超时 / 异常"| NH
@@ -163,22 +203,17 @@ flowchart TD
 ```
 
 核心约束：
-- **完全零信任与独立模型**：`merge-reviewer` 以独立顶级终端（`mrv-`）运行，不继承 `plane-worker` 会话树，也不读取 `review-worker` 本地报告。
+- **完全零信任与独立模型**。独立审核在顶级终端（`mr-verify-<hash>`）运行，不继承主控会话树，不读取 artifacts 中的验收结论。
 - **审核前同步**。调度机需要具备向工单源分支推送的 Git 权限和创建合并提交的身份配置。审核前会拉取最新目标分支和源分支，核对工单工作树、分支和提交。若目标分支有新提交，调度器在临时工作树合入并正常推送到 MR 源分支，再等待新 SHA 的门禁通过。冲突或同步失败会转人工，保留工单工作树供排查。
 - **合并后回收**。确认 MR 已合并后，调度器核对工作树归属并执行 Git 回收。巡检会重试遗留的已合并工作树，即使终端已回收。存在未提交改动、未跟踪文件、工作树锁或目录已被另一工单复用时会保留现场。
 - **统一延时与人工优先**：每次回到 `mr_open` 均重新等待 `AUTO_MERGE_DELAY_SEC`（默认 5 分钟，与 CI 并行计时）；中途人工评论则让位，人工 `merged`/`closed` 则立即 `hc kill` 运行中的审核 Agent。
-- **按角色分 Token**：开发 Agent 通过 `herdr-ctl mr create`、`herdr-ctl mr comment` 使用 `GITLAB_TOKEN` 创建 MR 与回复 MR 评论；审核与合并动作通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
+- **按角色分 Token**。主控通过 `herdr-ctl mr create`、`herdr-ctl mr comment` 使用 `GITLAB_TOKEN` 创建 MR 与回复 MR 评论。独立审核通过 `herdr-ctl mr merge|request-changes|escalate` 使用 `GITLAB_MERGE_TOKEN`（单角色部署留空时回退 `GITLAB_TOKEN`），避免明文密钥进入 Agent Prompt。
 
 #### 人工介入后恢复独立审核
 
-**新需求和每批 MR 评论返修的每轮验收都适用同一规则。** 开发 Agent 会先复核 `review-worker` 报告中的阻塞项。有项目内可修的问题就修复并复验。若只剩修改仓库无法解决的阻塞（如必需的签名证书缺失），当轮就结束验收。提前结束或达到轮次上限仍未通过时，保留失败报告，标记 `needs_human=1` 并跳过自动合并。
+以下恢复独立审核的操作要求 `AUTO_MERGE_ENABLED=1` 且绑定为 `mr_open`。绑定为 `blocked` 时，`@plane resume` 和 `herdr-ctl mr resume` 均不生效，请先按[交付受阻时如何继续](#交付受阻时如何继续)处理本地提交。
 
-- **尚未创建 MR** 时，通过交付校验后创建「需人工审查」的 MR，写明阻塞原因、验证证据和人工处理条件。
-- **已有 MR** 时，保留本批本地提交和报告，不推送覆盖原 MR。后续新的返修评论仍可启动独立批次。
-
-启用 `AUTO_MERGE_ENABLED=1` 后，可以在原 MR 上继续处理。
-
-- **需要 Agent 返修时**，在原 MR 评论 `@plane 请修复登录失败时的空白页，并补充回归测试`。开发 Agent 在原工作树修改和复测。由人工评论触发的返修批次通过有效验收并完成交付后，调度器自动解除人工标记，重新安排独立审核。
+- **需要 Agent 返修时**，在原 MR 评论 `@plane 请修复登录失败时的空白页，并补充回归测试`。主控派发 Worker 在原工作树修改和复测。由人工评论触发的返修批次通过有效验收并完成交付后，调度器自动解除人工标记，重新安排独立审核。
 - **人工已处理完问题时**，将修复推到原 MR 源分支，解决相关讨论，再用个人账号新发一条评论，全文只写 `@plane resume`。若已确认无需修改代码，也可以对原提交恢复审核。若 `REVIEW_TRIGGER_KEYWORD=@bot`，则写 `@bot resume`。触发词设为空时仍使用 `@plane resume`。
 - **也可以在负责该 MR 的调度机上恢复**。用 `herdr-ctl ls` 查找本机队列的绑定 ID。以绑定 ID `6` 为例，先用 `herdr-ctl reports 6` 查看报告，再执行 `herdr-ctl mr resume --binding 6`。成功时返回 `"action": "resumed"`。绑定 ID 和 GitLab 的 MR 编号可能不同。
 
@@ -186,7 +221,7 @@ flowchart TD
 
 评论恢复沿用 MR 的评论权限，不额外校验 GitLab 项目角色。系统评论、GitLab 标记为机器人发送的评论、编辑旧评论和重复投递同一评论 ID 都不会触发新的审核。已进入等待的 MR 重复执行恢复命令时会保留原计时。如果提交指令时任务仍在执行或检查失败，处理完原因后请新发一条恢复评论，或重新执行 CLI 命令。
 
-**恢复成功后**，原 MR、工单分支、工作树、验收结论和审核历史都会保留。解除人工标记后会重开独立审核轮次，从 `waiting` 重新计时（`AUTO_MERGE_DELAY_SEC` 默认 300 秒）。调度器会检查最新 SHA、人工评论和 CI，按需将最新目标分支合入源分支。当前提交通过检查后才会启动 `merge-reviewer`，审核通过后仍须执行合并前复核。
+**恢复成功后**，原 MR、工单分支、工作树、验收结论和审核历史都会保留。解除人工标记后会重开独立审核轮次，从 `waiting` 重新计时（`AUTO_MERGE_DELAY_SEC` 默认 300 秒）。调度器会检查最新 SHA、人工评论和 CI，按需将最新目标分支合入源分支。当前提交通过检查后才会启动 `plane-merge-reviewer`，审核通过后仍须执行合并前复核。
 
 可用 `herdr-ctl reports 6` 核对 `needs_human=0`、独立审核状态和当前 SHA。首次交付的失败报告仍会显示。评论恢复未生效时，在调度机日志中搜索 `[auto-review-resume]` 查看检查结果。
 
@@ -212,13 +247,14 @@ flowchart TD
 
 - **实时刷新**：`/api/events` SSE 推送，内容有变化才推一帧（运行时长/倒计时由前端本地走秒）；
   SSE 断流 10s 后自动降级为 3s 轮询 `/api/status`，右上角指示灯区分 实时/轮询/离线。
-- **内容**：状态计数与过滤（活跃/全部/各状态）、并发池占用（App 池/普通池）、最近 50 条绑定
-  （仓库、平台、MR、待处理评审数、blocked 需人工、有效运行时长与超时进度条，停摆期间计时暂停，>80% 变橙）。
-- **会话状态**：running 行的存活/退出/blocked 来自 Reaper 每轮的 `hc ls` / `hc get` 快照，
+- **并发池**。工单池显示占用数和 `MAX_CONCURRENT`。同一工单的主控和 Worker 共用一个名额，交付受阻或已释放槽位的工单不占名额。开启自动合并时另显示审核池。暂时无法获取占用时显示「—」。
+- **仓库平台**。调度器根据仓库目录和构建文件给出平台提示（`platform_hint`），供主控选择 Worker。未检测到移动端工程特征时显示「通用」（`General`），排队时的默认值显示为「—」。
+- **工作树**。在「会话树 / 阶段」列查看并复制调度机上的 worktree 路径。排队时标注「计划」，服务返回回收记录时标注「已回收」。路径来自工单记录，目录可能已不存在。筛选 `blocked` 还可查看阻塞原因并复制 `herdr-ctl resume <id>`。
+- **会话状态**。每个终端占一行，Worker 标题只显示任务名（如 `w-write-3fa9c1`），不再重复展示模式。悬停在标题上只显示模板名。点击根会话名称可折叠或展开子会话，括号内是直属子会话数。终端状态来自每轮的 `hc ls` / `hc get` 快照，
   页脚显示快照时间（随 10s 调度轮询刷新）。
 - **日志弹窗**：点「日志」调 `/api/log/:id`（即 `hc read <会话> --lines 200`，已去 ANSI），
   运行中的任务每 5s 自动刷新并滚到底部。
-- **一键接管**：running 且会话存活的行有「复制 attach」按钮，点击复制
+- **一键接管**：working 且会话存活的行有「复制 attach」按钮，点击复制
   `hc attach <会话>`（`blocked` 需人工的行同样用此命令进入处理），粘贴到终端即可接管；
   浏览器处于非安全上下文（明文 http 的非本机地址）时自动回退 `execCommand` 复制。
 - **只读无鉴权**：不含任何密钥，但会展示仓库/工单信息与 Agent 终端输出——仅限本机 / 内网
@@ -232,6 +268,8 @@ flowchart TD
 日志与报告弹窗、复制 attach），只是画在 Herdr 窗口里，不占浏览器标签。
 
 ### 安装
+
+守护进程和 Mod 分开安装。升级到统一工单池后，若面板仍显示「App 池」「普通池」或「识别中」，请在运行 Herdr 的机器上执行 `bun run mods` 更新面板。
 
 > 执行 `bun run mods` 编译并安装到 `~/.config/herdr-app/mods/plane-herdr/`，将 `src/mod/keys.json` 合并到 `~/.config/herdr-app/keys.json`（若键位冲突先询问我替换），最后运行 `herdr-app check dist/herdr-mod` 验证。
 
@@ -278,7 +316,9 @@ flowchart TD
 |---|---|
 | `src/`（入口 `src/main.ts`，`bun build` 打包） | `~/bin/herdr_mac_daemon.js` 单文件 bundle（改码后重跑 `./install.sh` 即生效） |
 | `bin/herdr-ctl.ts` | `~/bin/herdr-ctl`（shebang `env bun`，无扩展名直接执行） |
-| `templates/herdr/*.md`（`plane-worker`、`app-worker`、`review-worker`、`merge-reviewer`） | `~/.config/herdr-core/templates/` 下同名文件 |
+| `templates/herdr/*.md` 与可选的 `templates/herdr/local/*.md` | 渲染到 `~/.config/herdr-core/templates/` 下同名文件 |
+| `templates/protocol/worker-protocol.md` | 作为文本打包，派发时附在 Worker 首条任务中，不作为 Herdr 模板安装 |
+| `templates/examples/custom-worker.md` | 仅供复制自建模板，不安装 |
 | `templates/notify/*.md`（各事件的通知模板） | 不复制，守护进程从 `.env` 所在仓库原地读取 |
 | `.env`（从 `.env.example` 复制，Git 忽略） | 原地使用，LaunchAgent（Linux 为 systemd unit）通过 `HERDR_ENV_FILE` 指向它 |
 | `scripts/gen-service.ts` 生成 | macOS：`~/Library/LaunchAgents/com.herdr.mac-daemon.plist`；Linux：`~/.config/plane-herdr/plane-herdr.service`（只含 bun 路径、`PATH`、`HOME`、`HERDR_ENV_FILE`） |
@@ -294,7 +334,8 @@ src/sh.ts            子进程封装                         src/gitlab.ts      
 src/wake.ts          调度循环毫秒级唤醒                 src/repo.ts         仓库搜索/clone/平台检测 + 仓库名解析
 src/db.ts            SQLite 队列（work_bindings 等）    src/enqueue.ts      入队（webhook 与巡检共用）
 src/hc.ts            hc（herdr-core）CLI 封装           src/orchestrator.ts 调度循环 / Review 唤醒 / reaper
-src/cleanup.ts       worktree/模拟器回收                src/patrol.ts       兜底巡检（webhook 掉线补漏）
+src/cleanup.ts       worktree/会话树/设备锁回收         src/patrol.ts       兜底巡检（webhook 掉线补漏）
+src/dispatch.ts      Worker 发现与派发                  src/review_protocol.ts  验收、批次、续接与独立审核记录
 src/worktree.ts      拉取远程主分支、创建并校验工单 worktree
 src/merge-target.ts  独立审核前合入最新目标分支并推送工单分支
 src/auto-review-resume.ts  人工处理后的审核恢复与返修完成对账
@@ -318,7 +359,7 @@ src/mod/             Herdr 面板（TypeScript，bun run mods 编译安装）
 
 ## 一、安装
 
-可在运行 `./install.sh` 前修改 `templates/herdr/` 中各角色的 `command`，详见「Agent 启动配置」。
+运行 `./install.sh` 前，先在 `.env` 中配置各角色的启动命令，详见「Agent 启动配置」。
 
 ```bash
 cp .env.example .env  # 首次安装：填写真实地址与密钥
@@ -414,19 +455,29 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 
 ## 三、Agent 启动配置
 
-新工单派发时，调度器先从 `origin` 拉取目标主分支，以本次拉取的提交创建工单分支和 worktree，校验通过后才在该目录启动开发会话。拉取、创建或校验失败时，工单标记为 `failed`，开发 Agent 不会启动。MR 评论返修沿用原 worktree。
+Plane Webhook 和兜底巡检只允许 `backlog`、`unstarted`、`triage`（项目启用时）分组的工单入队。判断以状态分组为准。若事件只有状态 ID 或对象缺少分组，调度器查询该项目的状态表。`started`、`completed`、`cancelled`、未知分组以及解析失败的工单都会跳过，日志 `[plane-skip]` 记录状态名称和分组，名称缺失时使用 ID 或 `unknown`。此规则只影响新入队，不中止已有绑定。
+
+新工单派发时，调度器先解析仓库，再从 `origin` 拉取目标主分支，以本次拉取的提交创建工单分支和 worktree，校验通过后才在该目录启动主控。拉取、创建或校验失败时，工单标记为 `failed`，主控不会启动。MR 评论返修沿用原 worktree。
+
+以下 `<hash>` 均为 `crypto.randomBytes(3)` 生成的六位小写十六进制随机值。只有同一绑定的分支和工作树共用一个后缀。
+
+- 分支为 `feat/<ident>-<hash>`，工作树为 `WORKSPACE_ROOT/.worktrees/<repo>/<ident>-<hash>`。
+- 主控名为 `plane-main-<hash>`，入队时独立生成并保存。例如分支为 `feat/demo-7-beaaef`，主控为 `plane-main-40ea65`。`retry`、`resume` 和空闲回收后重启继续使用库中的分支、路径和主控名。
+- 每次派发 Worker 都独立生成 `w-<mode>-<hash>`，模式为 `read`、`write` 或 `verify`，`job` 与名称一致。例如同时派发两个写入任务，名称可以是 `w-write-6a938e` 和 `w-write-0a512f`。
+- 独立审核每次启动时生成 `mr-verify-<hash>`，例如 `mr-verify-245983`。Worker 和审核都会避开本绑定的分支、主控和 `hc ls --all --json` 中已有终端的后缀，包括已退出但尚未移除的终端。连续 5 次冲突则报错，不追加序号。
+- 旧绑定和已有终端不改名。`hc ls --label plane_binding=<id>` 可查看新启动的绑定会话，不能通过后缀推断归属。
 
 遇到 `worktree_prepare_failed:fetch`，检查调度机的远端访问权限和主分支是否存在，恢复后执行 `herdr-ctl retry <id>`。若是 `worktree_prepare_failed:conflict`，先核对同名分支和目录的归属。准备失败后，`retry` 和 `clean` 都会保留现场，需要先处理冲突再重试。
 
-从由 Agent 自行创建 worktree 的旧版本升级时，在每台调度机上运行 `./install.sh` 同步守护进程和开发模板，再用 `bun run restart` 重启服务。使用自定义模板的部署也要移除旧的拉取和建树指令，改为开工前核对工单路径与分支。
+**旧版本升级**。先完结或人工接管在途工单。新版不兼容旧验收命令、启动变量与分池配置。对照 [`.env.example`](.env.example) 更新各机器的 `.env` 和 `.env.local`，检查自建模板的命令占位符，运行 `./install.sh` 同步守护进程、CLI、协议和模板，再用 `bun run restart` 重启服务。安装脚本保留旧名模板，确认无会话依赖后由人工清理。旧版遗留的 `ci-<ident>` 临时模拟器同样需要人工核实处理。
 
 四个 Herdr 模板的正文与具体 Agent CLI 解耦，启动命令统一通过 `.env`（或 `.env.local`）的环境变量注入，**切换模型或参数不会修改仓库内的 `templates/herdr/*.md`（零 Git 变更）**。[Herdr 模板格式](https://github.com/herdrdev/herdr-core/blob/master/docs/templates.md)
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `EXECUTION_WORKER_COMMAND` | 必填 | 执行角色，`plane-worker`（`DEFAULT_TEMPLATE`）与 `app-worker`（`APP_TEMPLATE`）共用 |
-| `REVIEW_WORKER_COMMAND` | 必填 | 本地验收模板（`REVIEW_TEMPLATE`，默认 `review-worker`）启动命令 |
-| `MERGE_REVIEWER_COMMAND` | 必填 | 独立合并审核模板（`MERGE_REVIEW_TEMPLATE`，默认 `merge-reviewer`）启动命令 |
+| `ORCHESTRATOR_COMMAND` | 必填 | 工单主控 `plane-orchestrator`，示例使用 Codex |
+| `WORKER_COMMAND` | 必填 | 通用 `plane-default-worker` 与 App `plane-app-worker` 共用，示例使用 agy |
+| `MERGE_REVIEWER_COMMAND` | 必填 | 独立合并审核模板 `plane-merge-reviewer` |
 | `TOOLS_USE_PROMPT` | 空 | 各模板正文 `{{TOOLS_USE_PROMPT}}` 处的工具调用说明，按机器配置优先用 CLI 还是 MCP；未配置不报错 |
 
 三个变量对每份模板都可用：模板在自己的 frontmatter `command` 里用 `{{变量名}}` 声明取哪一个，安装时替换。以后新增自定义模板时，在 `command` 里按需任选其中一个即可，不用改安装脚本。
@@ -436,6 +487,28 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 使用 `kiro-cli` 且 `command` 带 `--trust-all-tools` 时，Kiro CLI 交互式启动会先弹出默认选中 `No, exit` 的警告框，`hc run --bg` 派发时无人应答，会话会一直停在这一步。先在本机执行一次 `kiro-cli settings chat.disableTrustAllConfirmation true`（写入 `~/.kiro/settings/cli.json`，对本机所有 Kiro 会话生效），此后启动不再弹出。各 CLI 的免确认参数见 [`templates/README.md`](templates/README.md)。
 
 `./install.sh` 与 `bun run templates` 会按 `已有环境变量 > .env.local > .env` 渲染模板并安装到 `~/.config/herdr-core/templates/`（内容变化时自动备份旧文件）。修改 `.env` 中上述启动命令后运行 `bun run templates` 即可同步，新启动的会话会采用更新后的命令。运行 `hc templates` 查看已安装的模板。
+
+### 自建和派发 Worker
+
+将 [自建示例](templates/examples/custom-worker.md) 复制到 Git 忽略的 `templates/herdr/local/`，修改文件名、模板名与职责说明，避免与内置模板重名。执行 `bun run templates` 后，用 `herdr-ctl dispatch list` 检查结果。直接安装到 Herdr 模板目录的自建模板也能被发现。
+
+发现规则只看 `hc templates --json` 的加载结果。无加载错误且 `description` 以 `plane-worker[read,write,verify] ` 开头、后接职责描述的模板才可派发。方括号里可只写支持的模式，以英文逗号分隔，不加空格。模板名不要求指定前缀。
+
+| 主控命令 | 用途 |
+| --- | --- |
+| `herdr-ctl dispatch list` | 返回可用模板的 `name`、`modes`、`description` |
+| `herdr-ctl dispatch children` | 列出存活的直属终端，含地址、模板、job、access 与状态 |
+| `herdr-ctl dispatch run <模板> <模式> --binding <id>` | 仅绑定主控可调用。从标准输入读任务，校验模板和模式，在同一 worktree 启动 Worker，检查返回的 `first_message.sent` |
+
+主控按依赖和文件归属派发任务。每个文件同一时间只有一个写入者。Worker 的 `read`、`write`、`verify` 分别用于只读分析、限定范围修改和独立复核。复核者不能是作者。Worker 不下派、不提交、不推送、不写 Plane 或 GitLab。主控核实 `[ORCH_RESULT]` 后，用 `hc send` 向可复用的原 Worker 续派，保留 job 和权限，rev 递增。工单下的 Worker 数量和并发均不设上限。
+
+主控只读检查业务文件，负责操作 Git 索引、提交和交付。首次交付先形成本地单提交，验收后将 `accept-r<轮次>.md` 写入 `ARTIFACTS_ROOT/<id>/`，用 `herdr-ctl review record-acceptance` 登记与 HEAD 一致的 SHA。只有对应轮次、提交和报告已登记 PASS，才能执行 `prepare-delivery`，随后推送、创建 MR 并 `record-delivered`。评论批次用 `accept-<批次>-r<轮次>.md`，仅回复且 `batch-scope` 返回 `reuse_pass` 时可沿用已有通过记录。详见[主控模板](templates/herdr/plane-orchestrator.md)。
+
+### App 设备与并行
+
+平台检测只给主控和面板提供提示。App Worker 使用本机已有模拟器、AVD 或真机，不创建、删除或擦除设备。使用前按平台和设备标识原子取锁，测试结束仅关闭由自己启动的设备并释放锁。守护进程回收工单时按 `owner` 中的 `binding` 清理残留锁。锁目录位于队列数据库同级的 `device-locks/`，默认 `~/.local/share/herdr-queue/device-locks/`。自定义 `QUEUE_DB` 时需确保 Worker 与守护进程使用相同锁目录。
+
+设备占用或不可用时，Worker 先完成其余检查，再回报 `device_busy` 或 `device_unavailable`。主控按交付受阻处理，设备可用后用 `herdr-ctl resume <id>` 补跑并重新验收。
 
 ## 四、Plane 后台配置
 
@@ -495,14 +568,15 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
    `~/Library/Logs/herdr-mac-daemon.log`。**先核对其中的 `labels` / `sequence_id` /
    `project` 字段形态**（Plane v2 的 labels 是 UUID 数组，daemon 自动做 UUID→名称映射，
    映射失败会打 `[warn]`，对照日志修正）。
-2. 在 Plane 给一条测试 Work Item 打 `agent-ready` → 日志依次出现
+2. 在 Plane 给一条处于 `backlog` 或 `unstarted` 分组的测试 Work Item 打 `agent-ready` → 日志依次出现
    `[enqueue] ws=...` →（本地无仓库时）`[clone]` → `[spawn]`。
-3. 用 `hc ls` 确认 `plane-<repo>-<seq>` 终端在工单 worktree 内启动。用 `git worktree list` 核对该路径和工单分支。另用远程不可达的隔离测试仓库验证派发失败，确认未启动开发终端，主仓目录的文件和当前分支保持原状。
-4. Agent 提交 MR 后，日志出现 MR 绑定记录；`herdr-ctl ls` 可核对（含 WS 列）。
-5. 在测试 MR 评论 `@plane 请补充回归测试`，确认触发原工作树返修。启用自动合并时，验证返修通过后恢复独立审核。对需人工审查的测试 MR，处理完问题后单独评论 `@plane resume` 或运行 `herdr-ctl mr resume --binding <id>`，核对原 MR 绑定、等待状态与待审 SHA。
-6. 合并 MR → 日志出现 `[merged]`；若该单只涉及这一个仓库，紧接 `[plane] ... 已自动关闭 Work Item`。
-7. 关闭（不合并）一条测试 MR → 日志出现 `[closed]`，worktree 被清，Plane 状态不变。
-8. `herdr-ctl ls / log <id> / retry <id> / clean <id>` 走一遍。
+3. 用 `hc ls` 和 `git worktree list` 核对工作树与分支后缀一致、主控后缀独立。安排两项独立修改，用 `hc ls --label plane_binding=<id>` 核对绑定终端和父子关系，在面板查看 job，另用 `dispatch children` 核对 access。另用远端不可达的隔离仓库确认准备失败时未启动主控，主仓保持原状。
+4. 用 `herdr-ctl reports <id>` 核对验收报告及 PASS 对应的提交，用 `herdr-ctl ls` 核对原 MR 绑定。评论 `@plane 请补充回归测试`，确认原工作树和可复用 Worker 被续派。
+5. 让另一条测试工单缺少必要验证条件，确认首次交付进入 `blocked`、本地提交保留、远端无分支和 MR。等空闲窗口结束，确认终端树已回收、日志仍可读。补齐条件后用 `herdr-ctl resume <id> --note "已补齐验证条件"` 验证新主控续接并交付。
+6. 在已有 MR 的测试绑定上让返修受阻，核对远端 SHA 未变、`@plane resume` 无效。补齐条件后发新 `@plane` 修改意见，确认从 `blocked` 回到 `working`，验收通过后一并推送原 MR，回到 `mr_open`。
+7. 开启 `AUTO_MERGE_ENABLED=1` 时，核对独立审核只接手 `mr_open`。在需人工审查的测试 MR 上处理问题后单独评论 `@plane resume` 或运行 `herdr-ctl mr resume --binding <id>`，核对原 MR、等待状态与待审 SHA。
+8. 分别合并、关闭测试 MR，核对 `merged` / `closed`、工作树回收和 Plane 关单条件。单独检查有未推送提交的受阻工单在合并或关闭时保留现场。
+9. 在可放弃的测试绑定上分别验证 `herdr-ctl log <id>`、`retry <id>`、`clean <id>`。
 
 > 冒烟已通过（本仓库开发期实测）：healthz、裸路径 try-all 验签、workspace 路径按 UUID
 > 精确验签、错密钥 401、GitLab 错 token 401、未知路径 404、双 workspace 入队字段、
@@ -521,12 +595,13 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `PLANE_WORKSPACE` / `PLANE_API_KEY` / `PLANE_WEBHOOK_SECRET` | 单值回退 | `PLANE_WORKSPACES` 为空时生效 |
 | `SEARCH_ROOTS` | 空 | 额外的仓库搜索根目录，用冒号分隔，例如 `~/Desktop/lejian:~/Desktop/projects` |
 | `SEARCH_MAX_DEPTH` | 3 | 搜索最大下钻深度（遇 `.git` 即停不进仓库内部，跳过 node_modules 等目录，命中取最浅） |
-| `MAX_APP_CONCURRENT` | 1 | iOS/Android/鸿蒙仓并发（模拟器内存上限，串行最稳） |
-| `MAX_GENERAL_CONCURRENT` | 3 | 普通前后端仓并发 |
+| `ORCHESTRATOR_COMMAND` | 必填 | 新工单与续接使用的主控启动命令。模板名固定为 [plane-orchestrator](templates/herdr/plane-orchestrator.md)，可在原文件中修改提示词 |
+| `MAX_CONCURRENT` | 3 | 所有平台共用的工单并发上限，首次开发与 MR 返修共用，受阻绑定不占槽 |
+| `MAX_FIX_ROUNDS` | 2 | 首次交付或每个评论批次最多返修次数，不含初验 |
 | `MAX_WORKING_SECONDS` | 10800 | 工单执行时限（秒，含返修），只计有 Agent 处于 `working` 的时间，停摆期间暂停 |
 | `STALL_RELEASE_SEC` | 300 | 停摆多久后该工单不再占用并发槽（秒），恢复工作后重新占用；`0` 表示立即释放 |
 | `STALL_MAX_SECONDS` | 21600 | 单次停摆多久后按超时收口（秒），需长于额度限制的恢复窗口；`0` 表示不因停摆收口 |
-| `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | MR 交付或返修后的主会话空闲保留时间（秒），`0` 表示立即回收 |
+| `WORKER_IDLE_TIMEOUT_SECONDS` | 900 | 交付或受阻后主控与 Worker 树的空闲保留时间（秒），`0` 表示立即回收 |
 | `BOOT_GRACE_SEC` | 30 | 启动宽限期，防误判死亡 |
 | `REVIEW_TRIGGER_KEYWORD` | @plane | MR 返修评论触发词。整条评论为 `<触发词> resume` 时申请恢复独立审核。留空时普通评论都能触发返修，恢复指令仍为 `@plane resume` |
 | `REVIEW_DEBOUNCE_SEC` | 15 | 连续多条评论的聚合窗口 |
@@ -538,7 +613,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `GITLAB_TOKEN` | 空 | 开发角色 PAT，需 `api` 权限：仓库/项目查询、创建 MR、MR 对账；单角色部署也用于审核合并 |
 | `GITLAB_MERGE_TOKEN` | 空 | 审核角色 PAT，需 `api` 权限：独立审核查询、评论与合并；留空回退 `GITLAB_TOKEN` |
 | `AUTO_MERGE_ENABLED` | 0 | 纯全局独立审核/自动合并开关；`1` 启用，默认关闭 |
-| `MERGE_REVIEW_TEMPLATE` | merge-reviewer | 独立合并审核 Herdr 模板（独立模型） |
+| `MERGE_REVIEWER_COMMAND` | 必填 | 独立合并审核启动命令。模板名固定为 [plane-merge-reviewer](templates/herdr/plane-merge-reviewer.md)，可在原文件中修改提示词 |
 | `AUTO_MERGE_DELAY_SEC` | 300 | 每次进入 `mr_open` 的统一人工处理延时，与 CI 并行计时 |
 | `AUTO_MERGE_MAX_ROUNDS` | 2 | 独立审核轮次上限（含首次），超限转人工 |
 | `AUTO_MERGE_REVIEW_TIMEOUT_SEC` | 900 | 单次独立审核超时 |
@@ -547,7 +622,7 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
 | `AUTO_MERGE_DELETE_SOURCE_BRANCH` | 1 | `herdr-ctl mr merge` 是否删除远端源分支 |
 | `LOG_RAW_PAYLOAD` | 1 | 联调期记录原始 payload，稳定后改 0 |
 | `FEISHU_WEBHOOK`、`DINGDING_WEBHOOK`、`WEIXIN_WEBHOOK`、`TELEGRAM_*`、`EMAIL_*`、`PUSHPLUS_TOKEN`、`SERVERPUSHKEY` | 空 | 通知渠道凭据；配置了哪个就向哪个发送工单与 MR 状态通知，可多选，见 [通知说明](docs/notify.md) |
-| `NOTIFY_EVENTS` | `delivered,fix_done,fix_needs_human,failed,blocked,auto_merge_needs_human` | 启用的通知事件，另可选 `merged`、`closed` |
+| `NOTIFY_EVENTS` | `delivered,delivery_blocked,fix_done,fix_needs_human,failed,blocked,auto_merge_needs_human` | `delivery_blocked` 表示交付受阻，`blocked` 表示终端停摆，另可选 `merged`、`closed` |
 | `EXTRA_PATH` | 空 | 生成 plist 或 systemd unit 时追加到 `PATH` 最前面的目录，冒号分隔 |
 | `PORT` | 8901 | 本地监听端口（改端口需同步 Plane/GitLab 后台的 Webhook 地址） |
 
@@ -564,10 +639,10 @@ curl -s -H "X-API-Key: $PLANE_API_KEY" \
   跨仓联调请拆成两条 Work Item；如需 fanout 可在 `enqueueWorkBinding` 里展开多个绑定。
 - **内网无 Webhook 或掉线推送兜底**：
   - **GitLab 侧**：默认依赖 `/webhooks/gitlab` 推送（`GITLAB_POLL_INTERVAL_SEC=0`，不发额外请求）。如果 GitLab 推送进不到内网，在 `.env` 开启 `GITLAB_POLL_INTERVAL_SEC=30`（或 `60`），守护进程只针对本地 SQLite 中带 `mr_iid` 的活跃绑定定时拉取 MR 状态（合并/关闭自动收口）和 `@plane` 评论（按 `gitlab_note_id` 幂等去重入库），无活跃 MR 时 0 请求；与 Webhook 并存时也不会重复触发。
-  - **Plane 侧**：兜底巡检每 `PATROL_INTERVAL_MIN`（默认 60，内网无 Plane Webhook 时可调小如 `1`）分钟一轮（启动 15s 后先跑），扫带 `agent-ready` 但**从未有过绑定**的工单自动补入队（已 merged/closed 的绑定视为终态不复活，completed/cancelled 工单跳过，依赖门控在 dispatch 时照常拦截）。
+  - **Plane 侧**：启动 15 秒后首次巡检，此后每 `PATROL_INTERVAL_MIN` 分钟一轮（默认 60）。只补入带 `agent-ready`、**从未有过绑定**且分组为 `backlog`、`unstarted` 或 `triage` 的工单。派发时仍检查上游依赖。
   - 手动补救：`herdr-ctl sync`（或 `bun run sync`）立即对账一次。
 - 旧版 Plane CE 的 API 路径可能是 `issues` 而非 `work-items`：关单函数已做 404 回退，
   日志会标注实际使用的路径。
-- hc 终端名限 32 字符小写：超长 ident 自动回退 `plane-b<id>`。
+- `hc` 终端名限 32 位小写字母、数字、点、下划线和连字符。新终端通过 `plane_binding` 标签标明归属。旧终端没有标签时按已登记的终端地址、完整名称和父子关系核对。
 - 多个 **Plane 实例**（不同域名）暂不支持：`PLANE_URL` 只有一份；需要时把实例地址
   下沉到 `PLANE_WORKSPACES` 每项即可扩展。

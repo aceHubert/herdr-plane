@@ -24,16 +24,16 @@ exit 0
 function setupBindingSql(ident: string, repo = "demo", mrIid = 12) {
   return `
     var ins = dbRun(
-      "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, is_app, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       "wi-${ident}", "p1", "ws", "${ident}", "${repo}", "/r", process.env.TMPDIR, "feat/${ident}",
-      "plane-${ident}", "plane-worker", "需求 ${ident}", 0, 7, ${mrIid},
+      "plane-${ident}", "plane-orchestrator", "需求 ${ident}", 7, ${mrIid},
       "https://gl/mr/${mrIid}", "mr_open", 1
     );
     var id = Number(ins.lastInsertRowid);
     var dir = bindingArtifactDir(id);
     initLoopState(dir, {
       bindingId: id, ident: "${ident}", trunk: "main", branch: "feat/${ident}",
-      worktreePath: process.env.TMPDIR, reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+      worktreePath: process.env.TMPDIR,
     });
   `;
 }
@@ -48,7 +48,7 @@ const OPEN_MR = (sha: string, ident: string) => `async () => ({
   },
 })`;
 
-test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并行门禁后拉起 mrv- 顶级终端", () => {
+test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并行门禁后拉起 mr-verify- 顶级终端", () => {
   withTempDir("herdr-auto-orch-gate-", (root) => {
     const hcLog = path.join(root, "hc.log");
     const mockHc = writeExecutableScript(root, "mock-hc", MOCK_HC);
@@ -95,8 +95,12 @@ test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并�
         getMergeRequestHumanActivityFn: ${NO_HUMAN},
       });
       const waitingState = readLoopState(bindingArtifactDir(id1))?.auto_review;
+      const draws = ["111111", "222222", "333333"];
       const launched = await reconcileAutoMergeReview({
-        terminals: [], now: 1305, autoMergeEnabled: true, autoMergeDelaySec: 300,
+        terminals: [
+          { address: "t20", name: "mr-verify-111111", state: "live", labels: { plane_binding: "99" } },
+          { address: "t21", name: "mrv-222222", state: "finished" },
+        ], drawSuffix: () => draws.shift(), now: 1305, autoMergeEnabled: true, autoMergeDelaySec: 300,
         syncMergeTargetFn: async () => ({ status: "ready" }),
         autoReviewPollIntervalSec: 0, autoMergeCiGraceSec: 15,
         getMergeRequestReviewStateFn: getMr,
@@ -129,7 +133,7 @@ test("reconcileAutoMergeReview：开关关闭零轮询；统一延时与 CI 并�
     assert.equal(d.ar1.reviewer_terminal_id, "t100");
     assert.equal(d.ar2.status, "waiting", "CI running 继续等待");
     const hcCalls = fs.readFileSync(hcLog, "utf8");
-    assert.match(hcCalls, /run --bg --json --name mrv-gate-1/);
+    assert.match(hcCalls, /run --bg --json --name mr-verify-333333 --cwd .* --label plane_binding=1 /);
   });
 });
 
@@ -213,7 +217,7 @@ test("reconcileAutoMergeReview：打回注入返修队列且不重复；超限/�
     const res = runIsolated(
       `
       import { initDb, dbRun, dbGet, dbAll } from "./src/db.ts";
-      import { reconcileAutoMergeReview } from "./src/orchestrator.ts";
+      import { reconcileAndDispatchMrOpen, reconcileAutoMergeReview } from "./src/orchestrator.ts";
       import {
         bindingArtifactDir, initLoopState, ensureAutoReviewReady,
         readLoopState, recordAutoReviewDispatch, recordAutoReviewVerdict,
@@ -268,6 +272,10 @@ test("reconcileAutoMergeReview：打回注入返修队列且不重复；超限/�
       const second = await reconcileAutoMergeReview(opts);
       await Bun.sleep(20);
       const notes = dbAll("SELECT author, note, handled FROM review_notes WHERE binding_id = ?", id1);
+      await reconcileAndDispatchMrOpen({
+        now: 2100,
+        terminals: [{ address: "t7", name: "plane-fix-1", parent: null, state: "live", status: "idle" }],
+      });
       console.log(JSON.stringify({
         first, second, notes,
         ar1: readLoopState(bindingArtifactDir(id1))?.auto_review,
@@ -292,6 +300,10 @@ test("reconcileAutoMergeReview：打回注入返修队列且不重复；超限/�
     assert.equal(d.notes.length, 1);
     assert.equal(d.notes[0].author, "merge-reviewer");
     assert.match(d.notes[0].note, /请补充边界测试/);
+    const prompt = fs.readFileSync(hcLog, "utf8");
+    assert.match(prompt, /send t7 Plane Work Item fix-1/);
+    assert.match(prompt, /Plane 工作区: ws（.*不得按编号跨工作区查找/);
+    assert.ok(prompt.includes("@merge-reviewer: " + d.notes[0].note));
     assert.ok(d.ar1.repair_injected_at);
     assert.equal(d.row2.needs_human, 1);
     assert.equal(d.row2.fail_reason, "auto_review_max_rounds");

@@ -1,10 +1,10 @@
 /** 仓库准备：本地目录搜索（身份以 .git remote 末段为准，目录名可不同，遇 .git 即停不再下钻；
- * WORKSPACE_ROOT 平铺 → SEARCH_ROOTS BFS）→ GitLab clone → 平台检测（App/普通）。
+ * WORKSPACE_ROOT 平铺 → SEARCH_ROOTS BFS）→ GitLab clone → 记录仓库平台提示。
  * 仓库名解析（标签 > 项目 description > 项目名）也在此，供入队与巡检共用。 */
 import fs from "node:fs";
 import path from "node:path";
 import {
-  APP_TEMPLATE, DEFAULT_TEMPLATE, SAFE_REPO_RE, SEARCH_MAX_DEPTH, SEARCH_ROOTS, WORKSPACE_ROOT,
+  SAFE_REPO_RE, SEARCH_MAX_DEPTH, SEARCH_ROOTS, WORKSPACE_ROOT,
 } from "./config";
 import { dbRun } from "./db";
 import { findGitlabCloneUrl } from "./gitlab";
@@ -119,7 +119,7 @@ function detectAppPlatforms(repoDir: string): string[] {
   return platforms;
 }
 
-/** 解析仓库目录（先搜后 clone），并回填 repo_dir / is_app / template / platform_hint。失败返回 false。 */
+/** 解析仓库目录（先搜后 clone），仅回填目录与平台提示，Worker 由主控选择。 */
 export async function ensureBindingRepo(row: any): Promise<boolean> {
   let repoDir = isGitRepo(row.repo_dir) ? row.repo_dir : searchRepoDir(row.repo_name);
   if (!repoDir) {
@@ -137,17 +137,9 @@ export async function ensureBindingRepo(row: any): Promise<boolean> {
       return false;
     }
   }
-  if (repoDir !== row.repo_dir) {
-    dbRun("UPDATE work_bindings SET repo_dir = ? WHERE id = ?", repoDir, row.id);
-    Object.assign(row, { repo_dir: repoDir });
-  }
-  const platforms = detectAppPlatforms(repoDir);
-  const isApp = platforms.length ? 1 : 0;
-  const template = isApp ? APP_TEMPLATE : DEFAULT_TEMPLATE;
-  const platformHint = platforms.length ? platforms.join("/") : "General";
-  dbRun("UPDATE work_bindings SET is_app = ?, template = ?, platform_hint = ? WHERE id = ?",
-        isApp, template, platformHint, row.id);
-  Object.assign(row, { is_app: isApp, template, platform_hint: platformHint });
+  const platformHint = detectAppPlatforms(repoDir).join("/") || "General";
+  dbRun("UPDATE work_bindings SET repo_dir = ?, platform_hint = ? WHERE id = ?", repoDir, platformHint, row.id);
+  Object.assign(row, { repo_dir: repoDir, platform_hint: platformHint });
   return true;
 }
 

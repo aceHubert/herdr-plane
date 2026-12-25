@@ -68,24 +68,20 @@ export const GITLAB_GROUP = env.GITLAB_GROUP ?? "";             // 可选：固�
 // GitLab 主动拉取间隔（秒）：0=关闭（默认，Webhook 可达时不发额外请求）；>0 时定时拉取活跃 MR 的合并/关闭状态与评论。
 export const GITLAB_POLL_INTERVAL_SEC = Math.max(0, intEnv("GITLAB_POLL_INTERVAL_SEC", 0));
 
-export const DEFAULT_TEMPLATE = env.DEFAULT_TEMPLATE ?? "plane-worker";
-export const APP_TEMPLATE = env.APP_TEMPLATE ?? "app-worker";
-export const REVIEW_TEMPLATE = env.REVIEW_TEMPLATE ?? "review-worker";
-export const MERGE_REVIEW_TEMPLATE = env.MERGE_REVIEW_TEMPLATE ?? "merge-reviewer";
+// 主控和合并审核的命令、协议与报告格式由代码约定，可改 templates/herdr/ 下对应模板的提示词，不支持替换模板。
+export const ORCHESTRATOR_TEMPLATE = "plane-orchestrator";
+export const MERGE_REVIEW_TEMPLATE = "plane-merge-reviewer";
 
-// 启动命令按角色配置，不与模板一对一：plane-worker 与 app-worker 共用 EXECUTION_WORKER_COMMAND。
+// 启动命令按角色配置，内置的两个 Worker 模板共用 WORKER_COMMAND。
 // 模板在自己的 command 里用 {{变量名}} 引用，安装时由 scripts/install-herdr-templates.ts 替换。
-export const EXECUTION_WORKER_COMMAND = (env.EXECUTION_WORKER_COMMAND ?? "").trim();
-export const REVIEW_WORKER_COMMAND = (env.REVIEW_WORKER_COMMAND ?? "").trim();
+export const ORCHESTRATOR_COMMAND = (env.ORCHESTRATOR_COMMAND ?? "").trim();
+export const WORKER_COMMAND = (env.WORKER_COMMAND ?? "").trim();
 export const MERGE_REVIEWER_COMMAND = (env.MERGE_REVIEWER_COMMAND ?? "").trim();
 
-export const MAX_APP_CONCURRENT = intEnv("MAX_APP_CONCURRENT", 1);
-export const MAX_GENERAL_CONCURRENT = intEnv("MAX_GENERAL_CONCURRENT", 3);
+export const MAX_CONCURRENT = Math.max(0, intEnv("MAX_CONCURRENT", 3)); // 并发工单数，同一工单的 Worker 共用一个槽位
 export const MAX_WORKING_SECONDS = intEnv("MAX_WORKING_SECONDS", 10800);     // 工单执行时限（含返修）：只计会话树有 Agent 处于 working 的时间，停摆期间暂停
-export const WORKER_IDLE_TIMEOUT_SECONDS = Math.max(0, intEnv("WORKER_IDLE_TIMEOUT_SECONDS", 900)); // MR 交付后主会话空闲保留窗口（0=立即回收）
-export const MAX_REVIEW_SECONDS = intEnv("MAX_REVIEW_SECONDS", 900);         // 单轮验收上限
-export const MAX_REVIEW_ROUNDS = intEnv("MAX_REVIEW_ROUNDS", 3);             // 1 次初始 + 2 次返修
-export const MAX_REVIEW_ERRORS = intEnv("MAX_REVIEW_ERRORS", 2);             // 验收异常重拉上限，不占轮次
+export const WORKER_IDLE_TIMEOUT_SECONDS = Math.max(0, intEnv("WORKER_IDLE_TIMEOUT_SECONDS", 900)); // 交付或受阻后的空闲保留窗口（0=立即回收）
+export const MAX_FIX_ROUNDS = Math.max(0, intEnv("MAX_FIX_ROUNDS", 2)); // 不含首次验收
 export const BOOT_GRACE_SEC = intEnv("BOOT_GRACE_SEC", 30);            // 启动宽限期，防误判死亡
 export const REVIEW_TRIGGER_KEYWORD = env.REVIEW_TRIGGER_KEYWORD ?? "@plane";
 export const REVIEW_DEBOUNCE_SEC = intEnv("REVIEW_DEBOUNCE_SEC", 15);
@@ -107,9 +103,9 @@ export const HC = env.HC_BIN ?? "hc";
 export const PATROL_INTERVAL_MS = Math.max(0, (Number(env.PATROL_INTERVAL_MIN) || 60)) * 60_000;
 
 // 通知（src/mr-notify.ts）：渠道凭据（FEISHU_WEBHOOK、EMAIL_* 等）由 src/notify.ts 直接读取环境变量，配置了即发送。
-export const NOTIFY_EVENT_NAMES = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "merged", "closed", "auto_merge_needs_human"] as const;
+export const NOTIFY_EVENT_NAMES = ["delivered", "delivery_blocked", "fix_done", "fix_needs_human", "failed", "blocked", "merged", "closed", "auto_merge_needs_human"] as const;
 export type NotifyEvent = typeof NOTIFY_EVENT_NAMES[number];
-export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"];
+export const NOTIFY_DEFAULT_EVENTS: NotifyEvent[] = ["delivered", "delivery_blocked", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"];
 /** 启用的通知事件，逗号分隔；未设置时取默认值，未知名称忽略。 */
 export const NOTIFY_EVENTS = new Set<NotifyEvent>(
   env.NOTIFY_EVENTS === undefined

@@ -23,20 +23,16 @@ console.log(JSON.stringify({
   GITLAB_MERGE_TOKEN: cfg.GITLAB_MERGE_TOKEN,
   GITLAB_WEBHOOK_TOKEN: cfg.GITLAB_WEBHOOK_TOKEN,
   GITLAB_GROUP: cfg.GITLAB_GROUP,
-  DEFAULT_TEMPLATE: cfg.DEFAULT_TEMPLATE,
-  APP_TEMPLATE: cfg.APP_TEMPLATE,
-  REVIEW_TEMPLATE: cfg.REVIEW_TEMPLATE,
+  ORCHESTRATOR_TEMPLATE: cfg.ORCHESTRATOR_TEMPLATE,
   MERGE_REVIEW_TEMPLATE: cfg.MERGE_REVIEW_TEMPLATE,
-  EXECUTION_WORKER_COMMAND: cfg.EXECUTION_WORKER_COMMAND,
-  REVIEW_WORKER_COMMAND: cfg.REVIEW_WORKER_COMMAND,
+  ORCHESTRATOR_COMMAND: cfg.ORCHESTRATOR_COMMAND,
+  WORKER_COMMAND: cfg.WORKER_COMMAND,
   MERGE_REVIEWER_COMMAND: cfg.MERGE_REVIEWER_COMMAND,
-  MAX_APP_CONCURRENT: cfg.MAX_APP_CONCURRENT,
-  MAX_GENERAL_CONCURRENT: cfg.MAX_GENERAL_CONCURRENT,
+  MAX_CONCURRENT: cfg.MAX_CONCURRENT,
   MAX_WORKING_SECONDS: cfg.MAX_WORKING_SECONDS,
   WORKER_IDLE_TIMEOUT_SECONDS: cfg.WORKER_IDLE_TIMEOUT_SECONDS,
-  MAX_REVIEW_SECONDS: cfg.MAX_REVIEW_SECONDS,
-  MAX_REVIEW_ROUNDS: cfg.MAX_REVIEW_ROUNDS,
-  MAX_REVIEW_ERRORS: cfg.MAX_REVIEW_ERRORS,
+  MAX_FIX_ROUNDS: cfg.MAX_FIX_ROUNDS,
+  NOTIFY_EVENTS: [...cfg.NOTIFY_EVENTS],
   STALL_RELEASE_SEC: cfg.STALL_RELEASE_SEC,
   STALL_MAX_SECONDS: cfg.STALL_MAX_SECONDS,
   BOOT_GRACE_SEC: cfg.BOOT_GRACE_SEC,
@@ -75,20 +71,17 @@ test("config：空环境下的所有默认值与路径展开规则", () => {
     assert.equal(cfg.PLANE_URL, "");
     assert.equal(cfg.TARGET_LABEL, "agent-ready");
     assert.equal(cfg.GITLAB_URL, "");
-    assert.equal(cfg.DEFAULT_TEMPLATE, "plane-worker");
-    assert.equal(cfg.APP_TEMPLATE, "app-worker");
-    assert.equal(cfg.REVIEW_TEMPLATE, "review-worker");
-    assert.equal(cfg.MERGE_REVIEW_TEMPLATE, "merge-reviewer");
-    assert.equal(cfg.EXECUTION_WORKER_COMMAND, "");
-    assert.equal(cfg.REVIEW_WORKER_COMMAND, "");
+    assert.equal(cfg.ORCHESTRATOR_TEMPLATE, "plane-orchestrator");
+    assert.equal(cfg.MERGE_REVIEW_TEMPLATE, "plane-merge-reviewer");
+    assert.equal(cfg.ORCHESTRATOR_COMMAND, "");
+    assert.equal(cfg.WORKER_COMMAND, "");
     assert.equal(cfg.MERGE_REVIEWER_COMMAND, "");
-    assert.equal(cfg.MAX_APP_CONCURRENT, 1);
-    assert.equal(cfg.MAX_GENERAL_CONCURRENT, 3);
+    assert.equal(cfg.MAX_CONCURRENT, 3);
     assert.equal(cfg.MAX_WORKING_SECONDS, 10800);
     assert.equal(cfg.WORKER_IDLE_TIMEOUT_SECONDS, 900);
-    assert.equal(cfg.MAX_REVIEW_SECONDS, 900);
-    assert.equal(cfg.MAX_REVIEW_ROUNDS, 3);
-    assert.equal(cfg.MAX_REVIEW_ERRORS, 2);
+    assert.equal(cfg.MAX_FIX_ROUNDS, 2);
+    assert.ok(cfg.NOTIFY_EVENTS.includes("delivery_blocked"));
+    assert.ok(cfg.NOTIFY_EVENTS.includes("blocked"));
     assert.equal(cfg.STALL_RELEASE_SEC, 300);
     assert.equal(cfg.STALL_MAX_SECONDS, 21600);
     assert.equal(cfg.BOOT_GRACE_SEC, 30);
@@ -138,12 +131,25 @@ test("config：环境变量解析（数字回退、负数钳制、URL 去尾斜�
       LOG_RAW_PAYLOAD: "0",
       PATROL_INTERVAL_MIN: "-1",
       HC_BIN: "/custom/bin/hc",
-      EXECUTION_WORKER_COMMAND: "  kiro-cli chat --trust-all-tools  ",
+      ORCHESTRATOR_TEMPLATE: "custom-orchestrator",
+      MERGE_REVIEW_TEMPLATE: "custom-reviewer",
+      ORCHESTRATOR_COMMAND: " codex --no-daemon  ",
+      WORKER_COMMAND: "  kiro-cli chat --trust-all-tools  ",
+      MAX_CONCURRENT: "5",
+      MAX_FIX_ROUNDS: "0",
+      NOTIFY_EVENTS: "delivery_blocked",
     });
     assert.equal(res.exitCode, 0, res.stderr);
     const cfg = res.json();
 
-    assert.equal(cfg.EXECUTION_WORKER_COMMAND, "kiro-cli chat --trust-all-tools");
+    // 旧环境变量不能替换依赖固定协议的主控与合并审核模板。
+    assert.equal(cfg.ORCHESTRATOR_TEMPLATE, "plane-orchestrator");
+    assert.equal(cfg.MERGE_REVIEW_TEMPLATE, "plane-merge-reviewer");
+    assert.equal(cfg.ORCHESTRATOR_COMMAND, "codex --no-daemon");
+    assert.equal(cfg.WORKER_COMMAND, "kiro-cli chat --trust-all-tools");
+    assert.equal(cfg.MAX_CONCURRENT, 5);
+    assert.equal(cfg.MAX_FIX_ROUNDS, 0);
+    assert.deepEqual(cfg.NOTIFY_EVENTS, ["delivery_blocked"]);
     assert.equal(cfg.DB_PATH, path.join(home, "custom-db/q.db"));
     assert.equal(cfg.ARTIFACTS_ROOT, path.join(home, "custom-db/artifacts"));
     assert.equal(cfg.WORKSPACE_ROOT, home);

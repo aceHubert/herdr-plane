@@ -1,14 +1,14 @@
 /**
- * Herdr 角色模板渲染：强制通过环境变量注入 YAML frontmatter 中的 command，
+ * Herdr 角色模板渲染：通过环境变量注入 YAML frontmatter 中的 command，
  * 让使用者在 .env / .env.local 调整模型与参数而不污染仓库内受 Git 跟踪的模板文件。
  * 启动命令按角色配置为 3 个变量，对每份模板都可用：模板在自己的 command 里用 {{变量名}} 声明取哪一个
- * （内置的 plane-worker / app-worker 取 EXECUTION_WORKER_COMMAND，review-worker 取 REVIEW_WORKER_COMMAND，
- * merge-reviewer 取 MERGE_REVIEWER_COMMAND），自定义模板可自行选择。
+ * （主控取 ORCHESTRATOR_COMMAND，两个内置 Worker 共用 WORKER_COMMAND，
+ * 独立合并审核取 MERGE_REVIEWER_COMMAND），自定义模板可自行选择。
  * 正文里独占一行的 {{TOOLS_USE_PROMPT}} 在安装时换成各机器 .env 里的工具调用说明，默认为空。
  */
 
-/** 启动命令环境变量：执行（plane-worker 与 app-worker 共用）、本地验收、独立合并审核。 */
-export const COMMAND_ENV_KEYS = ["EXECUTION_WORKER_COMMAND", "REVIEW_WORKER_COMMAND", "MERGE_REVIEWER_COMMAND"] as const;
+/** 启动命令环境变量：主控、执行、独立合并审核。 */
+export const COMMAND_ENV_KEYS = ["ORCHESTRATOR_COMMAND", "WORKER_COMMAND", "MERGE_REVIEWER_COMMAND"] as const;
 export type CommandEnvKey = (typeof COMMAND_ENV_KEYS)[number];
 
 /** 工具调用说明的环境变量：各机器写明当前优先用 CLI 还是 MCP，模板不判断机器，取值默认为空。 */

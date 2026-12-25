@@ -734,7 +734,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
   const mrUrl = String(attrs.url ?? "");
   const mrHeadSha = String(attrs.last_commit?.id ?? "");
 
-  // 阶段 1：MR 创建/更新时按 Plane-Binding 行绑定（同步只读参考 state.json 中的 needs_human 与待交付 SHA）
+  // 阶段 1：MR 创建或更新时按 Plane-Binding 行绑定，核对待交付 SHA。
   if (["open", "reopen", "update"].includes(action)) {
     const m = BINDING_RE.exec(desc);
     let targetRow = m
@@ -751,24 +751,12 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
 
     const dir = bindingArtifactDir(targetRow.id);
     const loopState = readLoopState(dir);
-    const isMrFixing = Boolean(
-      targetRow.mr_iid != null && (
-        targetRow.status === "working" ||
-        loopState?.mr_fix?.status === "in_progress" ||
-        loopState?.mr_fix?.status === "prepared"
-      ),
-    );
-    if (isMrFixing) {
-      dbRun(
-        "UPDATE work_bindings SET gitlab_project_id = COALESCE(gitlab_project_id, ?), mr_iid = COALESCE(mr_iid, ?), "
-        + "mr_url = COALESCE(NULLIF(mr_url, ''), ?) WHERE id = ? AND status NOT IN ('merged', 'closed')",
-        glProjId, mrIid, mrUrl, targetRow.id,
-      );
-      log(`[gitlab] binding=${targetRow.id} 处于 MR 返修中，${action} 事件仅同步元数据，不切回 mr_open 或清理 reviewer`);
-      return;
-    }
-    // 同一 MR 重投时只同步元数据，避免用首次交付结论覆盖后续人工恢复。
-    if (targetRow.mr_iid != null && targetRow.status === "mr_open") {
+    // 已绑定的 MR 重投时只同步元数据，不能解除返修阻塞或重置独立审核。
+    // 首次交付受阻时尚无 MR，仍允许人工创建 MR 完成绑定。
+    if (targetRow.mr_iid != null && (
+      ["working", "mr_open", "blocked"].includes(targetRow.status)
+      || loopState?.mr_fix?.status === "in_progress" || loopState?.mr_fix?.status === "prepared"
+    )) {
       if (targetRow.mr_iid !== mrIid || (targetRow.gitlab_project_id && targetRow.gitlab_project_id !== glProjId)) return;
       dbRun(
         "UPDATE work_bindings SET gitlab_project_id = COALESCE(gitlab_project_id, ?), "
@@ -782,12 +770,11 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
       log(`[warn] binding=${targetRow.id} MR !${mrIid} head SHA(${mrHeadSha}) 与待交付 SHA(${loopState.delivery.sha}) 不一致，暂不自动绑定`);
       return;
     }
-    const needsHuman = loopState?.delivery?.needs_human ? 1 : Number(targetRow.needs_human ?? 0);
     dbRun(
       "UPDATE work_bindings SET gitlab_project_id = ?, mr_iid = ?, "
-      + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), needs_human = ?, status = 'mr_open', fail_reason = '' "
+      + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), status = 'mr_open', fail_reason = '' "
       + "WHERE id = ? AND status NOT IN ('merged', 'closed')",
-      glProjId, mrIid, mrUrl, needsHuman, targetRow.id,
+      glProjId, mrIid, mrUrl, targetRow.id,
     );
     const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", targetRow.id);
     if (fresh && fresh.status === "mr_open") {
@@ -799,9 +786,10 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
         saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now });
         const rmRes = cleanupBindingTerminals(fresh);
         if (rmRes.ok) {
-          markIdleRecycled(dir, { reason: "immediate_recycle", now });
+          markIdleRecycled(dir, { reason: "immediate_recycle", now, delivered: true });
         } else {
           openIdleWindow(dir, {
+            delivered: true,
             timeoutSec: 0,
             workerTerminalId: loopState?.worker_terminal_id || fresh.hc_session,
             now,
@@ -811,10 +799,11 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
       } else {
         saveBindingResumeSnapshot(fresh);
         openIdleWindow(dir, {
+          delivered: true,
           timeoutSec: WORKER_IDLE_TIMEOUT_SECONDS,
           workerTerminalId: loopState?.worker_terminal_id || fresh.hc_session,
           now,
-          preserveExisting: true,
+          preserveExisting: targetRow.status !== "blocked",
         });
       }
     }
@@ -826,6 +815,7 @@ export async function handleGitlabMrEvent(body: any): Promise<void> {
   // 允许交付与合并事件乱序，但已知项目或 MR 编号不符时不能按同名分支回收。
   const row = dbGet("SELECT * FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ?", glProjId, mrIid)
     ?? dbGet("SELECT * FROM work_bindings WHERE repo_name = ? AND branch = ? AND status NOT IN ('merged', 'closed') "
+      + "AND (status != 'blocked' OR mr_iid IS NOT NULL) "
       + "AND (gitlab_project_id IS NULL OR gitlab_project_id = ?) AND (mr_iid IS NULL OR mr_iid = ?) ORDER BY id DESC LIMIT 1",
       repoName, branch, glProjId, mrIid);
   if (!row || hasUnclaimedWorkspace(row) || row.status === "merged" || row.status === "closed") return;
@@ -925,6 +915,9 @@ export function recordReviewNote(params: {
   let handled = 0;
   if (resume) {
     const row = dbGet("SELECT status, needs_human FROM work_bindings WHERE id = ?", params.bindingId);
+    if (row?.status === "blocked") {
+      log(`[auto-review-resume] binding=${params.bindingId} 返修受阻，本地可能有未推送提交，请发送修改意见或执行 herdr-ctl resume ${params.bindingId}`);
+    }
     const review = readLoopState(bindingArtifactDir(params.bindingId))?.auto_review;
     if (row?.status !== "mr_open" || review?.status === "running"
       || (!row.needs_human && review?.status !== "aborted" && review?.status !== "needs_human")) handled = 1;
@@ -949,7 +942,7 @@ export async function handleGitlabNoteEvent(body: any): Promise<void> {
   if (!glProjId || !mrIid) return;
   const row = dbGet(
     "SELECT id FROM work_bindings WHERE gitlab_project_id = ? AND mr_iid = ? "
-    + "AND (status = 'mr_open' OR (status = 'working' AND mr_iid IS NOT NULL))",
+    + "AND status IN ('mr_open', 'working', 'blocked')",
     glProjId, mrIid);
   if (!row) return;
 
@@ -988,7 +981,7 @@ export type GitlabPollOpts = {
 /** 主动拉取本地带 mr_iid 的活跃绑定：覆盖 MR 合并/关闭收口与 @plane 评论返修，无活跃 MR 时 0 请求。 */
 export async function pollGitlabActiveMrs(opts: GitlabPollOpts = {}): Promise<GitlabPollSummary> {
   const rows = dbAll(
-    "SELECT * FROM work_bindings WHERE status IN ('mr_open', 'working') "
+    "SELECT * FROM work_bindings WHERE status IN ('mr_open', 'working', 'blocked') "
     + "AND gitlab_project_id IS NOT NULL AND mr_iid IS NOT NULL ORDER BY id ASC",
   );
   if (!rows.length) return { checked: 0, terminal: 0, newNotes: 0 };

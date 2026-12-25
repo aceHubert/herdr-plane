@@ -44,11 +44,11 @@ test("pollGitlabActiveMrs：无带 mr_iid 的活跃绑定时不发任何 GitLab 
     // queued/无 mr_iid、已 merged、已 closed 都不应被轮询
     dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-q", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-worker", "working", 1000
+      "wi-q", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator", "working", 1000
     );
     dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-m", "p1", "demo-2", "demo", "/r", "/w", "feat/demo-2", "plane-demo-2", "plane-worker", 77, 10, "merged", 1000
+      "wi-m", "p1", "demo-2", "demo", "/r", "/w", "feat/demo-2", "plane-demo-2", "plane-orchestrator", 77, 10, "merged", 1000
     );
 
     let mrCalls = 0;
@@ -69,6 +69,49 @@ test("pollGitlabActiveMrs：无带 mr_iid 的活跃绑定时不发任何 GitLab 
   assert.equal(d.noteCalls, 0);
 });
 
+test("blocked：仅已绑定 MR 的评论可入队，恢复审核指令只记一次并说明原因", () => {
+  const res = runIsolated(`
+    import { initDb, dbRun, dbAll } from "./src/db.ts";
+    import { handleGitlabNoteEvent, pollGitlabActiveMrs, RESUME_COMMENT } from "./src/gitlab.ts";
+    initDb();
+    for (const iid of [null, 21]) {
+      const ident = "demo-" + iid;
+      dbRun(
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, needs_human, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ident, "p1", ident, "demo", "/r", "/w/" + ident, "feat/" + ident, "plane-" + ident, "plane-orchestrator", 77, iid, "blocked", 1, 1
+      );
+    }
+    const author = { username: "alice" };
+    const created_at = "2026-12-04T10:01:00.000Z";
+    const notes = [
+      { id: 51, body: RESUME_COMMENT, author, created_at },
+      { id: 52, body: "@plane 请补测试", author, created_at },
+      { id: 53, body: "@plane 请修复边界", author, created_at },
+    ];
+    for (const note of notes.slice(0, 2)) {
+      await handleGitlabNoteEvent({
+        project: { id: 77 }, merge_request: { iid: 21 }, user: author,
+        object_attributes: { noteable_type: "MergeRequest", id: note.id, note: note.body, created_at },
+      });
+    }
+    const poll = await pollGitlabActiveMrs({
+      getMrFn: async () => ({ ok: true, mr: { state: "opened" } }),
+      listNotesFn: async () => ({ ok: true, notes }),
+    });
+    const rows = dbAll("SELECT binding_id, gitlab_note_id, handled FROM review_notes ORDER BY id");
+    console.log(JSON.stringify({ poll, rows }));
+  `, { QUEUE_DB: ":memory:", REVIEW_TRIGGER_KEYWORD: "@plane" });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.equal(res.stdout.match(/\[auto-review-resume\] binding=2/g)?.length, 1);
+  const d = res.json();
+  assert.deepEqual(d.poll, { checked: 1, terminal: 0, newNotes: 1 });
+  assert.deepEqual(d.rows, [
+    { binding_id: 2, gitlab_note_id: 51, handled: 1 },
+    { binding_id: 2, gitlab_note_id: 52, handled: 0 },
+    { binding_id: 2, gitlab_note_id: 53, handled: 0 },
+  ]);
+});
+
 test("pollGitlabActiveMrs：发现 merged / closed（含 AUTO_MERGE=0、needs_human=1 与 working 返修中）触发收口", () => {
   const res = runIsolated(
     `
@@ -79,17 +122,17 @@ test("pollGitlabActiveMrs：发现 merged / closed（含 AUTO_MERGE=0、needs_hu
     // 1. mr_open + needs_human=1 → merged
     const id1 = Number(dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, needs_human, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-1", "p1", "demo-1", "demo", "/r", "/w1", "feat/demo-1", "plane-demo-1", "plane-worker", 77, 11, "https://git.example.com/g/demo/-/merge_requests/11", 1, "mr_open", 1000
+      "wi-1", "p1", "demo-1", "demo", "/r", "/w1", "feat/demo-1", "plane-demo-1", "plane-orchestrator", 77, 11, "https://git.example.com/g/demo/-/merge_requests/11", 1, "mr_open", 1000
     ).lastInsertRowid);
     // 2. working 返修中（带 mr_iid）→ closed
     const id2 = Number(dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-2", "p1", "demo-2", "demo", "/r", "/w2", "feat/demo-2", "plane-demo-2", "plane-worker", 77, 12, "https://git.example.com/g/demo/-/merge_requests/12", "working", 1000
+      "wi-2", "p1", "demo-2", "demo", "/r", "/w2", "feat/demo-2", "plane-demo-2", "plane-orchestrator", 77, 12, "https://git.example.com/g/demo/-/merge_requests/12", "working", 1000
     ).lastInsertRowid);
     // 3. GitLab 临时不可达 → 跳过不报错
     dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-3", "p1", "demo-3", "demo", "/r", "/w3", "feat/demo-3", "plane-demo-3", "plane-worker", 77, 13, "mr_open", 1000
+      "wi-3", "p1", "demo-3", "demo", "/r", "/w3", "feat/demo-3", "plane-demo-3", "plane-orchestrator", 77, 13, "mr_open", 1000
     );
 
     const events: any[] = [];
@@ -151,7 +194,7 @@ test("pollGitlabActiveMrs + handleGitlabNoteEvent：拉取评论过滤、Webhook
     const bindingCreated = Date.parse("2026-12-04T10:00:00.000Z") / 1000;
     const id = Number(dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      "wi-1", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-worker",
+      "wi-1", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator",
       88, 21, "https://git.example.com/g/demo/-/merge_requests/21", "mr_open", bindingCreated
     ).lastInsertRowid);
 

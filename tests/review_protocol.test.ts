@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { ensureSafeProcessEnv, gitSync, withTempDir, writeExecutableScript } from "./_helpers.ts";
+import { ensureSafeProcessEnv, gitSync, withTempDir } from "./_helpers.ts";
 
 ensureSafeProcessEnv();
 const rp = await import("../src/review_protocol.ts");
@@ -14,10 +14,6 @@ function initState(dir: string, overrides: Record<string, any> = {}) {
     trunk: "main",
     branch: "feat/demo-1",
     worktreePath: path.join(dir, "wt"),
-    reviewTemplate: "review-worker",
-    maxRounds: 2,
-    maxErrors: 2,
-    reviewTimeoutSec: 300,
     ...overrides,
   });
 }
@@ -36,15 +32,22 @@ function setupTempGitPair(root: string, branch = "feat/demo-1") {
   return { origin, wt };
 }
 
+function writeAcceptance(dir: string, sha: string, round = 1, verdict: "PASS" | "FAIL" = "PASS", batchId?: string) {
+  const reportPath = rp.defaultReportPath(dir, round, batchId);
+  rp.writeReportAtomic(reportPath, {
+    bindingId: 101, workItem: "demo-1", round, batchId, commit: sha, reviewer: "t1",
+    verdict, summary: "测试结论", issues: verdict === "PASS" ? "无" : "设备不可用",
+  });
+  return { sha, round, reportPath, batchId };
+}
+
 test("路径构造与黑名单路径过滤", () => {
   assert.equal(rp.bindingArtifactDir(7, "/tmp/root"), "/tmp/root/binding-7");
   assert.equal(rp.stateFilePath("/tmp/d"), "/tmp/d/state.json");
-  assert.equal(rp.defaultReportPath("/tmp/d", 1, 2), "/tmp/d/report-r1-a2.md");
-  assert.equal(rp.defaultReportPath("/tmp/d", 1, 2, "b/1:x"), "/tmp/d/report-bb_1_x-r1-a2.md");
-  assert.equal(rp.requestFilePath("/tmp/d", 2, 1), "/tmp/d/request-r2-a1.json");
-  assert.equal(rp.requestFilePath("/tmp/d", 2, 1, "m 1"), "/tmp/d/request-bm_1-r2-a1.json");
+  assert.equal(rp.defaultReportPath("/tmp/d", 1), "/tmp/d/accept-r1.md");
+  assert.equal(rp.defaultReportPath("/tmp/d", 1, "b/1:x"), "/tmp/d/accept-b_1_x-r1.md");
   assert.equal(rp.batchFilePath("/tmp/d", "m/1"), "/tmp/d/batch-m_1.json");
-  assert.equal(rp.resumeContextFilePath("/tmp/d"), "/tmp/d/resume-context.json");
+  assert.equal(rp.resumeContextFilePath("/tmp/d"), "/tmp/d/resume.json");
 
   const blacklisted = rp.findBlacklistedPaths([
     "src/app.ts",
@@ -81,7 +84,6 @@ test("parseStage2Report 与 writeReportAtomic：正常往返、列表格式与�
       batchId: "mrfix-42-1",
       workItem: "DEMO-42",
       round: 2,
-      attempt: 1,
       commit: "abcdef123456",
       reviewer: "t9",
       verdict: "PASS",
@@ -95,7 +97,7 @@ test("parseStage2Report 与 writeReportAtomic：正常往返、列表格式与�
       assert.equal(parsed.batchId, "mrfix-42-1");
       assert.equal(parsed.workItem, "DEMO-42");
       assert.equal(parsed.round, 2);
-      assert.equal(parsed.attempt, 1);
+      assert.equal("attempt" in parsed, false);
       assert.equal(parsed.commit, "abcdef123456");
       assert.equal(parsed.reviewer, "t9");
       assert.equal(parsed.verdict, "pass");
@@ -107,9 +109,10 @@ test("parseStage2Report 与 writeReportAtomic：正常往返、列表格式与�
     const bullet = [
       "## meta",
       "- Round: 1",
-      "* Attempt: 3",
+      "- Binding: 42",
+      "- WorkItem: DEMO-42",
       "- Commit: 1234567",
-      "- Reviewer: acc-demo",
+      "- Reviewer: t4",
       "## verdict",
       "fail",
       "## summary",
@@ -122,15 +125,16 @@ test("parseStage2Report 与 writeReportAtomic：正常往返、列表格式与�
     if (parsed2.ok) {
       assert.equal(parsed2.verdict, "fail");
       assert.equal(parsed2.round, 1);
-      assert.equal(parsed2.attempt, 3);
       assert.equal(parsed2.issues, "1. 缺测试");
     }
 
-    assert.equal(rp.parseStage2Report("## META\nAttempt: 1\nCommit: 1234567\n## VERDICT\nPASS").ok, false);
-    assert.equal(rp.parseStage2Report("## META\nRound: 1\nCommit: 1234567\n## VERDICT\nPASS").ok, false);
-    assert.equal(rp.parseStage2Report("## META\nRound: 1\nAttempt: 1\nCommit: short\n## VERDICT\nPASS").ok, false);
-    assert.equal(rp.parseStage2Report("## META\nRound: 1\nAttempt: 1\nCommit: 1234567\n## VERDICT\nMAYBE").ok, false);
-    assert.equal(rp.parseStage2Report("## META\nRound: 1\nAttempt: 1\nCommit: 1234567").ok, false);
+    for (const field of ["Binding", "WorkItem", "Round", "Commit", "Reviewer"]) {
+      const incomplete = bullet.split("\r\n").filter(line => !line.includes(field)).join("\r\n");
+      assert.equal(rp.parseStage2Report(incomplete).ok, false, field);
+    }
+    assert.equal(rp.parseStage2Report(bullet.replace("1234567", "short")).ok, false);
+    assert.equal(rp.parseStage2Report(bullet.replace("fail", "未知")).ok, false);
+    assert.equal(rp.parseStage2Report(bullet.replace("fail", "PASS\nFAIL")).ok, false);
   });
 });
 
@@ -165,7 +169,6 @@ test("状态初始化、空闲窗口、归档日志与续接快照", () => {
     const recycled = rp.markIdleRecycled(dir, { reason: "idle_timeout", now: 1700 });
     assert.equal(recycled?.idle_window?.recycled_at, 1700);
     assert.equal(recycled?.worker_terminal_id, "");
-    assert.equal(recycled?.reviewer_terminal_id, "");
 
     // resumeContext 读写及独立文件缺失时回退 state.json
     const ctx = {
@@ -208,16 +211,13 @@ test("resolveTrustedBaseline：按 last_passed_sha > delivery > history 优先�
     assert.deepEqual(rp.resolveTrustedBaseline(st), { sha: "", reportPath: "" });
 
     st.history.push(
-      { round: 1, attempt: 1, sha: "1111111", verdict: "pass", summary: "ok", report_path: "/r1.md", handled_at: 1 },
-      { round: 2, attempt: 1, sha: "2222222", verdict: "fail", summary: "no", report_path: "/r2.md", handled_at: 2 },
+      { round: 1, reviewer: "t1", sha: "1111111", verdict: "pass", summary: "ok", report_path: "/r1.md", handled_at: 1 },
+      { round: 2, reviewer: "t1", sha: "2222222", verdict: "fail", summary: "no", report_path: "/r2.md", handled_at: 2 },
     );
     assert.deepEqual(rp.resolveTrustedBaseline(st), { sha: "1111111", reportPath: "/r1.md" });
 
-    st.delivery = { sha: "3333333", verdict: "pass", needs_human: false, round: 2, report_path: "/d.md", prepared_at: 3 };
+    st.delivery = { sha: "3333333", verdict: "pass", round: 2, report_path: "/d.md", prepared_at: 3 };
     assert.deepEqual(rp.resolveTrustedBaseline(st), { sha: "3333333", reportPath: "/d.md" });
-
-    st.delivery.needs_human = true;
-    assert.deepEqual(rp.resolveTrustedBaseline(st), { sha: "1111111", reportPath: "/r1.md" });
 
     st.last_passed_sha = "4444444";
     st.last_passed_report_path = "/lp.md";
@@ -225,205 +225,142 @@ test("resolveTrustedBaseline：按 last_passed_sha > delivery > history 优先�
   });
 });
 
-test("selectReviewerCandidate：复用空闲子终端、优先 preferred、忙或缺失时生成唯一新名称", () => {
-  const terminals = [
-    { address: "t1", name: "plane-demo-1", parent: null, state: "live", status: "working" },
-    { address: "t2", name: "acc-demo-1", parent: "t1", state: "live", status: { state: "working" }, template: "review-worker" },
-    { address: "t3", name: "acc-demo-1-2", parent: "t1", state: "live", status: "idle", template: "review-worker" },
-    { address: "t4", name: "acc-other", parent: "t99", state: "live", status: "idle", template: "review-worker" },
-  ];
-
-  // t2 忙但 t3 空闲 -> 复用 t3
-  const pick = rp.selectReviewerCandidate(terminals, {
-    workerId: "t1",
-    preferredReviewerId: "t2",
-    ident: "demo-1",
-    bindingId: 101,
-    reviewTemplate: "review-worker",
-  });
-  assert.equal(pick.action, "reuse");
-  if (pick.action === "reuse") {
-    assert.equal(pick.reviewer_id, "t3");
-  }
-
-  // 所有子 reviewer 都忙 -> spawn_new 且避开已有名称 acc-demo-1 / acc-demo-1-2
-  const allBusy = terminals.map(t => t.address === "t3" ? { ...t, status: "blocked" } : t);
-  const spawn = rp.selectReviewerCandidate(allBusy, {
-    workerId: "plane-demo-1",
-    ident: "demo-1",
-    bindingId: 101,
-    reviewTemplate: "review-worker",
-  });
-  assert.equal(spawn.action, "spawn_new");
-  if (spawn.action === "spawn_new") {
-    assert.equal(spawn.suggested_name, "acc-b101-2");
-    assert.deepEqual(spawn.busy_or_blocked_ids, ["t2:working", "t3:blocked"]);
-  }
-});
-
-test("主验收闭环：request -> verify(fail/fix/pass/duplicate/stale/invalid) -> error 与 replaceAttempt", () => {
-  withTempDir("herdr-loop-", (dir) => {
-    initState(dir, { maxRounds: 2, maxErrors: 1 });
-
-    // 第 1 轮发起请求
-    const s1 = rp.recordReviewRequest(dir, {
-      round: 1,
-      attempt: 1,
-      sha: "aaaaaaa111",
-      workerId: "t1",
-      reviewerId: "t2",
-    });
-    assert.equal(s1.phase, "awaiting_review");
-    assert.ok(fs.existsSync(rp.requestFilePath(dir, 1, 1)));
-
-    // 报告不存在 -> invalid
-    assert.equal(rp.verifyAndRecordReport(dir, {}).status, "invalid");
-
-    // 写错 SHA -> stale
-    const r1Path = rp.defaultReportPath(dir, 1, 1);
-    rp.writeReportAtomic(r1Path, {
-      bindingId: 101, workItem: "demo-1", round: 1, attempt: 1,
-      commit: "bbbbbbb222", reviewer: "t2", verdict: "FAIL", summary: "bad", issues: "x",
-    });
-    assert.equal(rp.verifyAndRecordReport(dir, { reportPath: r1Path }).status, "stale");
-
-    // 写错 reviewer -> stale
-    rp.writeReportAtomic(r1Path, {
-      bindingId: 101, workItem: "demo-1", round: 1, attempt: 1,
-      commit: "aaaaaaa", reviewer: "t999", verdict: "FAIL", summary: "bad", issues: "x",
-    });
-    assert.equal(rp.verifyAndRecordReport(dir, { reportPath: r1Path }).status, "stale");
-
-    // 正确 FAIL -> accepted, next_action = fix
-    rp.writeReportAtomic(r1Path, {
-      bindingId: 101, workItem: "demo-1", round: 1, attempt: 1,
-      commit: "aaaaaaa", reviewer: "t2", verdict: "FAIL", summary: "需修复", issues: "问题1",
-    });
-    const v1 = rp.verifyAndRecordReport(dir, { reportPath: r1Path, fromReviewerId: "t2" });
-    assert.equal(v1.status, "accepted");
-    if (v1.status === "accepted") {
-      assert.equal(v1.verdict, "fail");
-      assert.equal(v1.next_action, "fix");
+test("record-acceptance 校验工单、批次、轮次、提交和真实 HEAD，报告入档可查", () => {
+  withTempDir("herdr-accept-", root => {
+    const dir = path.join(root, "artifacts");
+    const { wt } = setupTempGitPair(root);
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
+    initState(dir, { worktreePath: wt });
+    const args = writeAcceptance(dir, sha);
+    const original = fs.readFileSync(args.reportPath, "utf8");
+    const invalid = [
+      ["Binding: 101", "Binding: 102", /Binding/],
+      ["WorkItem: demo-1", "WorkItem: other", /WorkItem/],
+      ["Round: 1", "Round: 3", /Round/],
+      ["Round: 1", "Batch: test\nRound: 1", /Batch/],
+      [sha, "a".repeat(40), /Commit/],
+      ["Reviewer: t1", "Reviewer:", /Reviewer/],
+    ] as const;
+    for (const [from, to, expected] of invalid) {
+      fs.writeFileSync(args.reportPath, original.replace(from, to));
+      assert.throws(() => rp.recordAcceptance(dir, args), expected);
     }
+    const wrong = writeAcceptance(dir, "a".repeat(40));
+    assert.throws(() => rp.recordAcceptance(dir, wrong), /HEAD/);
+    assert.equal(rp.readLoopState(dir)?.history.length, 0);
 
-    // 重复提交 -> duplicate，且禁止重开已处理请求
-    assert.equal(rp.verifyAndRecordReport(dir, { reportPath: r1Path }).status, "duplicate");
-    assert.throws(() => rp.recordReviewRequest(dir, { round: 1, attempt: 1, sha: "aaaaaaa111" }));
-
-    // 记录修复与提交，然后第 2 轮测试 error + replaceAttempt
-    rp.recordFixStart(dir, { round: 1, fromSha: "aaaaaaa111", reportPath: r1Path });
-    const afterFix = rp.recordCommitAfterFix(dir, "ccccccc333");
-    assert.equal(afterFix.phase, "fixing");
-    assert.equal(afterFix.fix_state?.new_sha, "ccccccc333");
-
-    rp.recordReviewRequest(dir, { round: 2, attempt: 1, sha: "ccccccc333", reviewerId: "t2" });
-
-    // 不匹配的 error 返回 ignored
-    const ignored = rp.recordReviewError(dir, { round: 2, attempt: 9, reason: "timeout" });
-    assert.equal(ignored.ignored, true);
-
-    // 合法 error（第 1 次 <= maxErrors=1）允许重试
-    const err1 = rp.recordReviewError(dir, { round: 2, attempt: 1, reviewerId: "t2", sha: "ccccccc", reason: "timeout" });
-    assert.equal(err1.retry_allowed, true);
-    assert.equal(err1.next_attempt, 2);
-
-    // 再次 replaceReviewAttempt 超出 maxErrors=1 -> needs_human
-    const rep = rp.replaceReviewAttempt(dir, { reason: "reviewer_dead", newReviewerId: "t3" });
-    assert.equal(rep.retry_allowed, false);
-    assert.equal(rp.readLoopState(dir)?.phase, "needs_human");
+    const fail = writeAcceptance(dir, sha, 1, "FAIL");
+    assert.equal(rp.recordAcceptance(dir, fail).last_passed_sha, "");
+    assert.equal(rp.recordAcceptance(dir, fail).history.length, 1);
+    const pass = writeAcceptance(dir, sha, 2);
+    const st = rp.recordAcceptance(dir, pass);
+    assert.equal(st.round, 2);
+    assert.equal(st.history.at(-1)?.reviewer, "t1");
+    assert.equal(st.last_passed_sha, sha);
+    assert.equal(st.last_passed_report_path, pass.reportPath);
+    assert.throws(() => rp.recordAcceptance(dir, fail), /过期/);
+    const artifacts = rp.listBindingArtifacts(dir);
+    assert.deepEqual(artifacts.reports.map(r => r.name), ["accept-r1.md", "accept-r2.md"]);
+    assert.equal(artifacts.reports[1].parsed.ok, true);
+    assert.equal(rp.inspectRecovery(dir).action, "prepare_delivery");
   });
 });
 
-test("MR 返修批次闭环：prepare/abort/activate/replaceAttempt/verify/finish/fail", () => {
-  withTempDir("herdr-batch-", (dir) => {
-    const st = initState(dir, { maxRounds: 2, maxErrors: 2 });
-    st.phase = "delivered";
-    st.last_passed_sha = "1111111aaa";
-    st.last_passed_report_path = path.join(dir, "report-r1-a1.md");
-    rp.writeLoopState(dir, st);
+test("block 拒绝脏工作区与错误 SHA，空闲回收后仍可续接或人工绑定 MR", () => {
+  withTempDir("herdr-block-", root => {
+    const dir = path.join(root, "artifacts");
+    const { wt } = setupTempGitPair(root);
+    initState(dir, { worktreePath: wt });
+    assert.deepEqual(rp.inspectRecovery(path.join(root, "empty")), { action: "develop" });
+    const inspection = rp.inspectRecovery(dir, wt, [
+      { address: "t1", state: "live", labels: { plane_binding: "102", orch: "other" } },
+      { address: "t2", state: "live", status: "working",
+        labels: { plane_binding: "101", orch: "w-demo-1-1", orch_access: "write" } },
+    ]);
+    assert.equal(inspection.action, "check_workers");
+    assert.ok("workers" in inspection);
+    assert.deepEqual(inspection.workers, [
+      { address: "t2", job: "w-demo-1-1", access: "write", rev: 1, rev_source: "initial", state: "live", status: "working" },
+    ]);
 
-    // prepare 后 abort 回滚
-    rp.prepareMrFixBatch(dir, {
-      batchId: "b-abort",
-      noteIds: [1],
-      mode: "reuse",
-      workerTerminalId: "t1",
-      reviewTemplate: "review-worker",
-      maxRounds: 2,
-      maxErrors: 2,
-      reviewTimeoutSec: 300,
-    });
-    rp.abortPreparedMrFixBatch(dir, "b-abort", { prevMrFix: null, prevIdleWindow: null });
-    assert.equal(rp.readBatchFile(dir, "b-abort")?.status, "aborted");
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
+    const args = { ...writeAcceptance(dir, sha, 1, "FAIL"), reason: "device_busy" };
+    rp.recordAcceptance(dir, args);
+    assert.equal(rp.inspectRecovery(dir).action, "continue_fix");
+    assert.throws(() => rp.blockDelivery(dir, { ...args, sha: "a".repeat(40) }), /HEAD/);
+    fs.writeFileSync(path.join(wt, "README.md"), "dirty");
+    assert.throws(() => rp.blockDelivery(dir, args), /不干净/);
+    gitSync(["restore", "README.md"], wt);
+    const blocked = rp.blockDelivery(dir, args);
+    assert.equal(blocked.phase, "blocked");
+    assert.equal(blocked.reason, args.reason);
+    assert.equal(blocked.sha, sha);
+    assert.equal(blocked.report, args.reportPath);
+    assert.equal(rp.inspectRecovery(dir).action, "blocked");
+    assert.equal(rp.openIdleWindow(dir, { timeoutSec: 30, workerTerminalId: "t1" }).phase, "blocked");
+    assert.equal(rp.markIdleRecycled(dir, { reason: "idle" })?.phase, "blocked");
+    const resumed = rp.resumeBlocked(dir, "t4");
+    assert.equal(resumed.phase, "developing");
+    assert.equal(resumed.worker_terminal_id, "t4");
+    assert.equal(resumed.idle_window, null);
+    assert.equal(resumed.reason, undefined);
+    assert.equal(resumed.history.length, 1);
+    assert.throws(() => rp.resumeBlocked(dir, "t4"), /没有受阻/);
+    rp.blockDelivery(dir, args);
+    const manual = rp.openIdleWindow(dir, { timeoutSec: 60, workerTerminalId: "t4", delivered: true });
+    assert.equal(manual.phase, "delivered");
+    assert.equal(manual.reason, undefined);
+  });
+});
+
+test("批次独立登记，拒绝错批次，失败后保留可信基线并重开原批次", () => {
+  withTempDir("herdr-batch-", root => {
+    const dir = path.join(root, "artifacts");
+    const { wt } = setupTempGitPair(root);
+    gitSync(["commit", "--allow-empty", "-m", "首次交付"], wt);
+    const first = gitSync(["rev-parse", "HEAD"], wt);
+    initState(dir, { worktreePath: wt });
+    const acceptance = writeAcceptance(dir, first);
+    rp.recordAcceptance(dir, acceptance);
+    assert.throws(() => rp.recordDeliveredMr(dir, { mrIid: 55, mrUrl: "https://gl/mr/55" }), /prepare-delivery/);
+    assert.ok(rp.prepareDelivery(dir, acceptance).ok);
+    rp.recordDeliveredMr(dir, { mrIid: 55, mrUrl: "https://gl/mr/55" });
+    const params = { batchId: "ok", noteIds: [7], mode: "reuse" as const, workerTerminalId: "t1" };
+    rp.prepareMrFixBatch(dir, { ...params, batchId: "abort" });
+    rp.abortPreparedMrFixBatch(dir, "abort");
+    assert.equal(rp.readBatchFile(dir, "abort")?.status, "aborted");
     assert.equal(rp.readLoopState(dir)?.mr_fix, null);
+    rp.startMrFixBatch(dir, params);
+    assert.equal(rp.finishMrFixBatch(dir, { commitSha: first }).ok, false);
+    assert.equal(rp.finishMrFixBatch(dir, { commitSha: first, reusedPass: true }).ok, true);
 
-    // 正常批次：startMrFixBatch + 替换 reviewer + PASS 收尾
-    rp.startMrFixBatch(dir, {
-      batchId: "b1",
-      noteIds: [10, 11],
-      mode: "reuse",
-      workerTerminalId: "t1",
-    });
-    rp.recordReviewRequest(dir, { batchId: "b1", round: 1, attempt: 1, sha: "2222222bbb", reviewerId: "t2" });
-
-    const rep = rp.replaceReviewAttempt(dir, {
-      batchId: "b1",
-      reason: "busy",
-      newReviewerId: "t3",
-      expectedRound: 1,
-      expectedAttempt: 1,
-      expectedSha: "2222222",
-    });
-    assert.equal(rep.retry_allowed, true);
-
-    // 被替换的旧尝试提交报告返回 stale
-    const oldRepPath = rp.defaultReportPath(dir, 1, 1, "b1");
-    rp.writeReportAtomic(oldRepPath, {
-      bindingId: 101, batchId: "b1", workItem: "demo-1", round: 1, attempt: 1,
-      commit: "2222222bbb", reviewer: "t2", verdict: "PASS", summary: "late", issues: "",
-    });
-    assert.equal(rp.verifyAndRecordReport(dir, { batchId: "b1", reportPath: oldRepPath }).status, "stale");
-
-    // 缺少 Batch 字段返回 invalid
-    const newRepPath = rp.defaultReportPath(dir, 1, 2, "b1");
-    rp.writeReportAtomic(newRepPath, {
-      bindingId: 101, workItem: "demo-1", round: 1, attempt: 2,
-      commit: "2222222bbb", reviewer: "t3", verdict: "PASS", summary: "missing batch", issues: "",
-    });
-    assert.equal(rp.verifyAndRecordReport(dir, { batchId: "b1", reportPath: newRepPath }).status, "invalid");
-
-    // 正确报告通过
-    rp.writeReportAtomic(newRepPath, {
-      bindingId: 101, batchId: "b1", workItem: "demo-1", round: 1, attempt: 2,
-      commit: "2222222bbb", reviewer: "t3", verdict: "PASS", summary: "修复完成", issues: "",
-    });
-    const v = rp.verifyAndRecordReport(dir, { batchId: "b1", reportPath: newRepPath, fromReviewerId: "t3" });
-    assert.equal(v.status, "accepted");
-    if (v.status === "accepted") {
-      assert.equal(v.next_action, "push_and_finish_mr_fix");
-    }
-
-    // 传错 SHA 拒绝 finish
-    assert.equal(rp.finishMrFixBatch(dir, { batchId: "b1", commitSha: "9999999" }).ok, false);
-    // 正确 finish 并更新 last_passed_sha 与 batch_history
-    const fin = rp.finishMrFixBatch(dir, { batchId: "b1", commitSha: "2222222bbb", summary: "done" });
-    assert.equal(fin.ok, true);
-    assert.equal(rp.readLoopState(dir)?.last_passed_sha, "2222222bbb");
-    assert.equal(rp.readLoopState(dir)?.batch_history?.length, 1);
-    // 终态禁止重复收尾
-    assert.equal(rp.finishMrFixBatch(dir, { batchId: "b1", commitSha: "2222222bbb" }).ok, false);
-
-    // 新批次：支持 reusedPass 沿用基线，以及 failMrFixBatch 幂等
-    rp.startMrFixBatch(dir, { batchId: "b2", noteIds: [12], mode: "reuse", workerTerminalId: "t1" });
-    const reuseFin = rp.finishMrFixBatch(dir, { batchId: "b2", commitSha: "2222222bbb", reusedPass: true });
-    assert.equal(reuseFin.ok, true);
-
-    rp.startMrFixBatch(dir, { batchId: "b3", noteIds: [13], mode: "reuse", workerTerminalId: "t1" });
-    rp.recordReviewRequest(dir, { batchId: "b3", round: 1, attempt: 1, sha: "3333333ccc", reviewerId: "t3" });
-    const failed = rp.failMrFixBatch(dir, { batchId: "b3", reason: "exhausted", preservePending: true });
-    assert.equal(failed.ok, true);
-    assert.equal(rp.readLoopState(dir)?.mr_fix?.pending_request?.round, 1);
-    assert.equal(rp.failMrFixBatch(dir, { batchId: "b3", reason: "again" }).ok, true);
+    gitSync(["commit", "--allow-empty", "-m", "返修"], wt);
+    const sha = gitSync(["rev-parse", "HEAD"], wt);
+    const batchId = "fix";
+    rp.startMrFixBatch(dir, { ...params, batchId });
+    const wrong = writeAcceptance(dir, sha, 1, "FAIL", "other");
+    assert.throws(() => rp.recordAcceptance(dir, wrong), /活动批次/);
+    const args = writeAcceptance(dir, sha, 1, "FAIL", batchId);
+    assert.throws(() => rp.recordAcceptance(dir, { ...args, batchId: undefined }), /--batch/);
+    const failure = rp.recordAcceptance(dir, args);
+    assert.equal(failure.history.length, 1);
+    assert.equal(failure.mr_fix?.history[0].verdict, "fail");
+    assert.equal(failure.last_passed_sha, first);
+    assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: sha }).ok, false);
+    assert.equal(rp.failMrFixBatch(dir, { batchId, reason: "设备不可用" }).ok, true);
+    assert.equal(rp.inspectRecovery(dir).action, "blocked");
+    const resumed = rp.resumeBlocked(dir, "t3");
+    assert.equal(resumed.mr_fix?.status, "in_progress");
+    assert.equal(resumed.mr_fix?.baseline_sha, first);
+    assert.equal(resumed.mr_fix?.round, 1);
+    assert.equal(rp.readBatchFile(dir, batchId)?.worker_terminal_id, "t3");
+    const pass = writeAcceptance(dir, sha, 2, "PASS", batchId);
+    assert.equal(rp.recordAcceptance(dir, pass).last_passed_sha, sha);
+    assert.equal(rp.inspectRecovery(dir).action, "push_and_finish_mr_fix");
+    assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: sha }).ok, true);
+    assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: sha }).ok, false);
+    assert.equal(rp.readBatchFile(dir, batchId)?.status, "completed");
+    assert.equal(rp.inspectRecovery(dir).action, "done");
   });
 });
 
@@ -446,15 +383,20 @@ test("validateWorktreeCommit、prepareDelivery、recordDeliveredMr 与 evaluateB
     assert.deepEqual(okRes, { ok: true, sha: sha1 });
     assert.equal(rp.validateWorktreeCommit(wt, "main", "0000000").ok, false);
 
-    // prepareDelivery + recordDeliveredMr
-    const prep = rp.prepareDelivery(dir, {
-      sha: sha1,
-      verdict: "pass",
-      needsHuman: false,
-      round: 1,
-      reportPath: path.join(dir, "report-r1-a1.md"),
-    });
-    assert.equal(prep.ok, true);
+    // 首次发布必须匹配已登记的同一轮次、SHA、报告和实际 worktree。
+    const fail = writeAcceptance(dir, sha1, 1, "FAIL");
+    assert.equal(rp.prepareDelivery(dir, fail).ok, false);
+    rp.recordAcceptance(dir, fail);
+    assert.equal(rp.prepareDelivery(dir, fail).ok, false);
+    const pass = writeAcceptance(dir, sha1, 2);
+    rp.recordAcceptance(dir, pass);
+    assert.equal(rp.prepareDelivery(dir, { ...pass, round: 1 }).ok, false);
+    assert.equal(rp.prepareDelivery(dir, { ...pass, reportPath: fail.reportPath }).ok, false);
+    assert.equal(rp.prepareDelivery(dir, { ...pass, sha: "0".repeat(40) }).ok, false);
+    assert.equal(rp.prepareDelivery(dir, { ...pass, trunk: "other" }).ok, false);
+    assert.equal(rp.prepareDelivery(dir, { ...pass, worktreePath: root }).ok, false);
+    assert.equal(rp.prepareDelivery(dir, pass).ok, true);
+    assert.equal(rp.inspectRecovery(dir).action, "publish_or_verify_mr");
     assert.equal(rp.readLoopState(dir)?.phase, "ready_to_publish");
     rp.recordDeliveredMr(dir, { mrIid: 55, mrUrl: "https://gl/mr/55" });
     assert.equal(rp.readLoopState(dir)?.phase, "delivered");
@@ -496,10 +438,6 @@ test("validateWorktreeCommit、prepareDelivery、recordDeliveredMr 与 evaluateB
       noteIds: [2],
       mode: "reuse",
       baselineSha: "",
-      reviewTemplate: "review-worker",
-      maxRounds: 2,
-      maxErrors: 2,
-      reviewTimeoutSec: 300,
     });
     const sFull = rp.evaluateBatchReviewScope(dir, { batchId: "b-full", worktreePath: wt });
     assert.equal(sFull.mode, "full_mr");
@@ -514,9 +452,9 @@ test("MR 已合入目标分支后，返修按新 SHA 验收和推送，首次交
     const branch = "feat/demo-1";
     gitSync(["commit", "--allow-empty", "-m", "工单初次提交"], wt);
     const initial = gitSync(["rev-parse", "HEAD"], wt);
-    assert.ok(rp.prepareDelivery(dir, {
-      sha: initial, verdict: "pass", needsHuman: false, round: 1, reportPath: "/first.md",
-    }).ok);
+    const acceptance = writeAcceptance(dir, initial);
+    rp.recordAcceptance(dir, acceptance);
+    assert.ok(rp.prepareDelivery(dir, acceptance).ok);
     gitSync(["push", "origin", branch], wt);
     rp.recordDeliveredMr(dir, { mrIid: 55, mrUrl: "https://gl/mr/55" });
 
@@ -543,137 +481,11 @@ test("MR 已合入目标分支后，返修按新 SHA 验收和推送，首次交
     gitSync(["add", "fix.txt"], wt);
     gitSync(["commit", "--amend", "--no-edit"], wt);
     const sha = gitSync(["rev-parse", "HEAD"], wt);
-    rp.recordReviewRequest(dir, { batchId, round: 1, attempt: 1, sha, reviewerId: "t2" });
-    rp.writeReportAtomic(rp.defaultReportPath(dir, 1, 1, batchId), {
-      bindingId: 101, batchId, workItem: "demo-1", round: 1, attempt: 1,
-      commit: sha, reviewer: "t2", verdict: "PASS", summary: "返修通过", issues: "",
-    });
-    assert.equal(rp.verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" }).status, "accepted");
+    rp.recordAcceptance(dir, writeAcceptance(dir, sha, 1, "PASS", batchId));
     assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: merged }).ok, false);
     gitSync(["push", "origin", branch], wt);
     assert.equal(rp.finishMrFixBatch(dir, { batchId, commitSha: sha }).ok, true);
     assert.equal(gitSync(["rev-parse", branch], origin), sha);
     assert.equal(rp.readLoopState(dir)?.last_passed_sha, sha);
-  });
-});
-
-test("inspectRecovery：覆盖无状态、已交付、待发布、报告已落盘、修复续跑与批次恢复", () => {
-  withTempDir("herdr-rec-", (root) => {
-    const dir = path.join(root, "artifacts");
-    const { wt } = setupTempGitPair(root);
-    assert.equal(rp.inspectRecovery(dir).action, "develop");
-
-    initState(dir, { worktreePath: wt, trunk: "main" });
-    assert.equal(rp.inspectRecovery(dir).action, "develop");
-
-    // pending_request 无报告 -> check_or_retry_review；报告落盘 -> process_report
-    rp.recordReviewRequest(dir, { round: 1, attempt: 1, sha: "aaaa111", reviewerId: "t2" });
-    assert.equal(rp.inspectRecovery(dir).action, "check_or_retry_review");
-    rp.writeReportAtomic(rp.defaultReportPath(dir, 1, 1), {
-      bindingId: 101, workItem: "demo-1", round: 1, attempt: 1,
-      commit: "aaaa111", reviewer: "t2", verdict: "FAIL", summary: "s", issues: "i",
-    });
-    assert.equal(rp.inspectRecovery(dir).action, "process_report");
-
-    // fixing 状态：先核销请求，构造脏与干净新提交
-    rp.verifyAndRecordReport(dir, {});
-    const oldSha = gitSync(["rev-parse", "HEAD"], wt);
-    rp.recordFixStart(dir, { round: 1, fromSha: oldSha, reportPath: rp.defaultReportPath(dir, 1, 1) });
-    assert.equal(rp.inspectRecovery(dir, wt).action, "continue_fix");
-
-    fs.writeFileSync(path.join(wt, "a.txt"), "1\n", "utf8");
-    gitSync(["add", "a.txt"], wt);
-    gitSync(["commit", "-m", "fix1"], wt);
-    const rev = rp.inspectRecovery(dir, wt);
-    assert.equal(rev.action, "dispatch_reverify");
-    if (rev.action === "dispatch_reverify") {
-      assert.equal(rev.next_round, 2);
-    }
-
-    // ready_to_publish 与 delivered
-    const curSha = gitSync(["rev-parse", "HEAD"], wt);
-    rp.prepareDelivery(dir, { sha: curSha, verdict: "pass", needsHuman: false, round: 2, reportPath: "/r.md" });
-    assert.equal(rp.inspectRecovery(dir).action, "publish_or_verify_mr");
-    rp.recordDeliveredMr(dir, { mrIid: 1, mrUrl: "https://gl/mr/1" });
-    assert.equal(rp.inspectRecovery(dir).action, "done");
-  });
-});
-
-test("runDeadlineTimerWorker 与 cleanupReviewerSubtree：注入模拟 hcBin 零真实副作用", async () => {
-  await withTempDir("herdr-hc-rp-", async (root) => {
-    const dir = path.join(root, "artifacts");
-    const logOut = path.join(root, "hc-calls.log");
-    const mockHc = writeExecutableScript(
-      root,
-      "mock-hc",
-      `#!/bin/sh
-echo "$@" >> "${logOut}"
-case "$1" in
-  send) exit 0 ;;
-  read) echo "mock log for $2"; exit 0 ;;
-  kill) exit 0 ;;
-  rm)
-    if [ "$2" = "t_fail" ]; then exit 1; fi
-    exit 0
-    ;;
-esac
-exit 0
-`,
-    );
-
-    initState(dir);
-    rp.recordReviewRequest(dir, { round: 1, attempt: 1, sha: "1234567", workerId: "t1", reviewerId: "t2" });
-
-    // 到期且匹配 -> 发送 [REVIEW_TIMEOUT]
-    const fired = await rp.runDeadlineTimerWorker({
-      dir, workerId: "t1", reviewerId: "t2", sha: "1234567", round: 1, attempt: 1, timeoutSec: 0, hcBin: mockHc,
-    });
-    assert.deepEqual(fired, { fired: true, reason: "notified" });
-    assert.match(fs.readFileSync(logOut, "utf8"), /\[REVIEW_TIMEOUT\]/);
-
-    // SHA 不匹配 -> stale_sha
-    const stale = await rp.runDeadlineTimerWorker({
-      dir, workerId: "t1", reviewerId: "t2", sha: "9999999", round: 1, attempt: 1, timeoutSec: 0, hcBin: mockHc,
-    });
-    assert.deepEqual(stale, { fired: false, reason: "stale_sha" });
-
-    // cleanupReviewerSubtree：拒绝清理主会话自身、拒绝清理他树节点
-    const terminals = [
-      { address: "t1", name: "plane-demo-1", parent: null, state: "live", status: "idle" },
-      { address: "t2", name: "acc-demo-1", parent: "t1", state: "live", status: "done" },
-      { address: "t2c", name: "helper", parent: "t2", state: "finished", status: null },
-      { address: "t9", name: "other-root", parent: null, state: "live", status: "idle" },
-    ];
-    const selfDeny = rp.cleanupReviewerSubtree({ dir, reviewerId: "t1", workerId: "t1", hcBin: mockHc, terminals });
-    assert.equal(selfDeny.ok, false);
-    const foreignDeny = rp.cleanupReviewerSubtree({ dir, reviewerId: "t9", workerId: "t1", hcBin: mockHc, terminals });
-    assert.equal(foreignDeny.ok, false);
-
-    // 正常清理 t2 子树：后序移除 t2c -> t2，归档日志并清空 state.reviewer_terminal_id
-    const okClean = rp.cleanupReviewerSubtree({ dir, reviewerId: "t2", workerId: "t1", hcBin: mockHc, terminals });
-    assert.equal(okClean.ok, true);
-    if (okClean.ok) {
-      assert.deepEqual(okClean.removed, ["t2c", "t2"]);
-      assert.deepEqual(okClean.archived, ["t2c", "t2"]);
-    }
-    assert.equal(rp.readLoopState(dir)?.reviewer_terminal_id, "");
-
-    // 子节点 rm 失败时保留祖先并返回 retryable=true
-    const failClean = rp.cleanupReviewerSubtree({
-      dir,
-      reviewerId: "t2",
-      workerId: "t1",
-      hcBin: mockHc,
-      terminals: [
-        { address: "t1", name: "plane-demo-1", parent: null, state: "live" },
-        { address: "t2", name: "acc-demo-1", parent: "t1", state: "finished" },
-        { address: "t_fail", name: "child-fail", parent: "t2", state: "finished" },
-      ],
-    });
-    assert.equal(failClean.ok, false);
-    if (!failClean.ok) {
-      assert.equal(failClean.retryable, true);
-      assert.deepEqual(failClean.skipped_ancestors, ["t2"]);
-    }
   });
 });

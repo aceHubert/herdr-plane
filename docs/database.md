@@ -6,7 +6,7 @@
 
 ```text
 work_bindings.id
-├── review_notes.binding_id   一条绑定可收到多条人工 MR 评论
+├── review_notes.binding_id   一条绑定可收到多条 MR 返修意见
 └── notifications.binding_id  一条绑定可产生多条状态通知
 ```
 
@@ -16,7 +16,15 @@ work_bindings.id
 
 ## `work_bindings` 工单交付绑定
 
-一条记录把 Plane 工单、仓库、worktree、主会话及 GitLab MR 串起来。入队时，应用按 `work_item_id`、`repo_name` 和活跃状态检查重复绑定。GitLab 事件可通过 MR 描述里的 `Plane-Binding: <id>` 绑定，合并及关闭事件优先通过 `gitlab_project_id` 和 `mr_iid` 查找。[入队逻辑](../src/enqueue.ts) · [GitLab 事件](../src/gitlab.ts)
+Plane Webhook 和巡检只为 `backlog`、`unstarted`、`triage` 分组的工单创建新绑定。无法确定分组时跳过，巡检还会跳过已有任何绑定记录的工单。
+
+新绑定在一次事务中完成防重、随机命名和插入。使用 `crypto.randomBytes(3)` 分别生成两个六位小写十六进制后缀，避开已登记的分支和主控后缀。分支与工作树共用第一个，主控使用第二个。旧记录无需迁移，`retry`、`resume` 和空闲回收后重启均沿用库中原值。
+
+- `branch` 为 `feat/<ident>-<hash>`。
+- `worktree_path` 为 `WORKTREES_ROOT/<repo_name>/<ident>-<hash>`。
+- `hc_session` 为 `plane-main-<hash>`。独立审核每次启动时随机生成 `mr-verify-<hash>`，终端地址记入 `state.json` 的 `auto_review.reviewer_terminal_id`。
+
+一条记录把 Plane 工单、仓库、worktree、主控及 GitLab MR 串起来。入队时，应用按 `work_item_id`、`repo_name` 和活跃状态检查重复绑定。GitLab 事件可通过 MR 描述里的 `Plane-Binding: <id>` 绑定，合并及关闭事件优先通过 `gitlab_project_id` 和 `mr_iid` 查找。[入队逻辑](../src/enqueue.ts) · [GitLab 事件](../src/gitlab.ts)
 
 | 字段 | 类型 | 约束 | 默认值 | 用途 |
 | --- | --- | --- | --- | --- |
@@ -29,10 +37,10 @@ work_bindings.id
 | `repo_dir` | `TEXT` | `NOT NULL` | — | 本地仓库目录 |
 | `worktree_path` | `TEXT` | `NOT NULL` | — | 工单的 worktree 路径 |
 | `branch` | `TEXT` | `NOT NULL` | — | 工单的工作分支 |
-| `hc_session` | `TEXT` | `NOT NULL` | — | 主 Herdr 会话名称 |
-| `template` | `TEXT` | `NOT NULL` | — | 开发 Agent 的模板名称 |
-| `is_app` | `INTEGER` | 可空 | — | `NULL` 待识别，`0` 普通任务，`1` App 任务 |
-| `platform_hint` | `TEXT` | `NOT NULL` | `'General'` | 平台提示 |
+| `hc_session` | `TEXT` | `NOT NULL` | — | 绑定的主控终端名，供派发鉴权和续接 |
+| `template` | `TEXT` | `NOT NULL` | — | 主控模板名，默认 `plane-orchestrator` |
+| `is_app` | `INTEGER` | 可空 | — | 历史列，保留但不再读写 |
+| `platform_hint` | `TEXT` | `NOT NULL` | `'General'` | 仓库检测到的端，供主控和面板参考，不参与调度 |
 | `prompt_title` | `TEXT` | `NOT NULL` | `''` | 传给 Agent 的工单标题 |
 | `gitlab_project_id` | `INTEGER` | 可空 | — | GitLab 项目 ID |
 | `mr_iid` | `INTEGER` | 可空 | — | GitLab 项目内的 MR 编号 |
@@ -43,25 +51,29 @@ work_bindings.id
 | `review_round` | `INTEGER` | `NOT NULL` | `0` | 上一流程已完成的验收轮次 |
 | `review_error_count` | `INTEGER` | `NOT NULL` | `0` | 上一流程的验收执行异常计数 |
 | `verdict_path` | `TEXT` | `NOT NULL` | `''` | 上一流程记录的验收报告路径 |
-| `fail_reason` | `TEXT` | `NOT NULL` | `''` | 最近一次失败或超时的原因 |
-| `needs_human` | `INTEGER` | `NOT NULL` | `0` | `1` 表示需要人工评审，会阻止自动关闭 Plane 工单 |
+| `fail_reason` | `TEXT` | `NOT NULL` | `''` | 最近一次受阻、失败或超时的原因 |
+| `needs_human` | `INTEGER` | `NOT NULL` | `0` | `1` 表示需要人工介入，阻止自动审核合并和自动关闭 Plane 工单 |
 | `mr_url` | `TEXT` | `NOT NULL` | `''` | MR 链接 |
 | `pushed_at` | `REAL` | 可空 | — | 分支推送时间 |
 | `working_started_at` | `REAL` | 可空 | — | 当前处理阶段的起点，用于计算执行时限 |
 | `stalled_seconds` | `REAL` | `NOT NULL` | `0` | 本阶段内已结束的停摆总时长（秒），计算执行时限时扣除，进入 `working` 时清零。停摆指任务未结束而整棵会话树没有 Agent 处于 `working`（如 429 或额度用尽时的 `blocked`） |
 | `stall_since` | `REAL` | 可空 | — | 进行中的停摆起点，`NULL` 表示未停摆；停摆期间执行时限暂停，满 `STALL_RELEASE_SEC` 不占并发槽，超过 `STALL_MAX_SECONDS` 按 `stall_timeout` 收口 |
 
-活跃状态为 `queued`、`working`、`publishing` 和 `mr_open`。MR 合并后绑定转为 `merged`，直接关闭后转为 `closed`。处理失败或超时分别记录为 `failed` 和 `timeout`。Plane 工单的 `completed` 由合并后的关单逻辑更新，SQLite 的 `status` 记录的是交付绑定的状态。[状态常量](../src/db.ts) · [调度流程](../src/orchestrator.ts) · [合并与关单](../src/gitlab.ts)
+活跃状态为 `queued`、`working`、`publishing`、`mr_open` 和 `blocked`。首次开发和返修共用 `MAX_CONCURRENT` 个工单槽。每次派发前重新解析仓库，不依赖历史平台标志。[状态常量](../src/db.ts) · [调度流程](../src/orchestrator.ts)
 
-## `review_notes` 人工 MR 评论
+- 首次交付的 `state.json` 出现 `phase=blocked`，或原 MR 批次通过 `fail-mr-fix` 记录 `mr_fix.status=needs_human`，调度器将绑定置为 `blocked`，写入 `needs_human=1` 和 `fail_reason`。此状态防止重复入队，保留本地提交和 worktree，不占并发槽，不计执行时限。
+- `herdr-ctl resume <id>` 使绑定恢复为 `working` 并重置执行计时。若 `mr_iid` 非空，受阻期间也接收 MR 评论、合并与关闭事件，新修改意见可开启返修批次。自动合并与 `@plane resume` 仅处理 `mr_open`。
+- MR 合并后转为 `merged`，直接关闭后转为 `closed`。处理失败或超时分别记录为 `failed` 和 `timeout`。Plane 工单的 `completed` 由[合并后的关单逻辑](../src/gitlab.ts)更新，SQLite 的 `status` 只记录交付绑定状态。
 
-保存已绑定 MR 上触发返修的人工评论，`handled` 用于追踪处理情况。[评论入库](../src/gitlab.ts) · [返修调度](../src/orchestrator.ts)
+## `review_notes` MR 返修意见
+
+保存已绑定 MR 上触发返修的人工评论与独立审核打回意见，`handled` 用于追踪处理情况。[评论入库](../src/gitlab.ts) · [返修调度](../src/orchestrator.ts)
 
 | 字段 | 类型 | 约束 | 默认值 | 用途 |
 | --- | --- | --- | --- | --- |
 | `id` | `INTEGER` | 自增主键 | — | 评论记录 ID |
 | `binding_id` | `INTEGER` | `NOT NULL` | — | 所属绑定的 `work_bindings.id` |
-| `author` | `TEXT` | `NOT NULL` | — | 评论作者 |
+| `author` | `TEXT` | `NOT NULL` | — | 评论作者，独立审核打回意见仍记为 `merge-reviewer` |
 | `file_loc` | `TEXT` | `NOT NULL` | `''` | 评论关联的文件与行号 |
 | `note` | `TEXT` | `NOT NULL` | — | 评论正文 |
 | `note_url` | `TEXT` | `NOT NULL` | `''` | 评论链接 |
@@ -77,7 +89,7 @@ work_bindings.id
 | --- | --- | --- | --- | --- |
 | `id` | `INTEGER` | 自增主键 | — | 记录 ID |
 | `binding_id` | `INTEGER` | `NOT NULL` | — | 所属绑定的 `work_bindings.id` |
-| `event` | `TEXT` | `NOT NULL` | — | `delivered`、`fix_done`、`fix_needs_human`、`failed`、`merged`、`closed` |
+| `event` | `TEXT` | `NOT NULL` | — | `delivered`、`delivery_blocked`（交付受阻）、`fix_done`、`fix_needs_human`、`failed`、`blocked`（终端停摆）、`merged`、`closed`、`auto_merge_needs_human` |
 | `dedup_key` | `TEXT` | `NOT NULL`，与 `channel` 联合唯一 | — | `<event>:<binding_id>:<事件内标识>` |
 | `channel` | `TEXT` | `NOT NULL` | — | 发送渠道：`feishu`、`dingtalk`、`wecom`、`telegram`、`email`、`pushplus`、`serverPush` |
 | `status` | `TEXT` | `NOT NULL` | — | `sending`、`accepted`、`failed`、`unknown`、`partial`（邮件部分收件人被拒） |
@@ -87,8 +99,10 @@ work_bindings.id
 
 建表使用 `CREATE TABLE IF NOT EXISTS`，不改变 `user_version`。
 
-## 版本和第二阶段计划
+## 版本与库外记录
 
-- 当前初始化后的 `PRAGMA user_version` 为 `2`。从低版本迁移时，v1 补齐 `work_bindings` 的新增字段并将旧状态 `running` 改为 `working`，v2 为 `review_notes` 补齐 `gitlab_note_id` 列及部分唯一索引 `idx_review_notes_gitlab_note_id`。[初始化与迁移](../src/db.ts)
-- 按 `orchestrator-driven-review-loop.md` 的第二阶段计划，新库不再创建 `review_rounds` 及其索引。旧本地库即使已有该表也可继续使用。Agent 保存逐轮报告及执行记录，应用不再读写 `review_rounds` 和 `work_bindings` 的 `review_round`、`review_error_count`、`verdict_path`，也无需执行删表或删列迁移。
-- 主会话、MR、交付状态和人工评审标记继续保存在 `work_bindings`，人工 MR 评论继续使用 `review_notes`。Web 从 Herdr 获取终端 `address` 和 `parent` 生成实时会话树。
+- 当前初始化后的 `PRAGMA user_version` 为 `3`。v1 补齐 `work_bindings` 的新增字段并将旧状态 `running` 改为 `working`，v2 为 `review_notes` 补齐 `gitlab_note_id` 及部分唯一索引，v3 增加 `stalled_seconds`、`stall_since`。主控与 Worker 架构沿用现有结构。[初始化与迁移](../src/db.ts)
+- 新库不创建 `review_rounds`。旧库可保留该表，应用不再读写它和 `work_bindings` 的 `review_round`、`review_error_count`、`verdict_path`。主控将验收报告 `accept-r<轮次>.md` 或 `accept-<批次>-r<轮次>.md` 写入 `ARTIFACTS_ROOT/<id>/`。同目录的 `state.json` 保存验收、交付、批次、空闲窗口与独立审核状态，`resume.json` 保存续接上下文。
+- Herdr 终端通过 `address` 和 `parent` 组成会话树。新启动的主控、Worker 和独立审核均标注 `plane_binding=<绑定 ID>`。有标签冲突时按标签排除其他绑定的终端。
+- Worker 不单独写入绑定表。`orch` 与实际终端名一致，格式为 `w-<mode>-<hash>`。`orch_access` 保留权限模式，面板省略重复的模式文本。
+- Worker 和独立审核每次启动时独立抽取后缀，避开本绑定的分支、主控和 `hc ls --all --json` 中的实际终端后缀。连续 5 次冲突则报错。终端归属按 `plane_binding` 标签确认，不从后缀推算。

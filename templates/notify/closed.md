@@ -4,4 +4,4 @@
 负责人：{{work.assignee}}
 {{/hasAssignee}}
 MR：[!{{mr.iid}}]({{mr.url}})
-工单 [{{work.ident}}]({{work.url}}) 状态保持不变，worktree 已清理。
+工单 [{{work.ident}}]({{work.url}}) 状态保持不变。

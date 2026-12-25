@@ -43,14 +43,14 @@ esac
       initDb();
       const { REPO, WT, SHA, REMOTE_SHA } = process.env;
       dbRun(
-        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, trunk, hc_session, template, is_app, gitlab_project_id, mr_iid, status, created_at, needs_human, fail_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        "wi", "p1", "demo-1", "demo", REPO, WT, "feat/demo-1", "main", "plane-demo-1", "plane-worker", 0, 7, 12, "mr_open", 100, 1, "auto_review_max_rounds",
+        "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, trunk, hc_session, template, gitlab_project_id, mr_iid, status, created_at, needs_human, fail_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "wi", "p1", "demo-1", "demo", REPO, WT, "feat/demo-1", "main", "plane-demo-1", "plane-orchestrator", 7, 12, "mr_open", 100, 1, "auto_review_max_rounds",
       );
       const row = () => dbGet("SELECT * FROM work_bindings WHERE id = 1");
       const dir = bindingArtifactDir(1);
       const state = ensureLoopStateForBinding(dir, row());
       const stoppedAt = Date.now() / 1000 - 10;
-      state.delivery = { sha: SHA, verdict: "pass", needs_human: false, round: 3, report_path: "report.md", prepared_at: stoppedAt - 3 };
+      state.delivery = { sha: SHA, verdict: "pass", round: 3, report_path: "accept-r3.md", prepared_at: stoppedAt - 3 };
       writeLoopState(dir, state);
       ensureAutoReviewReady(dir, { sha: SHA, now: stoppedAt - 2 });
       recordAutoReviewDispatch(dir, { sha: SHA, round: 2, reviewerTerminalId: "t12", now: stoppedAt - 1 });
@@ -119,20 +119,18 @@ test("mr resume：原 MR 已达轮次上限，同一 SHA 可重新审核且重�
   assert.equal(d.waiting.round, 0);
   assert.deepEqual(d.waiting.reviewed_shas, []);
   assert.equal(d.repeated.ready_at, d.waiting.ready_at);
-  assert.equal(d.state.delivery.report_path, "report.md");
+  assert.equal(d.state.delivery.report_path, "accept-r3.md");
   assert.deepEqual(d.state.auto_review.history, d.history);
   assert.equal(d.state.auto_review.status, "running");
   assert.equal(d.state.auto_review.head_sha, d.sha);
   assert.equal(d.log.match(/run --bg/g)?.length, 1);
-  assert.match(d.log, /mrv-demo-1/);
+  assert.match(d.log, /--name mr-verify-[0-9a-f]{6} --cwd/);
 });
 
 test("@plane resume 快进到人工修复后的 SHA，Webhook 重投和轮询补收不会另起返修", () => {
   const d = runResume(`
-    // 模拟开发验收失败仍按要求提 MR，独立审核被人工标记拦截。
+    // 人工接手后已绑定 MR，独立审核仍被人工标记拦截。
     dbRun("UPDATE work_bindings SET fail_reason = '' WHERE id = 1");
-    state.delivery.verdict = "fail";
-    state.delivery.needs_human = true;
     state.auto_review = null;
     writeLoopState(dir, state);
     ensureAutoReviewReady(dir, { sha: SHA, now: stoppedAt - 1 });
@@ -164,12 +162,11 @@ test("@plane resume 快进到人工修复后的 SHA，Webhook 重投和轮询补
   assert.equal(d.repeated.ready_at, d.first.ready_at);
   assert.equal(d.row.needs_human, 0);
   assert.equal(d.state.auto_review.status, "running");
-  assert.equal(d.state.delivery.verdict, "fail");
-  assert.equal(d.state.delivery.needs_human, true);
+  assert.equal(d.state.delivery.verdict, "pass");
   assert.equal(d.state.delivery.sha, d.sha);
   assert.equal(d.state.mr_fix, null);
   assert.equal(d.log.match(/run --bg/g)?.length, 1);
-  assert.match(d.log, /mrv-demo-1/);
+  assert.match(d.log, /--name mr-verify-[0-9a-f]{6} --cwd/);
   assert.ok(d.log.includes(d.remoteSha));
 });
 
@@ -246,6 +243,9 @@ test("mr resume：MR、讨论、待返修意见或工作树检查失败均保留
       denials.push({ expected, patch, exitCode, payload, needsHuman: row().needs_human, status: review().status });
       mr = original;
     };
+    dbRun("UPDATE work_bindings SET status = 'blocked' WHERE id = 1");
+    await check("binding_not_mr_open");
+    dbRun("UPDATE work_bindings SET status = 'mr_open' WHERE id = 1");
     await check("mr_mismatch", { state: "closed" });
     await check("mr_mismatch", { draft: true });
     await check("mr_conflict", { has_conflicts: true });
@@ -275,4 +275,28 @@ test("mr resume：MR、讨论、待返修意见或工作树检查失败均保留
   assert.deepEqual(d.review.history, d.history);
   assert.deepEqual(d.note, { note: "@plane resume 功能需要补测试", handled: 0 });
   assert.equal(d.log, "");
+});
+
+test("关闭自动合并时，人工评论返修通过仍解除阻塞标记", () => {
+  const result = runIsolated(`
+    import { dbGet, dbRun, initDb } from "./src/db.ts";
+    import { completeMrFix } from "./src/auto-review-resume.ts";
+    import { bindingArtifactDir, ensureLoopStateForBinding } from "./src/review_protocol.ts";
+    initDb();
+    dbRun(
+      "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at, needs_human, fail_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "wi", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator", 7, 12, "working", 100, 1, "设备占用"
+    );
+    dbRun("INSERT INTO review_notes (binding_id, author, note, created_at, handled) VALUES (1, 'alice', '@plane 设备已空闲', 101, 1)");
+    const row = dbGet("SELECT * FROM work_bindings WHERE id = 1");
+    const state = ensureLoopStateForBinding(bindingArtifactDir(1), row);
+    state.mr_fix = { status: "completed", note_ids: [1], commit_sha: "abc1234" };
+    state.last_passed_sha = "abc1234";
+    console.log(JSON.stringify(completeMrFix(row, state, 102)));
+  `, { QUEUE_DB: ":memory:", AUTO_MERGE_ENABLED: "0" });
+  assert.equal(result.exitCode, 0, result.stderr);
+  const row = result.json();
+  assert.equal(row.status, "mr_open");
+  assert.equal(row.needs_human, 0);
+  assert.equal(row.fail_reason, "");
 });

@@ -30,16 +30,17 @@ test("patrolOnce：只扫描通过 PLANE_WEBHOOK_FILTER 的项目，未通过的
         if (pid.startsWith("?")) {
           return json({ results: [{ id: "proj-in" }, { id: "proj-out" }], next_page_results: false });
         }
-        if (kind === "states") return json([{ id: "s1", group: "started" }]);
+        const groups = ["backlog", "unstarted", "triage", "started", "completed", "cancelled"];
+        if (kind === "states") return json(groups.map(group => ({ id: "s-" + group, name: "状态-" + group, group })));
         if (kind === "labels") return json({ results: [] });
         return json({
-          results: [{
-            id: "wi-" + pid,
-            sequence_id: pid === "proj-in" ? 31 : 32,
-            state: "s1",
+          results: [...groups, "missing"].map((group, index) => ({
+            id: "wi-" + group,
+            sequence_id: 31 + index,
+            state: "s-" + group,
             name: "巡检筛选",
             labels: [{ name: "agent-ready" }, { name: "repo:grp/demo-app" }],
-          }],
+          })),
           next_page_results: false,
         });
       };
@@ -61,11 +62,16 @@ test("patrolOnce：只扫描通过 PLANE_WEBHOOK_FILTER 的项目，未通过的
     );
     assert.equal(res.exitCode, 0, res.stderr);
     // proj-in 的工单补入队；proj-out 除了项目列表外没有任何请求（未拉状态、工单、标签）
-    assert.deepEqual(res.json(), { rows: [{ work_item_id: "wi-proj-in" }], touched: [] });
+    assert.deepEqual(res.json(), {
+      rows: ["backlog", "unstarted", "triage"].map(group => ({ work_item_id: "wi-" + group })),
+      touched: [],
+    });
+    assert.match(res.stdout, /\[plane-skip\].*state=状态-started group=started/);
+    assert.match(res.stdout, /\[plane-skip\].*state=s-missing group=unknown/);
   });
 });
 
-test("reapOrphanTerminals：保护活跃/排障/活父后代终端与非前缀终端，仅清理无主 finished 孤儿", () => {
+test("reapOrphanTerminals：保护活跃/排障/活父后代终端与无标签终端，仅清理无主 finished 孤儿", () => {
   withTempDir("herdr-patrol-orphan-", (root) => {
     const callsLog = path.join(root, "hc.log");
     const mockHc = writeExecutableScript(
@@ -86,20 +92,25 @@ exit 0
       const ins = (ident, status, needsHuman = 0) => {
         dbRun(
           "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, needs_human, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", status, needsHuman, 1
+          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-orchestrator", status, needsHuman, 1
         );
       };
       ins("active-1", "working", 0);
       ins("human-2", "failed", 1);
+      ins("blocked-3", "blocked", 1);
+      dbRun("UPDATE work_bindings SET hc_session = 'plane-main-aabbcc' WHERE id = 3");
 
       const terminals = [
         { address: "t_live_parent", name: "plane-active-1", parent: null, state: "live" },
-        { address: "t_live_child", name: "acc-active-1", parent: "t_live_parent", state: "finished" },
+        { address: "t_live_child", name: "w-active-1-1", parent: "t_live_parent", state: "finished" },
+        { address: "t_blocked", name: "plane-main-aabbcc", parent: null, state: "finished" },
+        { address: "t_blocked_mrv", name: "mrv-d82e19", labels: { plane_binding: "3" }, parent: null, state: "finished" },
+        { address: "t_detached", name: "changed-name", parent: "gone", state: "finished", labels: { plane_binding: "3" } },
         { address: "t_human", name: "plane-human-2", parent: null, state: "finished" },
-        { address: "t_other_prefix", name: "shell-misc", parent: null, state: "finished" },
-        { address: "t_orphan", name: "plane-orphan-9", parent: null, state: "finished" },
-        { address: "t_orphan_acc", name: "acc-orphan-9", parent: null, state: "finished" },
-        { address: "t_orphan_mrv", name: "mrv-orphan-9", parent: null, state: "finished" },
+        { address: "t_other_prefix", name: "w-read-123456", parent: null, state: "finished" },
+        { address: "t_orphan", name: "plane-main-112233", parent: null, state: "finished", labels: { plane_binding: "99" } },
+        { address: "t_orphan_worker", name: "w-verify-112233-2", parent: null, state: "finished", labels: { plane_binding: "99" } },
+        { address: "t_orphan_mrv", name: "mrv-112233", parent: null, state: "finished", labels: { plane_binding: "99" } },
       ];
       const removed = reapOrphanTerminals(terminals);
       console.log(JSON.stringify({ removed }));
@@ -114,9 +125,9 @@ exit 0
     assert.equal(res.json().removed, 3);
     const logContent = fs.readFileSync(callsLog, "utf8");
     assert.match(logContent, /rm t_orphan/);
-    assert.match(logContent, /rm t_orphan_acc/);
+    assert.match(logContent, /rm t_orphan_worker/);
     assert.match(logContent, /rm t_orphan_mrv/);
-    assert.doesNotMatch(logContent, /t_live_parent|t_live_child|t_human|t_other_prefix/);
+    assert.doesNotMatch(logContent, /t_live_parent|t_live_child|t_human|t_other_prefix|t_blocked|t_detached/);
   });
 });
 
@@ -132,11 +143,11 @@ test("reapUnrecycledTerminalBindings：补回收已 merged/closed 未标记 recy
       initDb();
       const r = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        "wi-1", "p1", "m-1", "demo", "/r", "/w", "feat/m-1", "plane-m-1", "plane-worker", "merged", 1
+        "wi-1", "p1", "m-1", "demo", "/r", "/w", "feat/m-1", "plane-m-1", "plane-orchestrator", "merged", 1
       );
       const id = Number(r.lastInsertRowid);
       const terminals = [
-        { address: "t1", name: "plane-m-1", parent: null, state: "finished" },
+        { address: "t1", name: "w-m-1-1", parent: null, state: "finished", labels: { plane_binding: String(id) } },
       ];
       const first = reapUnrecycledTerminalBindings(terminals, { now: 5000 });
       const second = reapUnrecycledTerminalBindings(terminals, { now: 5010 });
@@ -165,14 +176,14 @@ test("reapTimeoutBindings：只为人工评论且验收提交一致的返修解�
       import { reapTimeoutBindings } from "./src/patrol.ts";
       import {
         bindingArtifactDir, ensureLoopStateForBinding, readLoopState, writeLoopState, startMrFixBatch,
-        recordReviewRequest, defaultReportPath, writeReportAtomic, verifyAndRecordReport, finishMrFixBatch,
+        defaultReportPath, finishMrFixBatch,
         ensureAutoReviewReady, recordAutoReviewDispatch, recordAutoReviewVerdict,
       } from "./src/review_protocol.ts";
       initDb();
       const setup = (ident, author, needsHuman) => {
         const id = Number(dbRun(
           "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, mr_iid, status, needs_human, working_started_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          ident, "p", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", 20, "working", needsHuman, 1000, 1000
+          ident, "p", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-orchestrator", 20, "working", needsHuman, 1000, 1000
         ).lastInsertRowid);
         const noteId = Number(dbRun(
           "INSERT INTO review_notes (binding_id, author, note, created_at, handled) VALUES (?,?,?,?,1)",
@@ -181,7 +192,7 @@ test("reapTimeoutBindings：只为人工评论且验收提交一致的返修解�
         const dir = bindingArtifactDir(id);
         const state = ensureLoopStateForBinding(dir, dbGet("SELECT * FROM work_bindings WHERE id = ?", id));
         state.delivery = {
-          sha: "bbbbbbb", round: 2, verdict: needsHuman ? "fail" : "pass", needs_human: Boolean(needsHuman),
+          sha: "bbbbbbb", round: 2, verdict: "pass",
           prepared_at: 800, report_path: "initial.md", mr_iid: 20,
         };
         writeLoopState(dir, state);
@@ -192,12 +203,12 @@ test("reapTimeoutBindings：只为人工评论且验收提交一致的返修解�
         });
         const batchId = "b-" + ident;
         startMrFixBatch(dir, { batchId, noteIds: [noteId], mode: "reuse", workerTerminalId: "t1", now: 1000 });
-        recordReviewRequest(dir, { batchId, round: 1, attempt: 1, sha: "aaaaaaa", reviewerId: "t2" });
-        writeReportAtomic(defaultReportPath(dir, 1, 1, batchId), {
-          bindingId: id, batchId, workItem: ident, round: 1, attempt: 1,
-          commit: "aaaaaaa", reviewer: "t2", verdict: "PASS", summary: "ok", issues: "",
+        const accepted = readLoopState(dir);
+        accepted.mr_fix.history.push({
+          round: 1, sha: "aaaaaaa", reviewer: "t1", verdict: "pass", summary: "ok",
+          report_path: defaultReportPath(dir, 1, batchId), handled_at: 1050,
         });
-        verifyAndRecordReport(dir, { batchId, fromReviewerId: "t2" });
+        writeLoopState(dir, accepted);
         const result = finishMrFixBatch(dir, { batchId, commitSha: "aaaaaaa", now: 1100 });
         if (!result.ok) throw new Error(result.error);
         return id;
@@ -228,7 +239,7 @@ test("reapTimeoutBindings：只为人工评论且验收提交一致的返修解�
     assert.equal(human.review.status, "waiting");
     assert.equal(human.review.head_sha, "aaaaaaa");
     assert.equal(human.review.ready_at, 1800);
-    assert.equal(human.delivery.verdict, "fail");
+    assert.equal(human.delivery.verdict, "pass");
     assert.equal(human.review.round, 0);
     assert.deepEqual(human.review.reviewed_shas, []);
     assert.equal(human.review.resumed_at, 1800);
@@ -261,19 +272,19 @@ exit 0
       `
       import { initDb, dbRun, dbGet } from "./src/db.ts";
       import { reapTimeoutBindings } from "./src/patrol.ts";
-      import { bindingArtifactDir, initLoopState, readLoopState, startMrFixBatch } from "./src/review_protocol.ts";
+      import { bindingArtifactDir, initLoopState, readLoopState, startMrFixBatch, failMrFixBatch } from "./src/review_protocol.ts";
 
       initDb();
       const ins = (ident, extra = {}) => {
         const r = dbRun(
-          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, is_app, gitlab_project_id, mr_iid, status, started_at, working_started_at, created_at, stalled_seconds, stall_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-worker", 0, 1, 20, "working", 1000, 1000, 1000, extra.stalledSeconds ?? 0, extra.stallSince ?? null
+          "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, started_at, working_started_at, created_at, stalled_seconds, stall_since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "wi-" + ident, "p1", ident, "demo", "/r", "/w", "feat/" + ident, "plane-" + ident, "plane-orchestrator", 1, 20, "working", 1000, 1000, 1000, extra.stalledSeconds ?? 0, extra.stallSince ?? null
         );
         const id = Number(r.lastInsertRowid);
         const dir = bindingArtifactDir(id);
         initLoopState(dir, {
           bindingId: id, ident, trunk: "main", branch: "feat/" + ident,
-          worktreePath: "", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+          worktreePath: "",
         });
         startMrFixBatch(dir, { batchId: "b-" + ident, noteIds: [1], mode: "reuse", workerTerminalId: "t-" + ident, now: 1000 });
         return id;
@@ -281,6 +292,10 @@ exit 0
       // run-1：墙钟里停摆过 400s；stall-2：从 t=1000 起一直停摆
       const idRun = ins("run-1", { stalledSeconds: 400 });
       const idStall = ins("stall-2", { stallSince: 1000 });
+      const idBlocked = ins("blocked-3");
+      dbRun("UPDATE work_bindings SET status = 'blocked' WHERE id = ?", idBlocked);
+      const idPending = ins("pending-4");
+      failMrFixBatch(bindingArtifactDir(idPending), { reason: "device_busy" });
       const terminals = [
         { address: "t-run-1", name: "plane-run-1", parent: null, state: "live", status: "working" },
         { address: "t-stall-2", name: "plane-stall-2", parent: null, state: "live", status: "blocked" },
@@ -297,6 +312,8 @@ exit 0
         stallRow: dbGet("SELECT status, needs_human, fail_reason FROM work_bindings WHERE id = ?", idStall),
         runBatch: readLoopState(bindingArtifactDir(idRun))?.mr_fix?.status ?? null,
         stallBatch: readLoopState(bindingArtifactDir(idStall))?.mr_fix?.status ?? null,
+        blockedStatus: dbGet("SELECT status FROM work_bindings WHERE id = ?", idBlocked).status,
+        pendingStatus: dbGet("SELECT status FROM work_bindings WHERE id = ?", idPending).status,
       }));
       `,
       {
@@ -320,6 +337,8 @@ exit 0
     assert.deepEqual(d.stallRow, { status: "mr_open", needs_human: 1, fail_reason: "mr_fix_needs_human:stall_timeout" });
     assert.equal(d.runBatch, "needs_human");
     assert.equal(d.stallBatch, "needs_human");
+    assert.equal(d.blockedStatus, "blocked");
+    assert.equal(d.pendingStatus, "working"); // 主控已登记阻塞，留给调度器发送通知与启动空闲窗口
     const hcCalls = fs.readFileSync(callsLog, "utf8");
     assert.match(hcCalls, /kill t-run-1/);
     assert.match(hcCalls, /kill t-stall-2/);

@@ -41,15 +41,16 @@ notify 先选择渠道并检查必要配置，再为每个渠道调用一次 `me
 | 事件 | 触发时机 | 默认启用 |
 | --- | --- | --- |
 | `delivered` | MR 交付并进入 `mr_open`（GitLab Webhook 或调度对账确认）；`needs_human=1` 时标题为「🙋 MR 需人工审查」 | 是 |
+| `delivery_blocked` | 主控报告首次交付或 MR 评论返修受阻，绑定进入 `blocked`，保留本地提交和工作树。处理后可用 `herdr-ctl resume <绑定 ID>` 续接 | 是 |
 | `fix_done` | MR 评论返修批次完成 | 是 |
 | `fix_needs_human` | 返修批次需人工介入、返修主会话中途退出或超时 | 是 |
 | `failed` | 未产出 MR 的失败：仓库缺失、主分支探测失败、会话启动失败、主会话退出或超时 | 是 |
-| `blocked` | 任务仍在执行但整棵会话树已无 Agent 处于 `working`（如等待确认、异常暂停、静默挂起或验收异常耗尽）且 MR 尚未创建/返修未完成；或 `mr_open` 有待发评论但主终端阻塞 | 是 |
+| `blocked` | 会话树停摆、主终端阻塞导致待发评论无法派发，或独立审核终端异常。提醒本身不改变绑定状态 | 是 |
 | `merged` | MR 合并，附带工单是否已自动关闭 | 否 |
 | `closed` | MR 关闭未合并 | 否 |
 | `auto_merge_needs_human` | 独立合并审核超限、CI 失败/取消、MR 冲突、审核超时/异常退出或 Agent 主动升级人工 | 是 |
 
-`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。停摆期间执行时限暂停，满 `STALL_RELEASE_SEC` 不占并发槽，超过 `STALL_MAX_SECONDS` 才按超时收口（走 `failed` 或 `fix_needs_human`）。
+`NOTIFY_EVENTS` 用逗号列出要启用的事件，未设置时启用 `delivered`、`delivery_blocked`、`fix_done`、`fix_needs_human`、`failed`、`blocked`、`auto_merge_needs_human`。`STALL_NOTIFY_DELAY_SEC` 控制全树无 `working` 持续多久后触发 `blocked` 提醒（默认 `30` 秒，用于避开主/子 Agent 交接间隙）；同一次停摆按启动时间与终端 `turn` 去重，仅发送一次。停摆期间执行时限暂停，满 `STALL_RELEASE_SEC` 不占并发槽，超过 `STALL_MAX_SECONDS` 才按超时收口（走 `failed` 或 `fix_needs_human`）。
 
 **收到需人工处理的 MR 通知后**，先查看通知中的原因和 MR，按需运行 `herdr-ctl reports <绑定 ID>` 查看完整报告。启用 `AUTO_MERGE_ENABLED=1` 时有两种处理方式。
 
@@ -87,7 +88,7 @@ sqlite3 ~/.local/share/herdr-queue/jobs.db "DELETE FROM notifications WHERE dedu
 | `fix.batchId` / `fix.noteCount` | 返修批次 ID / 本批评论数 |
 | `status` / `failReason` | 绑定状态 / 失败原因 |
 | `terminal.id` / `terminal.name` | `blocked` 事件中卡住或需接入的终端地址（如 `t7`）与终端名 |
-| `blocked.reason` | `blocked` 事件的简短中文原因说明 |
+| `blocked.reason` | `blocked` 的会话停摆原因或 `delivery_blocked` 的交付受阻原因 |
 | `autoReview.round` / `autoReview.status` | 独立合并审核轮次 / 状态 |
 | `autoReview.reason` / `autoReview.sha` | 独立合并审核转人工原因 / 待审 SHA |
 

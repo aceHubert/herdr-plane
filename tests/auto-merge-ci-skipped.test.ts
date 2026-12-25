@@ -15,13 +15,13 @@ function setup(ident: string, mrIid: number) {
     var ins = dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       "wi-${ident}", "p1", "${ident}", "repo-${ident}", "/r", process.env.TMPDIR, "feat/${ident}",
-      "plane-${ident}", "plane-worker", 7, ${mrIid}, "https://gl/mr/${mrIid}", "mr_open", 1
+      "plane-${ident}", "plane-orchestrator", 7, ${mrIid}, "https://gl/mr/${mrIid}", "mr_open", 1
     );
     var id = Number(ins.lastInsertRowid);
     var dir = bindingArtifactDir(id);
     initLoopState(dir, {
       bindingId: id, ident: "${ident}", trunk: "main", branch: "feat/${ident}",
-      worktreePath: process.env.TMPDIR, reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+      worktreePath: process.env.TMPDIR,
     });
     ensureAutoReviewReady(dir, { sha: "sha-${ident}", now: 1000 });
   `;

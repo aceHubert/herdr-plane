@@ -1,11 +1,11 @@
 /** 兜底巡检（webhook 掉线补漏 + 超时对账兜底 + finished 孤儿终端回收）：
- * 1. 扫描所有 workspace 中通过 PLANE_WEBHOOK_FILTER 的项目：带 agent-ready 且从未有过绑定（任何状态）的工单补入队。
+ * 1. 扫描所有 workspace 中通过 PLANE_WEBHOOK_FILTER 的项目：未开始、带 agent-ready 且从未有过绑定的工单补入队。
  * 2. 兜底判定超时 working 绑定：先核对 GitLab MR，确认未交付再归档日志并停进程保留现场。
- * 3. 扫描 hc ls --all 中 state=finished 且前缀 plane-/acc-/mrv- 的非受保护孤儿终端，按 address hc rm。
+ * 3. 扫描 hc ls --all 中带绑定标签的非受保护 finished 孤儿终端，按 address hc rm。
  *    （活跃绑定以及 failed/timeout 且 needs_human=1 的排障终端受保护不被自动删记录。） */
 import fs from "node:fs";
 import { completeMrFix } from "./auto-review-resume";
-import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupTempSimulators, recycleBindingWorktree, saveBindingResumeSnapshot } from "./cleanup";
+import { archiveBindingSessionLogs, cleanupBindingTerminals, cleanupDeviceLocks, recycleBindingWorktree, saveBindingResumeSnapshot } from "./cleanup";
 import {
   HC,
   MAX_WORKING_SECONDS,
@@ -24,13 +24,11 @@ import {
   flattenSessionTree,
   hcKill,
   hcLsAll,
-  makeAccName,
-  makeMergeReviewName,
   removeSubtreePostOrder,
   type HcTerminal,
 } from "./hc";
 import { log } from "./log";
-import { normalizeLabelNames, planeListAll, planeStateGroupMap, wsApiCfg } from "./plane";
+import { canDispatchPlaneItem, normalizeLabelNames, planeListAll, planeStateGroupMap, wsApiCfg } from "./plane";
 import {
   bindingArtifactDir,
   ensureAutoReviewReady,
@@ -60,16 +58,24 @@ export async function reapTimeoutBindings(
   for (const r of rows) {
     const timeoutKind = workingTimeoutKind(r, now);
     if (!timeoutKind) continue;
+    // 前一工单或本工单的网络对账期间可能已合并、受阻，甚至已续接到新的执行周期。
+    const stillWorking = () => dbGet(
+      "SELECT 1 FROM work_bindings WHERE id = ? AND status = 'working' AND working_started_at IS ? AND mr_iid IS ?",
+      r.id, r.working_started_at, r.mr_iid,
+    );
+    if (!stillWorking()) continue;
     const timeoutReason = timeoutKind === "stall" ? "stall_timeout" : "fix_timeout";
+    const dir = bindingArtifactDir(r.id);
+    const state = readLoopState(dir);
+    // 主控刚写入阻塞报告，交给调度器处理通知和空闲窗口，巡检不得覆盖结论。
+    if (state?.phase === "blocked" || state?.mr_fix?.status === "needs_human") continue;
 
     if (r.mr_iid) {
-      const dir = bindingArtifactDir(r.id);
-      const state = readLoopState(dir);
       if (state?.mr_fix?.status === "completed") {
         archiveBindingSessionLogs(r, terminals);
         const fresh = completeMrFix(r, state, now);
         if (!fresh) continue;
-        const tree = terminals ? buildSessionTree(terminals, r.hc_session, state.worker_terminal_id) : null;
+        const tree = terminals ? buildSessionTree(terminals, r.hc_session, state.worker_terminal_id, r.id) : null;
         if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
           saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now, terminals });
           const rmRes = cleanupBindingTerminals(fresh, terminals);
@@ -87,7 +93,6 @@ export async function reapTimeoutBindings(
           const rmRes = cleanupBindingTerminals(fresh, terminals);
           if (rmRes.ok) markIdleRecycled(dir, { reason: "fix_completed_exited", now });
         }
-        if (r.is_app) cleanupTempSimulators(r.ident);
         log(`[patrol-mr-done] binding=${r.id} 返修批次 ${state.mr_fix.batch_id} 已完成，恢复 mr_open`);
         reaped++;
         continue;
@@ -101,11 +106,10 @@ export async function reapTimeoutBindings(
             ? `MR 返修停摆超过 ${STALL_MAX_SECONDS}s，保留现场等待人工处理`
             : `MR 返修超过 ${MAX_WORKING_SECONDS}s，保留现场等待人工处理`,
           now,
-          preservePending: true,
         });
       }
       archiveBindingSessionLogs(r, terminals);
-      const tree = terminals ? buildSessionTree(terminals, r.hc_session, state?.worker_terminal_id) : null;
+      const tree = terminals ? buildSessionTree(terminals, r.hc_session, state?.worker_terminal_id, r.id) : null;
       for (const n of flattenSessionTree(tree)) {
         if (n.state === "live") hcKill(n.address);
       }
@@ -117,13 +121,12 @@ export async function reapTimeoutBindings(
       const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
       saveBindingResumeSnapshot(fresh, { reason: timeoutReason, recycledAt: now, terminals });
       markIdleRecycled(dir, { reason: timeoutReason, now });
-      if (r.is_app) cleanupTempSimulators(r.ident);
+      cleanupDeviceLocks(r.id);
       log(`[patrol-timeout] binding=${r.id} MR 返修${timeoutKind === "stall" ? `停摆超 ${STALL_MAX_SECONDS}s` : `超 ${MAX_WORKING_SECONDS}s`}，已停用活进程、标 needs_human=1 并保留批次与续接现场`);
       reaped++;
       continue;
     }
 
-    const state = readLoopState(bindingArtifactDir(r.id));
     const mrCheck = await findDeliveredMr({
       projectId: r.gitlab_project_id,
       repoDir: r.repo_dir,
@@ -134,15 +137,15 @@ export async function reapTimeoutBindings(
       expectedSha: state?.delivery?.sha ?? null,
     });
 
+    if (!stillWorking() || readLoopState(dir)?.phase === "blocked") continue;
     if (mrCheck.status === "confirmed") {
-      const needsHuman = state?.delivery?.needs_human ? 1 : Number(r.needs_human ?? 0);
+      const needsHuman = Number(r.needs_human ?? 0);
       dbRun(
         "UPDATE work_bindings SET gitlab_project_id = ?, mr_iid = ?, "
         + "mr_url = COALESCE(NULLIF(mr_url, ''), ?), needs_human = ?, status = 'mr_open', fail_reason = '' "
         + "WHERE id = ?",
         mrCheck.mr.projectId, mrCheck.mr.iid, mrCheck.mr.webUrl, needsHuman, r.id,
       );
-      const dir = bindingArtifactDir(r.id);
       ensureLoopStateForBinding(dir, r);
       ensureAutoReviewReady(dir, {
         sha: state?.mr_fix?.commit_sha || state?.delivery?.sha || mrCheck.mr.sha || "",
@@ -151,8 +154,8 @@ export async function reapTimeoutBindings(
       const fresh = dbGet("SELECT * FROM work_bindings WHERE id = ?", r.id);
       if (WORKER_IDLE_TIMEOUT_SECONDS <= 0) {
         saveBindingResumeSnapshot(fresh, { reason: "immediate_recycle", recycledAt: now, terminals });
-        cleanupBindingTerminals(fresh, terminals);
-        markIdleRecycled(dir, { reason: "immediate_recycle", now });
+        const rmRes = cleanupBindingTerminals(fresh, terminals);
+        if (rmRes.ok) markIdleRecycled(dir, { reason: "immediate_recycle", now });
       } else {
         saveBindingResumeSnapshot(fresh, { terminals });
         openIdleWindow(dir, {
@@ -162,7 +165,6 @@ export async function reapTimeoutBindings(
           preserveExisting: true,
         });
       }
-      if (r.is_app) cleanupTempSimulators(r.ident);
       log(`[patrol-delivered] binding=${r.id} 超时前已交付 MR !${mrCheck.mr.iid}，转为 mr_open`);
       reaped++;
       continue;
@@ -174,16 +176,15 @@ export async function reapTimeoutBindings(
     }
 
     archiveBindingSessionLogs(r, terminals);
-    const tree = terminals ? buildSessionTree(terminals, r.hc_session, state?.worker_terminal_id) : null;
+    const tree = terminals ? buildSessionTree(terminals, r.hc_session, state?.worker_terminal_id, r.id) : null;
     if (tree && tree.state === "live") hcKill(tree.address);
-    else hcKill(r.hc_session);
 
     const failReason = `${timeoutKind === "stall" ? "stall_timeout" : "working_timeout"}:${state?.phase ?? "developing"}`;
     dbRun(
       "UPDATE work_bindings SET status = 'timeout', fail_reason = ?, needs_human = 1 WHERE id = ?",
       failReason, r.id,
     );
-    if (r.is_app) cleanupTempSimulators(r.ident);
+    cleanupDeviceLocks(r.id);
     log(`[patrol-timeout] binding=${r.id} ${r.ident} ${timeoutKind === "stall" ? `停摆超 ${STALL_MAX_SECONDS}s` : `超时 ${MAX_WORKING_SECONDS}s`}且无 MR，已归档日志并标 timeout`);
     reaped++;
   }
@@ -198,29 +199,29 @@ function collectProtectedBindingTerminalIds(terminals: HcTerminal[]): Set<string
     ...ACTIVE_STATUSES,
   );
   const protectedKeys = new Set<string>();
+  const protectedBindings = new Set(protectedRows.map(r => String(r.id)));
   for (const r of protectedRows) {
-    if (r.hc_session) protectedKeys.add(r.hc_session);
-    protectedKeys.add(makeAccName(r.ident, r.id));
-    protectedKeys.add(makeMergeReviewName(r.ident, r.id));
     const state = readLoopState(bindingArtifactDir(r.id));
-    if (state?.worker_terminal_id) protectedKeys.add(state.worker_terminal_id);
-    if (state?.reviewer_terminal_id) protectedKeys.add(state.reviewer_terminal_id);
-    if (state?.mr_fix?.reviewer_terminal_id) protectedKeys.add(state.mr_fix.reviewer_terminal_id);
-    if (state?.auto_review?.reviewer_terminal_id) protectedKeys.add(state.auto_review.reviewer_terminal_id);
     for (const rootRef of [
       r.hc_session,
       state?.worker_terminal_id,
-      state?.reviewer_terminal_id,
-      state?.mr_fix?.reviewer_terminal_id,
       state?.auto_review?.reviewer_terminal_id,
-      makeMergeReviewName(r.ident, r.id),
     ]) {
       if (!rootRef) continue;
+      protectedKeys.add(rootRef);
       const sub = buildSubtreeById(terminals, rootRef);
       for (const n of flattenSessionTree(sub)) {
         protectedKeys.add(n.address);
         if (n.name) protectedKeys.add(n.name);
       }
+    }
+  }
+  // 即使主控已退出或亲子关系丢失，活跃绑定（含 blocked）的 Worker 和后代仍受保护。
+  for (const t of terminals) {
+    if (protectedKeys.has(t.address) || !protectedBindings.has(t.labels?.plane_binding ?? "")) continue;
+    for (const n of flattenSessionTree(buildSubtreeById(terminals, t.address))) {
+      protectedKeys.add(n.address);
+      if (n.name) protectedKeys.add(n.name);
     }
   }
   return protectedKeys;
@@ -236,9 +237,11 @@ export function reapUnrecycledTerminalBindings(
   if (!rows.length) return 0;
 
   const presentIds = new Set<string>();
+  const presentBindings = new Set<string>();
   for (const t of terminals ?? []) {
     presentIds.add(t.address);
     if (t.name) presentIds.add(t.name);
+    if (t.labels?.plane_binding) presentBindings.add(t.labels.plane_binding);
   }
 
   let protectedIds: Set<string> | null = null;
@@ -254,8 +257,7 @@ export function reapUnrecycledTerminalBindings(
     }
     if (!terminals || state?.idle_window?.recycled_at) continue;
 
-    if (!state && !presentIds.has(r.hc_session) && !presentIds.has(makeAccName(r.ident, r.id))
-      && !presentIds.has(makeMergeReviewName(r.ident, r.id))) {
+    if (!state && !presentIds.has(r.hc_session) && !presentBindings.has(String(r.id))) {
       continue;
     }
 
@@ -278,7 +280,7 @@ export function reapUnrecycledTerminalBindings(
   return reaped;
 }
 
-/** 扫描 hc ls --all 中 state=finished 且名为 plane-/acc- 前缀的非受保护孤儿记录并 hc rm。 */
+/** 回收已结束且不再受绑定或活父保护的主控、Worker 与合并审核终端。 */
 export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): number {
   const terminals = injectedTerminals === undefined ? hcLsAll() : injectedTerminals;
   if (!terminals) return 0;
@@ -286,7 +288,7 @@ export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): nu
   // 活跃绑定 + 待人工排障绑定（failed/timeout 且 needs_human=1）的会话树均受保护，保留供排查
   const protectedKeys = collectProtectedBindingTerminalIds(terminals);
 
-  // 任何仍存活的主会话/父终端名下的所有后代（包括 finished 的旧 reviewer 与辅助终端）一律保留至父会话回收
+  // 活父终端名下的所有后代（包括 finished 的 Worker 与辅助终端）保留至父会话回收
   for (const t of terminals) {
     if (t.state !== "live") continue;
     const liveTree = buildSubtreeById(terminals, t.address);
@@ -301,11 +303,9 @@ export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): nu
     "SELECT * FROM work_bindings WHERE status IN ('merged', 'closed') "
     + "OR (status IN ('failed', 'timeout') AND needs_human = 0)",
   );
-  const bySession = new Map<string, any>();
+  const byBinding = new Map<string, any>();
   for (const b of finishedBindings) {
-    if (b.hc_session) bySession.set(b.hc_session, b);
-    bySession.set(makeAccName(b.ident, b.id), b);
-    bySession.set(makeMergeReviewName(b.ident, b.id), b);
+    byBinding.set(String(b.id), b);
   }
 
   let removed = 0;
@@ -313,12 +313,12 @@ export function reapOrphanTerminals(injectedTerminals?: HcTerminal[] | null): nu
   for (const t of terminals) {
     if (t.state !== "finished" || handled.has(t.address)) continue; // live 终端一律不碰
     const name = t.name ?? "";
-    if (!name || (!name.startsWith("plane-") && !name.startsWith("acc-") && !name.startsWith("mrv-"))) continue;
+    if (!t.labels?.plane_binding) continue;
     if (protectedKeys.has(t.address) || protectedKeys.has(name)) continue;
 
-    const owner = bySession.get(name);
+    const owner = byBinding.get(t.labels.plane_binding);
     if (owner) archiveBindingSessionLogs(owner, terminals);
-    const orphanTree = buildSubtreeById(terminals, t.address);
+    const orphanTree = buildSubtreeById(terminals.filter(n => n.labels?.plane_binding === t.labels?.plane_binding), t.address);
     if (orphanTree) {
       const exclude = new Set<string>(protectedKeys);
       const rmRes = removeSubtreePostOrder(orphanTree, HC, exclude);
@@ -348,18 +348,17 @@ export async function patrolOnce(): Promise<void> {
       if (!cfg) continue;
       const projects = await planeListAll(cfg, `/api/v1/workspaces/${cfg.slug}/projects/`);
       for (const pj of projects) {
-          const projectId = pj?.id;
-          if (!projectId) continue;
-          if (!matchWebhookFilter(projectId)) continue; // 未通过筛选的项目不拉状态与工单列表
-          const stateGroups = await planeStateGroupMap(wsKey, projectId);
+        const projectId = pj?.id;
+        if (!projectId) continue;
+        if (!matchWebhookFilter(projectId)) continue; // 未通过筛选的项目不拉状态与工单列表
+        const stateGroups = await planeStateGroupMap(wsKey, projectId);
         const items = await planeListAll(cfg, `/api/v1/workspaces/${cfg.slug}/projects/${projectId}/issues/`);
         for (const it of items) {
           if (!it?.id) continue;
           seen++;
-          const group = stateGroups ? stateGroups.get(it.state ?? "") : undefined;
-          if (group === "completed" || group === "cancelled") continue;
           const labels = await normalizeLabelNames(wsKey, projectId, it.labels ?? []);
           if (!labels.has(TARGET_LABEL)) continue;
+          if (!(await canDispatchPlaneItem(wsKey, projectId, it, stateGroups))) continue;
           if (dbGet("SELECT 1 FROM work_bindings WHERE work_item_id = ? LIMIT 1", it.id)) { skippedBound++; continue; }
           await enqueueWorkBinding({
             work_item_id: it.id,

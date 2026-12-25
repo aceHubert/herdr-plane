@@ -6,24 +6,29 @@
  *   herdr-ctl ls            最近 20 条绑定、状态、交付与验收阶段
  *   herdr-ctl reports <id>  查看工单目录内的 state.json、验收报告与归档日志（rounds 为别名）
  *   herdr-ctl log <id>      读取该绑定对应 hc 会话的最后 120 行日志
- *   herdr-ctl retry <id>    归档并清理旧现场（会话树/worktree/分支/模拟器）后重新入队
+ *   herdr-ctl retry <id>    归档并清理旧现场（会话树/worktree/分支/设备锁）后重新入队
  *   herdr-ctl clean <id>    放弃该任务：归档日志并清理 worktree/会话树后标为 closed
- *   herdr-ctl sync          MR 状态对账：mr_open 绑定与 GitLab 实际状态不符的补收尾
+ *   herdr-ctl stop <id> [--reason "..."]  停止执行，保留本地现场
+ *   herdr-ctl resume <id> [--note "..."]  续接受阻的主控
+ *   herdr-ctl dispatch list|children|run   主控发现及派发 Worker
+ *   herdr-ctl sync          MR 状态对账：活跃 MR 绑定与 GitLab 实际状态不符的补收尾
  *
- * 验收协议命令（零 SQLite 读写，供 plane-worker 推进本地闭环与恢复）:
- *   herdr-ctl review batch-scope|select-reviewer|request|start-timer|timer-worker|verify|start-fix|record-commit|record-error|replace-attempt|cleanup-reviewer|prepare-delivery|record-delivered|finish-mr-fix|fail-mr-fix|inspect ...
+ * 验收协议命令（零 SQLite 读写，供主控推进本地闭环与恢复）:
+ *   herdr-ctl review record-acceptance|block|prepare-delivery|record-delivered|batch-scope|finish-mr-fix|fail-mr-fix|inspect ...
  *
- * GitLab MR 写出口（供开发 Agent 与 merge-reviewer 调用）:
+ * GitLab MR 写出口（供主控与独立合并审核调用）:
  *   herdr-ctl mr create|comment ...              开发角色：创建 MR、返修完成后在 MR 下回复
  *   herdr-ctl mr merge|request-changes|escalate  合并审核角色，写前复核 DB/GitLab/人类活动
  *   herdr-ctl mr resume --binding <id>          人工处理后恢复原 MR 独立审核
  */
 import { Database } from "bun:sqlite";
-import os from "node:os";
+import { cmdDispatch } from "../src/dispatch";
+import { resumeBinding } from "../src/orchestrator-session";
+import { stopBinding } from "../src/stop";
 import path from "node:path";
 import fs from "node:fs";
-import { cleanupBindingTerminals, cleanupTempSimulators, cleanupTmpArtifacts, hasUnclaimedWorkspace } from "../src/cleanup";
-import { ARTIFACTS_ROOT, HC } from "../src/config";
+import { cleanupBindingTerminals, cleanupTmpArtifacts, hasUnclaimedWorkspace } from "../src/cleanup";
+import { ARTIFACTS_ROOT, DB_PATH, HC } from "../src/config";
 import { createTables } from "../src/db";
 import { resumeAutoReview } from "../src/auto-review-resume";
 import { hcLsAll } from "../src/hc";
@@ -40,7 +45,7 @@ import {
 } from "../src/gitlab";
 import {
   bindingArtifactDir,
-  cleanupReviewerSubtree,
+  blockDelivery,
   evaluateBatchReviewScope,
   failMrFixBatch,
   finishMrFixBatch,
@@ -50,22 +55,9 @@ import {
   prepareDelivery,
   readLoopState,
   recordAutoReviewVerdict,
-  recordCommitAfterFix,
+  recordAcceptance,
   recordDeliveredMr,
-  recordFixStart,
-  recordReviewError,
-  recordReviewRequest,
-  replaceReviewAttempt,
-  runDeadlineTimerWorker,
-  selectReviewerCandidate,
-  spawnDeadlineTimer,
-  verifyAndRecordReport,
-  type HcTerminalCandidate,
 } from "../src/review_protocol";
-
-const env = Bun.env;
-const DB_PATH = (env.QUEUE_DB ?? "~/.local/share/herdr-queue/jobs.db")
-  .replace(/^~(?=\/|$)/, os.homedir());
 
 /** 打开队列库并补建表结构（守护进程首次启动前库是空的，不建表会让 ls 等命令报 no such table）。 */
 export function openDb(): Database {
@@ -115,19 +107,11 @@ function requireInt(flags: Record<string, string | boolean>, key: string): numbe
   return n;
 }
 
-function selfReviewCmd(): string[] {
-  // 打包后的单文件二进制 argv[1] 为 "/$bunfs/..."，需通过 process.execPath 直接执行
-  if (Bun.argv[1] && !Bun.argv[1].startsWith("/$bunfs/")) {
-    return [process.execPath, Bun.argv[1]];
-  }
-  return [process.execPath];
-}
-
 async function cmdReview(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const f = parseFlags(rest);
   if (!sub || sub === "-h" || sub === "--help") {
-    console.log("用法: herdr-ctl review <batch-scope|select-reviewer|request|start-timer|timer-worker|verify|start-fix|record-commit|record-error|replace-attempt|cleanup-reviewer|prepare-delivery|record-delivered|finish-mr-fix|fail-mr-fix|inspect> [options]");
+    console.log("用法: herdr-ctl review <record-acceptance|block|prepare-delivery|record-delivered|batch-scope|finish-mr-fix|fail-mr-fix|inspect> [options]");
     return;
   }
 
@@ -141,146 +125,36 @@ async function cmdReview(args: string[]): Promise<void> {
       console.log(JSON.stringify({ ok: true, ...res }));
       return;
     }
-    case "select-reviewer": {
-      const hcBin = optStr(f, "hc-bin");
-      let terminals: HcTerminalCandidate[] | null = null;
-      if (hcBin) {
-        const r = Bun.spawnSync([hcBin, "ls", "--all", "--json"], { stdout: "pipe", stderr: "pipe", timeout: 15000 });
-        if (r.exitCode === 0) {
-          try {
-            const parsed = JSON.parse(r.stdout.toString());
-            terminals = Array.isArray(parsed.terminals) ? parsed.terminals : [];
-          } catch {
-            terminals = null;
-          }
-        }
-      } else {
-        terminals = hcLsAll();
-      }
-      if (!terminals) {
-        console.error("无法读取 hc 终端列表");
-        process.exit(1);
-      }
-      const res = selectReviewerCandidate(terminals, {
-        workerId: requireStr(f, "worker"),
-        preferredReviewerId: optStr(f, "preferred"),
-        ident: requireStr(f, "ident"),
-        bindingId: requireInt(f, "binding"),
-        reviewTemplate: optStr(f, "template"),
-      });
-      console.log(JSON.stringify(res));
-      return;
-    }
-    case "request": {
-      const st = recordReviewRequest(requireStr(f, "dir"), {
+    case "record-acceptance": {
+      const st = recordAcceptance(requireStr(f, "dir"), {
         batchId: optStr(f, "batch"),
         round: requireInt(f, "round"),
-        attempt: requireInt(f, "attempt"),
         sha: requireStr(f, "sha"),
-        diffBase: optStr(f, "diff-base"),
-        workerId: optStr(f, "worker"),
-        reviewerId: optStr(f, "reviewer"),
-        reportPath: optStr(f, "report"),
-      });
-      console.log(JSON.stringify({ ok: true, phase: st.phase, pending_request: st.pending_request, mr_fix: st.mr_fix ?? null }));
-      return;
-    }
-    case "start-timer": {
-      const pid = spawnDeadlineTimer({
-        dir: requireStr(f, "dir"),
-        workerId: requireStr(f, "worker"),
-        batchId: optStr(f, "batch"),
-        reviewerId: optStr(f, "reviewer"),
-        sha: optStr(f, "sha"),
-        round: requireInt(f, "round"),
-        attempt: requireInt(f, "attempt"),
-        timeoutSec: requireInt(f, "timeout"),
-        selfCmd: selfReviewCmd(),
-        hcBin: optStr(f, "hc-bin"),
-      });
-      console.log(JSON.stringify({ ok: pid !== null, ...(pid === null ? { ignored: true } : {}), timer_pid: pid }));
-      return;
-    }
-    case "timer-worker": {
-      const res = await runDeadlineTimerWorker({
-        dir: requireStr(f, "dir"),
-        workerId: requireStr(f, "worker"),
-        batchId: optStr(f, "batch"),
-        reviewerId: optStr(f, "reviewer"),
-        sha: optStr(f, "sha"),
-        round: requireInt(f, "round"),
-        attempt: requireInt(f, "attempt"),
-        timeoutSec: Number(requireStr(f, "timeout")),
-        hcBin: optStr(f, "hc-bin"),
-      });
-      console.log(JSON.stringify(res));
-      return;
-    }
-    case "verify": {
-      const res = verifyAndRecordReport(requireStr(f, "dir"), {
-        batchId: optStr(f, "batch"),
-        reportPath: optStr(f, "report"),
-        fromReviewerId: optStr(f, "from"),
-      });
-      console.log(JSON.stringify(res));
-      if (res.status === "invalid") process.exit(1);
-      return;
-    }
-    case "start-fix": {
-      const st = recordFixStart(requireStr(f, "dir"), {
-        batchId: optStr(f, "batch"),
-        round: requireInt(f, "round"),
-        fromSha: requireStr(f, "from-sha"),
         reportPath: requireStr(f, "report"),
       });
-      console.log(JSON.stringify({ ok: true, phase: st.phase, fix_state: st.fix_state, mr_fix: st.mr_fix ?? null }));
+      console.log(JSON.stringify({ ok: true, phase: st.phase, acceptance: (st.mr_fix ?? st).history.at(-1) }));
       return;
     }
-    case "record-commit": {
-      const st = recordCommitAfterFix(requireStr(f, "dir"), requireStr(f, "sha"), optStr(f, "batch"));
-      console.log(JSON.stringify({ ok: true, fix_state: st.fix_state, mr_fix: st.mr_fix ?? null }));
-      return;
-    }
-    case "record-error": {
-      const res = recordReviewError(requireStr(f, "dir"), {
-        batchId: optStr(f, "batch"),
-        round: requireInt(f, "round"),
-        attempt: requireInt(f, "attempt"),
-        reviewerId: optStr(f, "reviewer"),
-        sha: optStr(f, "sha"),
+    case "block": {
+      const st = blockDelivery(requireStr(f, "dir"), {
+        sha: requireStr(f, "sha"),
+        reportPath: requireStr(f, "report"),
         reason: requireStr(f, "reason"),
       });
-      console.log(JSON.stringify(res));
-      return;
-    }
-    case "replace-attempt": {
-      const res = replaceReviewAttempt(requireStr(f, "dir"), {
-        batchId: optStr(f, "batch"),
-        reason: requireStr(f, "reason"),
-        newReviewerId: requireStr(f, "new-reviewer"),
-        newReportPath: optStr(f, "report"),
-        expectedRound: optStr(f, "round") !== undefined ? requireInt(f, "round") : undefined,
-        expectedAttempt: optStr(f, "attempt") !== undefined ? requireInt(f, "attempt") : undefined,
-        expectedSha: optStr(f, "sha"),
-        expectedReviewerId: optStr(f, "old-reviewer"),
-      });
-      console.log(JSON.stringify(res));
+      console.log(JSON.stringify({ ok: true, phase: st.phase, sha: st.sha, report: st.report, reason: st.reason }));
       return;
     }
     case "prepare-delivery": {
-      const verdictRaw = requireStr(f, "verdict").toLowerCase();
-      if (verdictRaw !== "pass" && verdictRaw !== "fail") {
-        console.error("--verdict 必须为 pass 或 fail");
-        process.exit(2);
+      const allowed = ["dir", "sha", "round", "report", "worktree", "trunk"];
+      for (const key of Object.keys(f)) {
+        if (!allowed.includes(key)) throw new Error(`prepare-delivery 不支持 --${key}`);
       }
       const res = prepareDelivery(requireStr(f, "dir"), {
         sha: requireStr(f, "sha"),
-        verdict: verdictRaw,
-        needsHuman: Boolean(f["needs-human"]),
         round: requireInt(f, "round"),
         reportPath: requireStr(f, "report"),
-        worktreePath: typeof f.worktree === "string" ? f.worktree : undefined,
-        trunk: typeof f.trunk === "string" ? f.trunk : undefined,
+        worktreePath: requireStr(f, "worktree"),
+        trunk: requireStr(f, "trunk"),
       });
       console.log(JSON.stringify(res));
       if (!res.ok) process.exit(1);
@@ -316,21 +190,11 @@ async function cmdReview(args: string[]): Promise<void> {
       if (!res.ok) process.exit(1);
       return;
     }
-    case "cleanup-reviewer": {
-      const res = cleanupReviewerSubtree({
-        dir: requireStr(f, "dir"),
-        reviewerId: requireStr(f, "reviewer"),
-        workerId: optStr(f, "worker"),
-        hcBin: optStr(f, "hc-bin"),
-      });
-      console.log(JSON.stringify(res));
-      if (!res.ok) process.exit(1);
-      return;
-    }
     case "inspect": {
       const res = inspectRecovery(
         requireStr(f, "dir"),
-        typeof f.worktree === "string" ? f.worktree : undefined,
+        optStr(f, "worktree"),
+        hcLsAll() ?? [],
       );
       console.log(JSON.stringify(res));
       return;
@@ -354,9 +218,8 @@ function cleanupResources(row: any, clearArtifactsState = false): void {
     for (const entry of fs.readdirSync(dir)) {
       if (
         entry === "state.json"
-        || entry === "resume-context.json"
-        || entry.startsWith("report-")
-        || entry.startsWith("request-")
+        || entry === "resume.json"
+        || entry.startsWith("accept-")
         || entry.startsWith("batch-")
       ) {
         try { fs.unlinkSync(path.join(dir, entry)); } catch { /* 忽略 */ }
@@ -369,7 +232,6 @@ function cleanupResources(row: any, clearArtifactsState = false): void {
     Bun.spawnSync(["git", "-C", row.repo_dir, "worktree", "prune"], { stdout: "pipe", stderr: "pipe", timeout: 30000 });
     Bun.spawnSync(["git", "-C", row.repo_dir, "branch", "-D", row.branch], { stdout: "pipe", stderr: "pipe", timeout: 30000 });
   }
-  if (row.is_app) cleanupTempSimulators(row.ident);
 }
 
 function getBinding(db: Database, id: number): any | null {
@@ -635,6 +497,9 @@ async function executeMrCreateCommand(
       };
     }
 
+    if (row.status === "blocked" || readLoopState(bindingArtifactDir(bindingId))?.phase === "blocked") {
+      return { exitCode: 1, payload: { ok: false, error: "首次交付受阻，请先恢复并通过验收" } };
+    }
     const repoDir = String(row.repo_dir ?? "").trim();
     const repoName = String(row.repo_name ?? "").trim();
     const sourceBranch = String(row.branch ?? "").trim();
@@ -684,7 +549,7 @@ async function executeMrCreateCommand(
   }
 }
 
-/** 开发 Agent 的 MR 回复出口：按绑定定位已创建的 MR，用开发角色 Token 发表以 [Agent] 开头的评论
+/** 主控的 MR 回复出口：按绑定定位已创建的 MR，用开发角色 Token 发表以 [Agent] 开头的评论
  * （MR 评论返修完成后向 MR 说明本批修改与验收结果）。不要求绑定处于 mr_open，也不消耗待处理评论。 */
 async function executeMrCommentCommand(
   flags: Record<string, string | boolean>,
@@ -919,11 +784,11 @@ async function cmdMr(args: string[]): Promise<void> {
 function cmdLs(): void {
   const db = openDb();
   const rows = db.query(
-    "SELECT id, ident, repo_name, status, mr_iid, is_app, plane_workspace AS ws, "
+    "SELECT id, ident, repo_name, status, mr_iid, platform_hint, plane_workspace AS ws, "
     + "COALESCE(needs_human, 0) AS needs_human, COALESCE(fail_reason, '') AS fail_reason "
     + "FROM work_bindings ORDER BY id DESC LIMIT 20").all() as any[];
   console.log(
-    `${"ID".padEnd(5)} ${"IDENT".padEnd(24)} ${"REPO".padEnd(20)} ${"STATUS".padEnd(10)} ${"PHASE".padEnd(16)} ${"AUTO".padEnd(16)} ${"MR".padEnd(7)} ${"APP".padEnd(4)} ${"WS".padEnd(10)} REASON`);
+    `${"ID".padEnd(5)} ${"IDENT".padEnd(24)} ${"REPO".padEnd(20)} ${"STATUS".padEnd(10)} ${"PHASE".padEnd(16)} ${"AUTO".padEnd(16)} ${"MR".padEnd(7)} ${"PLATFORM".padEnd(14)} ${"WS".padEnd(10)} REASON`);
   console.log("-".repeat(136));
   for (const r of rows) {
     const st = readLoopState(bindingArtifactDir(r.id, ARTIFACTS_ROOT));
@@ -936,11 +801,10 @@ function cmdLs(): void {
       ? `${st.auto_review.status}(R${st.auto_review.round})`
       : "-";
     const mr = r.mr_iid ? `!${r.mr_iid}` : "-";
-    const app = r.is_app === 1 ? "1" : (r.is_app === 0 ? "0" : "?");
     const reason = r.fail_reason || (r.needs_human ? "needs_human" : "");
     console.log(
       `${String(r.id).padEnd(5)} ${String(r.ident).padEnd(24)} ${String(r.repo_name).padEnd(20)} `
-      + `${String(r.status).padEnd(10)} ${phase.padEnd(16)} ${auto.padEnd(16)} ${mr.padEnd(7)} ${app.padEnd(4)} ${String(r.ws ?? "").padEnd(10)} ${reason}`);
+      + `${String(r.status).padEnd(10)} ${phase.padEnd(16)} ${auto.padEnd(16)} ${mr.padEnd(7)} ${String(r.platform_hint).padEnd(14)} ${String(r.ws ?? "").padEnd(10)} ${reason}`);
   }
 }
 
@@ -967,8 +831,7 @@ function cmdReports(bindingId: number): void {
   console.log(`Binding #${row.id} (${row.ident}) status=${row.status} trunk=${row.trunk || "-"} `
     + `needs_human=${row.needs_human ?? 0} fail_reason=${row.fail_reason || "-"}`);
   if (st) {
-    console.log(`协议状态: phase=${st.phase} round=${st.round}/${st.max_rounds} attempt=${st.attempt} `
-      + `errors=${st.error_count}/${st.max_errors} worker=${st.worker_terminal_id || "-"} reviewer=${st.reviewer_terminal_id || "-"}`);
+    console.log(`协议状态: phase=${st.phase} round=${st.round} 主控=${st.worker_terminal_id || "-"}`);
     if (st.idle_window) {
       const iw = st.idle_window;
       console.log(`空闲窗口: timeout=${iw.timeout_sec}s deadline=${new Date(iw.deadline_at * 1000).toISOString()} `
@@ -977,8 +840,8 @@ function cmdReports(bindingId: number): void {
     if (st.mr_fix) {
       const mf = st.mr_fix;
       console.log(
-        `MR 返修批次: ${mf.batch_id} mode=${mf.mode} status=${mf.status} round=${mf.round || 0}/${mf.max_rounds || "-"} `
-        + `attempt=${mf.attempt || 0} base=${mf.baseline_sha || "-"} sha=${mf.commit_sha || "-"}`,
+        `MR 返修批次: ${mf.batch_id} mode=${mf.mode} status=${mf.status} round=${mf.round || 0} `
+        + `base=${mf.baseline_sha || "-"} sha=${mf.commit_sha || "-"}`,
       );
     }
     if (st.delivery) {
@@ -1007,7 +870,7 @@ function cmdReports(bindingId: number): void {
   if (artifacts.batches.length) {
     console.log(`\nMR 批次文件 (${artifacts.batches.length}):`);
     for (const bat of artifacts.batches) {
-      console.log(`- ${bat.batch_id} mode=${bat.mode} status=${bat.status} round=${bat.round || 0}/${bat.max_rounds || "-"}`);
+      console.log(`- ${bat.batch_id} mode=${bat.mode} status=${bat.status} round=${bat.round || 0}`);
     }
   }
   if (artifacts.resumeContext) {
@@ -1050,7 +913,7 @@ function cmdRetry(bindingId: number): void {
   const row = getBinding(db, bindingId);
   if (!row) { console.error(`未找到绑定 ID: ${bindingId}`); process.exit(1); }
   if (row.status === "working" || row.status === "publishing") {
-    console.error(`绑定 ${bindingId} 正在 ${row.status}，如需终止请先 hc kill ${row.hc_session}`);
+    console.error(`绑定 ${bindingId} 正在 ${row.status}，暂不能重试` + (row.status === "working" ? `，如需停止请执行 herdr-ctl stop ${bindingId}` : ""));
     process.exit(1);
   }
   cleanupResources(row, true);
@@ -1086,7 +949,7 @@ async function cmdSync(): Promise<void> {
   initDb();
   const fixed = await syncMrStates(GITLAB_URL, GITLAB_TOKEN);
   console.log(fixed < 0 ? "[sync] GitLab 未配置，跳过"
-    : fixed === 0 ? "[sync] 所有 mr_open 绑定与 GitLab 状态一致，无需修正"
+    : fixed === 0 ? "[sync] 所有 活跃 MR 绑定与 GitLab 状态一致，无需修正"
     : `[sync] 已对账修正 ${fixed} 条绑定`);
 }
 
@@ -1095,6 +958,10 @@ function main(): void {
   const [cmd, idStr] = args;
   if (!cmd || cmd === "-h" || cmd === "--help") {
     console.log(readmeText());
+    return;
+  }
+  if (cmd === "dispatch") {
+    cmdDispatch(args.slice(1), openDb).catch(e => { console.error("[dispatch-error]", e.message); process.exit(1); });
     return;
   }
   if (cmd === "review") {
@@ -1106,6 +973,20 @@ function main(): void {
     return;
   }
   const id = Number(idStr);
+  if ((cmd === "resume" || cmd === "stop") && Number.isSafeInteger(id) && id > 0 &&
+    (args.length === 2 || (args.length === 4 && args[2] === (cmd === "stop" ? "--reason" : "--note")))) {
+    const db = openDb();
+    try {
+      const action = cmd === "stop" ? stopBinding : resumeBinding;
+      console.log(JSON.stringify(action(db, id, args[3])));
+    } catch (e) {
+      console.error(`[${cmd}-error]`, e instanceof Error ? e.message : String(e));
+      process.exitCode = 1;
+    } finally {
+      db.close();
+    }
+    return;
+  }
   if (cmd === "ls") { cmdLs(); return; }
   if (cmd === "sync") {
     cmdSync().catch(e => { console.error("[sync-error]", e); process.exit(1); });
@@ -1115,19 +996,22 @@ function main(): void {
     ({ reports: cmdReports, rounds: cmdReports, log: cmdLog, retry: cmdRetry, clean: cmdClean } as any)[cmd](id);
     return;
   }
-  console.error("参数错误。用法: herdr-ctl <ls | sync | reports <id> | log <id> | retry <id> | clean <id> | review ... | mr ...>");
+  console.error("参数错误。", readmeText());
   process.exit(1);
 }
 
 function readmeText(): string {
-  return `用法: herdr-ctl <ls | sync | reports <id> | log <id> | retry <id> | clean <id> | review ... | mr ...>
+  return `用法: herdr-ctl <ls | sync | reports <id> | log <id> | retry <id> | clean <id> | stop <id> [--reason "..."] | resume <id> [--note "..."] | dispatch ... | review ... | mr ...>
   ls              最近 20 条绑定、状态与协议阶段
-  sync            MR 状态对账：mr_open 绑定与 GitLab 实际状态不符的补收尾
+  sync            MR 状态对账：活跃 MR 绑定与 GitLab 实际状态不符的补收尾
   reports <id>    查看工单目录中的验收状态、报告与归档日志（rounds 为兼容别名）
   log <id>        读取该绑定对应 hc 会话的最后 120 行日志
-  retry <id>      归档日志并清理旧现场（会话树/worktree/分支/模拟器）后重新入队
+  retry <id>      归档日志并清理旧现场（会话树/worktree/分支/设备锁）后重新入队
   clean <id>      放弃该任务：归档日志并清理后标为 closed
-  review <subcmd> 验收协议 CLI（零 SQLite 读写，供 plane-worker 调用）
+  stop <id> [--reason "..."]  取消排队或停止主控和 Worker，保留本地修改供 resume 续接
+  resume <id> [--note "..."]  从 blocked 保留的本地提交续接主控
+  dispatch list | children | run <template> <read|write|verify> --binding <id>
+  review <subcmd> 验收协议 CLI（零 SQLite 读写，供主控调用）
   mr <subcmd>     GitLab MR 操作：create / comment / resume / merge / request-changes / escalate
   mr resume --binding <id>  人工处理后恢复原 MR 独立审核`;
 }

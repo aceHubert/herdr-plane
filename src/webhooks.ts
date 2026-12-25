@@ -13,7 +13,7 @@ import {
 import { enqueueWorkBinding } from "./enqueue";
 import { handleGitlabMrEvent, handleGitlabNoteEvent } from "./gitlab";
 import { log } from "./log";
-import { normalizeLabelNames } from "./plane";
+import { canDispatchPlaneItem, normalizeLabelNames } from "./plane";
 
 function safeEqualStr(a: string, b: string): boolean {
   const ab = Buffer.from(a), bb = Buffer.from(b);
@@ -73,20 +73,18 @@ async function processPlane(body: any, wsKey: string): Promise<void> {
     || (event === "issue" && ["create", "update", "created", "updated"].includes(action));
   if (!isWorkItem) return;
 
-  // 已完成工单（含被置 Done 触发的 update 事件）不再派发
-  if (data?.state?.group === "completed") return;
-
   const projectId = data.project ?? data.project_id ?? "";
   // 本地筛选：未通过的工单直接丢弃，不再查询标签（省一次 Plane API 调用）
   if (!matchWebhookFilter(projectId)) {
     if (LOG_RAW_PAYLOAD) log(`[plane-skip] ws=${wsKey} project=${projectId || "(空)"} 未通过 PLANE_WEBHOOK_FILTER`);
     return;
   }
-  const labelNames = await normalizeLabelNames(wsKey, projectId, data.labels ?? []);
-  if (!labelNames.has(TARGET_LABEL)) return;
   const isCreated = event === "workitem.created" || ["create", "created"].includes(action);
   const labelsChanged = !prev || Object.keys(prev).length === 0 || "labels" in prev || "label_ids" in prev;
   if (!(isCreated || labelsChanged)) return;
+  if (!(await canDispatchPlaneItem(wsKey, projectId, data))) return;
+  const labelNames = await normalizeLabelNames(wsKey, projectId, data.labels ?? []);
+  if (!labelNames.has(TARGET_LABEL)) return;
   await enqueueWorkBinding({
     work_item_id: data.id ?? body.entity_id ?? "unknown",
     seq_id: data.sequence_id ?? data.seq_id,

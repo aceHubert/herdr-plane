@@ -11,7 +11,7 @@ test("db：initDb 建表及 dbRun/dbGet/dbAll 基本读写", () => {
     initDb();
     const r = dbRun(
       "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      "wi-1", "p-1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-worker", 100
+      "wi-1", "p-1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator", 100
     );
     const id = Number(r.lastInsertRowid);
     const row = dbGet("SELECT id, ident, status, needs_human FROM work_bindings WHERE id = ?", id);
@@ -24,7 +24,7 @@ test("db：initDb 建表及 dbRun/dbGet/dbAll 基本读写", () => {
   );
   assert.equal(res.exitCode, 0, res.stderr);
   const d = res.json();
-  assert.deepEqual(d.ACTIVE_STATUSES, ["queued", "working", "publishing", "mr_open"]);
+  assert.deepEqual(d.ACTIVE_STATUSES, ["queued", "working", "publishing", "mr_open", "blocked"]);
   assert.deepEqual(d.row, { id: 1, ident: "demo-1", status: "queued", needs_human: 0 });
   assert.equal(d.missing, null);
   assert.deepEqual(d.notes, [{ author: "alice", note: "@plane fix", handled: 0 }]);
@@ -54,7 +54,7 @@ test("db：从旧版表结构（user_version=0 且 status='running'）迁移到 
         created_at REAL NOT NULL
       );
       INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at)
-      VALUES ('wi-old', 'p1', 'old-1', 'old', '/r', '/w', 'feat/old-1', 'plane-old-1', 'plane-worker', 'running', 500);
+      VALUES ('wi-old', 'p1', 'old-1', 'old', '/r', '/w', 'feat/old-1', 'plane-old-1', 'plane-orchestrator', 'running', 500);
     `);
     legacy.close();
 
@@ -94,7 +94,7 @@ test("db：user_version=2 的库升级后补上停摆计时两列，已有绑定
       initDb();
       dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        "wi-v2", "p1", "v2-1", "demo", "/r", "/w", "feat/v2-1", "plane-v2-1", "plane-worker", "working", 500
+        "wi-v2", "p1", "v2-1", "demo", "/r", "/w", "feat/v2-1", "plane-v2-1", "plane-orchestrator", "working", 500
       );
       `,
       { QUEUE_DB: dbPath },

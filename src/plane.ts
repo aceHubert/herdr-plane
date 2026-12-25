@@ -29,7 +29,7 @@ export function wsApiCfg(wsKey: string): WsCfg | null {
 const PROJECT_INFO_CACHE = new Map<string, { name: string; description: string }>();   // "ws:projectId" -> {name, description}
 const LABEL_MAP_CACHE = new Map<string, Map<string, string>>(); // "ws:projectId" -> uuid->name
 const DONE_STATE_CACHE = new Map<string, string>();    // "ws:projectId" -> completed state uuid
-const STATE_GROUP_CACHE = new Map<string, Map<string, string>>(); // "ws:projectId" -> stateId -> group
+const STATE_GROUP_CACHE = new Map<string, { groups: Map<string, string>; names: Map<string, string> }>();
 const MEMBER_MAP_CACHE = new Map<string, Map<string, string>>();  // "ws" -> userId -> displayName
 
 const UUID_RE = /^[0-9a-f-]{32,36}$/i;
@@ -224,19 +224,45 @@ export async function getPlaneDoneStateId(wsKey: string, projectId: string): Pro
 /** project states 的 id -> group 映射（按项目缓存，与 getPlaneDoneStateId 同源接口） */
 export async function planeStateGroupMap(wsKey: string, projectId: string): Promise<Map<string, string> | null> {
   const key = ck(wsKey, projectId);
-  let m = STATE_GROUP_CACHE.get(key);
-  if (m) return m;
+  const cached = STATE_GROUP_CACHE.get(key);
+  if (cached) return cached.groups;
   const cfg = wsApiCfg(wsKey);
   if (!cfg) return null;
   try {
     const { data } = await planeApi(cfg, `/api/v1/workspaces/${cfg.slug}/projects/${projectId}/states/`);
     const rows = Array.isArray(data) ? data : (data?.results ?? []);
-    m = new Map(rows.map((st: any) => [st.id, st.group]));
-    STATE_GROUP_CACHE.set(key, m);
-    return m;
+    const groups = new Map<string, string>();
+    const names = new Map<string, string>();
+    for (const state of rows) {
+      if (!state?.id) continue;
+      if (state.group) groups.set(state.id, state.group);
+      if (state.name) names.set(state.id, state.name);
+    }
+    STATE_GROUP_CACHE.set(key, { groups, names });
+    return groups;
   } catch {
     return null;
   }
+}
+
+/** 仅在开始前派发。巡检按项目预取状态表，传入 null 表示查询失败，避免逐单重试。 */
+export async function canDispatchPlaneItem(
+  wsKey: string,
+  projectId: string,
+  item: { id?: string; state?: string | { id?: string; name?: string; group?: string } | null; state_id?: string },
+  groups?: Map<string, string> | null,
+): Promise<boolean> {
+  const state = typeof item.state === "string" ? { id: item.state } : item.state;
+  const id = state?.id || item.state_id;
+  let group = state?.group;
+  if (!group && id && projectId) {
+    if (groups === undefined) groups = await planeStateGroupMap(wsKey, projectId);
+    group = groups?.get(id);
+  }
+  if (group === "backlog" || group === "unstarted" || group === "triage") return true;
+  const name = state?.name || (id && STATE_GROUP_CACHE.get(ck(wsKey, projectId))?.names.get(id)) || id || "unknown";
+  log(`[plane-skip] ws=${wsKey} project=${projectId} item=${item.id || "unknown"} state=${name} group=${group || "unknown"}`);
+  return false;
 }
 
 /** 单条工单的 state group（查不到返回 null） */

@@ -20,7 +20,7 @@ test("herdr-ctl mr create：从 binding 读取分支，并用开发角色 GITLAB
       const inserted = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-1", "p1", "DEMO-1", "demo", "/repo", "/worktree", "feat/demo-1",
-        "plane-demo-1", "plane-worker", 77, "working", 1, "main",
+        "plane-demo-1", "plane-orchestrator", 77, "working", 1, "main",
       );
       const calls = [];
       globalThis.fetch = async (url, init) => {
@@ -32,11 +32,15 @@ test("herdr-ctl mr create：从 binding 读取分支，并用开发角色 GITLAB
         });
         return Response.json({ iid: 12, web_url: "https://gitlab.example.invalid/team/demo/-/merge_requests/12", project_id: 77 }, { status: 201 });
       };
-      const result = await executeMrCommand([
+      const command = [
         "create", "--binding", String(inserted.lastInsertRowid),
         "--title", "feat(DEMO-1): demo", "--description-file", ${JSON.stringify(descriptionFile)},
-      ]);
-      console.log(JSON.stringify({ result, calls }));
+      ];
+      dbRun("UPDATE work_bindings SET status = 'blocked' WHERE id = ?", inserted.lastInsertRowid);
+      const blocked = await executeMrCommand(command);
+      dbRun("UPDATE work_bindings SET status = 'working' WHERE id = ?", inserted.lastInsertRowid);
+      const result = await executeMrCommand(command);
+      console.log(JSON.stringify({ result, blocked, calls }));
       `,
       {
         QUEUE_DB: dbPath,
@@ -48,6 +52,8 @@ test("herdr-ctl mr create：从 binding 读取分支，并用开发角色 GITLAB
     );
     assert.equal(res.exitCode, 0, res.stderr);
     const data = res.json();
+    assert.equal(data.blocked.exitCode, 1);
+    assert.match(data.blocked.payload.error, /交付受阻/);
     assert.equal(data.result.exitCode, 0, JSON.stringify(data.result));
     assert.equal(data.result.payload.action, "created");
     assert.equal(data.result.payload.iid, 12);
@@ -80,7 +86,7 @@ test("herdr-ctl mr create：409 时复用已有 opened MR", () => {
       const inserted = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, status, created_at, trunk) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-2", "p1", "DEMO-2", "demo", "/repo", "/worktree", "feat/demo-2",
-        "plane-demo-2", "plane-worker", 88, "working", 1, "main",
+        "plane-demo-2", "plane-orchestrator", 88, "working", 1, "main",
       );
       const calls = [];
       globalThis.fetch = async (url, init) => {

@@ -253,7 +253,8 @@ async function explainFailure(err: RequestError, base: BaseUrl, opts: TestOption
 
 /** 并发池的占用。 */
 export interface Pool {
-  used: number;
+  /** 尚未拿到会话快照时占用未知。 */
+  used: number | null;
   max: number;
 }
 
@@ -270,19 +271,21 @@ export interface SessionNode {
   signal: number | null;
   agent: string | null;
   template: string | null;
+  job: string | null;
+  access: string | null;
+  rev: string | null;
   children: SessionNode[];
 }
 
-/** 工单的验收循环状态（工单目录里的 state.json 摘要）。 */
+/** 主控验收与交付状态（工单目录里的 state.json 摘要）。 */
 export interface LoopState {
   phase: string;
   round: number | null;
-  attempt: number | null;
-  max_rounds: number | null;
+  last_acceptance: { round: number; verdict: string; sha: string } | null;
   worker_terminal_id: string | null;
-  reviewer_terminal_id: string | null;
   idle_window: { deadline_at: number; recycled_at?: number | null } | null;
-  mr_fix: { status: string; round?: number | null; max_rounds?: number | null } | null;
+  worktree_recycled_at?: number | null;
+  mr_fix: { status: string; round?: number | null } | null;
   auto_review: {
     status: string;
     round?: number | null;
@@ -306,8 +309,6 @@ export interface Binding {
   mr_iid: number | null;
   mr_url: string | null;
   work_url?: string | null;
-  /** 1 是 App 项目，0 是普通项目，null 表示还没识别出来。 */
-  is_app: number | null;
   platform_hint: string | null;
   prompt_title: string | null;
   hc_session: string | null;
@@ -328,6 +329,7 @@ export interface Binding {
   blocked_terminals: string[];
   /** 会话是否还活着；守护进程没看过时为 null。 */
   live: boolean | null;
+  /** 终端正在等待输入。交付受阻由工单 status === "blocked" 表示。 */
   blocked: boolean;
   loop_state: LoopState | null;
   report_count: number;
@@ -349,7 +351,7 @@ export interface Snapshot {
   maxRunSec: number;
   maxWorkingSec: number;
   pollIntervalSec: number;
-  pools: { app?: Pool; general?: Pool; mergeReview?: Pool };
+  pools: { working: Pool; mergeReview: Pool };
   counts: Record<string, number>;
   bindings: Binding[];
   page: number;
@@ -486,7 +488,7 @@ export function reportsText(data: ReportsResponse): string {
       `fail_reason: ${b.fail_reason || "-"}\n` +
       `MR: ${b.mr_iid ? "!" + b.mr_iid + " " + (b.mr_url || "") : "-"}`,
   );
-  if (data.resumeContext) parts.push(`=== 续接记录 (resume-context.json) ===\n` + JSON.stringify(data.resumeContext, null, 2));
+  if (data.resumeContext) parts.push(`=== 续接记录 (resume.json) ===\n` + JSON.stringify(data.resumeContext, null, 2));
   if (data.state) parts.push(`=== 协议状态 (state.json) ===\n` + JSON.stringify(data.state, null, 2));
   if (data.reviewNotes && data.reviewNotes.length) {
     const noteLines = data.reviewNotes.map((n) =>

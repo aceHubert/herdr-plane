@@ -21,16 +21,16 @@ fi
       initDb();
       const id = Number(dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, trunk, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        "wi", "p1", "demo-1", "demo", "/repo", process.env.TMPDIR, "feat/demo-1", "main", "plane-demo-1", "plane-worker", 7, 12, "mr_open", 1,
+        "wi", "p1", "demo-1", "demo", "/repo", process.env.TMPDIR, "feat/demo-1", "main", "plane-demo-1", "plane-orchestrator", 7, 12, "mr_open", 1,
       ).lastInsertRowid);
       const dir = bindingArtifactDir(id);
       const state = initLoopState(dir, {
         bindingId: id, ident: "demo-1", trunk: "main", branch: "feat/demo-1", worktreePath: process.env.TMPDIR,
-        reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+
       });
       const oldSha = "a".repeat(40), newSha = "b".repeat(40);
       state.phase = "delivered";
-      state.delivery = { sha: oldSha, verdict: "pass", needs_human: false, round: 1, report_path: "", prepared_at: 1000 };
+      state.delivery = { sha: oldSha, verdict: "pass", round: 1, report_path: "", prepared_at: 1000 };
       writeLoopState(dir, state);
       ensureAutoReviewReady(dir, { sha: oldSha, now: 1000 });
       const mr = {

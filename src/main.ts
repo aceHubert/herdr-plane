@@ -46,8 +46,10 @@ import { handleGitlab, handlePlane } from "./webhooks";
 import { workerLoop } from "./orchestrator";
 import { apiLogHandler, apiReportsHandler, dashboardPage, parseStatusQuery, sseHandler, statusSnapshot } from "./web/dashboard";
 import { createStatusWs } from "./web/status-ws";
+import workerProtocol from "../templates/protocol/worker-protocol.md" with { type: "text" };
 
 function main(): void {
+  if (!workerProtocol.trim()) throw new Error("内置 Worker 协议为空，请检查模板并重新构建");
   const missing: string[] = [];
   if (!PLANE_URL) missing.push("PLANE_URL");
   if (WORKSPACES.size === 0) {

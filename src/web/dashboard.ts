@@ -12,24 +12,20 @@ import {
   AUTO_MERGE_MAX_ROUNDS,
   AUTO_MERGE_REVIEW_TIMEOUT_SEC,
   HC,
-  MAX_APP_CONCURRENT,
-  MAX_GENERAL_CONCURRENT,
+  MAX_CONCURRENT,
   MAX_MERGE_REVIEW_CONCURRENT,
   MAX_WORKING_SECONDS,
   PLANE_URL,
   POLL_INTERVAL,
   WORKSPACES,
 } from "../config";
-import { dbAll, dbGet } from "../db";
+import { ACTIVE_STATUSES, dbAll, dbGet, queueDb } from "../db";
 import {
   HC_SNAPSHOT,
   buildSessionTree,
-  buildSubtreeById,
   flattenSessionTree,
   hcLsAll,
   hcReadLog,
-  makeAccName,
-  makeMergeReviewName,
   type HcTerminal,
 } from "../hc";
 import {
@@ -38,7 +34,7 @@ import {
   readArchivedLog,
   readLoopState,
 } from "../review_protocol";
-import { slotReleased } from "../stall";
+import { autoReviewTerminal, usedSlots } from "../orchestrator-session";
 
 const BOOT_AT = Date.now();
 
@@ -49,7 +45,6 @@ export function dashboardPage(): Response {
 /** 分页/过滤查询（/api/status 与 /api/events 共用）：page 从 1 起，status 支持 active 或具体状态键。 */
 export type StatusQuery = { page?: number; status?: string; pageSize?: number };
 
-const ACTIVE_STATUSES = ["queued", "working", "publishing", "mr_open"];
 const KNOWN_STATUSES = new Set([...ACTIVE_STATUSES, "merged", "failed", "timeout", "closed"]);
 
 export function parseStatusQuery(req: Request): StatusQuery {
@@ -71,9 +66,10 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
   const counts: Record<string, number> = {};
   for (const r of dbAll("SELECT status, COUNT(*) AS c FROM work_bindings GROUP BY status")) counts[r.status] = r.c;
 
-  const terminals: HcTerminal[] = injectedTerminals !== undefined
-    ? (injectedTerminals ?? [])
-    : (HC_SNAPSHOT.at > 0 ? HC_SNAPSHOT.terminals : (hcLsAll() ?? []));
+  const snapshot = injectedTerminals !== undefined
+    ? injectedTerminals
+    : (HC_SNAPSHOT.at > 0 ? HC_SNAPSHOT.terminals : hcLsAll());
+  const terminals = snapshot ?? [];
 
   const liveSet = new Set<string>();
   for (const t of terminals) {
@@ -82,23 +78,18 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
     liveSet.add(t.address);
   }
 
-  // 与调度器一致：停摆满 STALL_RELEASE_SEC 的 working 绑定已释放并发槽，不计入占用
-  const workingRows = dbAll("SELECT is_app, hc_session, stall_since FROM work_bindings WHERE status = 'working'");
-  const pooled = (r: any) => (
-    (injectedTerminals !== undefined || HC_SNAPSHOT.at > 0) ? liveSet.has(r.hc_session) : true
-  ) && !slotReleased(r, Date.now() / 1000);
+  // 首次查询失败时占用未知。成功取得空列表才表示没有存活的会话。
   const pools = {
-    app: { used: workingRows.filter(r => r.is_app && pooled(r)).length, max: MAX_APP_CONCURRENT },
-    general: { used: workingRows.filter(r => !r.is_app && pooled(r)).length, max: MAX_GENERAL_CONCURRENT },
+    working: {
+      used: snapshot === null ? null : usedSlots(queueDb(), liveSet, Date.now() / 1000),
+      max: MAX_CONCURRENT,
+    },
     mergeReview: {
-      used: dbAll("SELECT id, ident FROM work_bindings WHERE status = 'mr_open'").filter((r: any) => {
+      used: snapshot === null ? null : dbAll(
+        "SELECT id FROM work_bindings WHERE status = 'mr_open' AND needs_human = 0",
+      ).filter(r => {
         const ar = readLoopState(bindingArtifactDir(r.id))?.auto_review;
-        if (ar?.status !== "running") return false;
-        const tree = buildSubtreeById(
-          terminals,
-          ar.reviewer_terminal_id || makeMergeReviewName(r.ident, r.id),
-        );
-        return tree?.state === "live";
+        return ar?.status === "running" && autoReviewTerminal(terminals, ar, r)?.state === "live";
       }).length,
       max: MAX_MERGE_REVIEW_CONCURRENT,
     },
@@ -122,7 +113,7 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
   const rawBindings = dbAll(`
     SELECT wb.id, wb.ident, wb.repo_name, wb.plane_workspace AS ws, wb.plane_project_id, wb.work_item_id,
            wb.status, wb.mr_iid, wb.mr_url,
-           wb.is_app, wb.platform_hint, wb.prompt_title, wb.hc_session, wb.trunk, wb.worktree_path,
+           wb.platform_hint, wb.prompt_title, wb.hc_session, wb.trunk, wb.worktree_path,
            wb.fail_reason, wb.needs_human, wb.working_started_at, wb.started_at, wb.created_at,
            wb.stalled_seconds, wb.stall_since,
            (SELECT COUNT(*) FROM review_notes rn WHERE rn.binding_id = wb.id AND rn.handled = 0) AS pending_notes
@@ -136,12 +127,10 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
       : null;
     const dir = bindingArtifactDir(r.id);
     const loopState = readLoopState(dir);
+    const last = (loopState?.mr_fix ?? loopState)?.history?.at(-1);
     const artifacts = listBindingArtifacts(dir);
-    const sessionTree = buildSessionTree(terminals, r.hc_session, loopState?.worker_terminal_id);
-    const autoReviewTree = buildSubtreeById(
-      terminals,
-      loopState?.auto_review?.reviewer_terminal_id || makeMergeReviewName(r.ident, r.id),
-    );
+    const sessionTree = buildSessionTree(terminals, r.hc_session, loopState?.worker_terminal_id, r.id);
+    const autoReviewTree = autoReviewTerminal(terminals, loopState?.auto_review, r);
     const blockedTerminals = [
       ...flattenSessionTree(sessionTree),
       ...flattenSessionTree(autoReviewTree),
@@ -168,14 +157,11 @@ export function statusSnapshot(query: StatusQuery = {}, injectedTerminals?: HcTe
         ? {
             phase: loopState.phase,
             round: loopState.round,
-            attempt: loopState.attempt,
-            error_count: loopState.error_count,
-            max_rounds: loopState.max_rounds,
-            review_template: loopState.review_template,
+            last_acceptance: last ? { round: last.round, verdict: last.verdict, sha: last.sha } : null,
             worker_terminal_id: loopState.worker_terminal_id,
-            reviewer_terminal_id: loopState.reviewer_terminal_id,
             delivery: loopState.delivery,
             idle_window: loopState.idle_window ?? null,
+            worktree_recycled_at: loopState.worktree_recycled_at ?? null,
             mr_fix: loopState.mr_fix ?? null,
             auto_review: loopState.auto_review ?? null,
             last_passed_sha: loopState.last_passed_sha || "",
@@ -276,12 +262,12 @@ export function apiLogHandler(req: Request): Response {
   const loopState = readLoopState(dir);
 
   const target = terminalParam
-    || (targetParam === "acc"
-      ? (loopState?.reviewer_terminal_id || makeAccName(row.ident, row.id))
-      : targetParam === "auto"
-        ? (loopState?.auto_review?.reviewer_terminal_id || makeMergeReviewName(row.ident, row.id))
-        : (loopState?.worker_terminal_id || row.hc_session));
-  const explicitTarget = Boolean(terminalParam || targetParam === "acc" || targetParam === "auto");
+    || (targetParam === "auto"
+      ? (autoReviewTerminal(HC_SNAPSHOT.terminals, loopState?.auto_review, row)?.address
+        || loopState?.auto_review?.reviewer_terminal_id || "")
+      : (loopState?.worker_terminal_id || row.hc_session));
+  const explicitTarget = Boolean(terminalParam || targetParam === "auto");
+  if (!target) return Response.json({ error: "terminal not found" }, { status: 404 });
 
   const r = hcReadLog(target, 200);
   if (r.code === 0 && r.text) {

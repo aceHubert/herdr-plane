@@ -15,16 +15,16 @@ exit 0
 function setup(ident: string, status = "mr_open") {
   return `
     var ins = dbRun(
-      "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, is_app, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT INTO work_bindings (work_item_id, plane_project_id, plane_workspace, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, prompt_title, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       "wi-${ident}", "p1", "ws", "${ident}", "demo", "/r", process.env.TMPDIR, "feat/${ident}",
-      "plane-${ident}", "plane-worker", "需求 ${ident}", 0, 7, 12,
+      "plane-${ident}", "plane-orchestrator", "需求 ${ident}", 7, 12,
       "https://gl/mr/12", "${status}", 1
     );
     var id = Number(ins.lastInsertRowid);
     var dir = bindingArtifactDir(id);
     initLoopState(dir, {
       bindingId: id, ident: "${ident}", trunk: "main", branch: "feat/${ident}",
-      worktreePath: process.env.TMPDIR, reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+      worktreePath: process.env.TMPDIR,
     });
   `;
 }

@@ -17,15 +17,16 @@ export function completeMrFix(row: any, state: ReviewLoopState, now: number, ena
     "SELECT 1 FROM review_notes WHERE binding_id = ? AND handled = 1 AND author NOT IN ('', 'merge-reviewer') "
     + "AND note NOT LIKE '[Agent]%' AND note != ? AND id IN (SELECT value FROM json_each(?)) LIMIT 1",
   ).get(row.id, RESUME_COMMENT, JSON.stringify(batch.note_ids));
-  const resume = Boolean(enabled && row.needs_human && byHuman && sha && sha === state.last_passed_sha);
+  // 人工评论返修已通过，解除阻塞不依赖是否启用自动合并。
+  const resolved = Boolean(row.needs_human && byHuman && sha && sha === state.last_passed_sha);
   return db.transaction(() => {
     const fresh = db.query(
       "UPDATE work_bindings SET status = 'mr_open', needs_human = CASE WHEN ? THEN 0 ELSE needs_human END, "
       + "fail_reason = CASE WHEN needs_human = 0 OR ? THEN '' ELSE fail_reason END "
       + "WHERE id = ? AND status = 'working' RETURNING *",
-    ).get(Number(resume), Number(resume), row.id) as any;
+    ).get(Number(resolved), Number(resolved), row.id) as any;
     if (fresh && !fresh.needs_human) {
-      ensureAutoReviewReady(bindingArtifactDir(row.id), { sha: sha || state.delivery?.sha, now, reset: true, resume });
+      ensureAutoReviewReady(bindingArtifactDir(row.id), { sha: sha || state.delivery?.sha, now, reset: true, resume: enabled && resolved });
     }
     return fresh;
   }).immediate();
@@ -82,7 +83,7 @@ export async function resumeAutoReview(db: Database, binding: number, opts: Opti
   if (!row.needs_human && ar?.status !== "aborted" && ar?.status !== "needs_human") {
     return { ok: true as const, binding, skipped: true, reason: "already_active" };
   }
-  // 首次交付已置人工标记，调度器可能晚于评论才将 waiting 改为 aborted。
+  // 人工接手后仍有人工标记，调度器可能晚于评论才将 waiting 改为 aborted。
   const paused = Math.max(row.created_at, state.delivery?.prepared_at ?? 0, batch?.completed_at ?? 0,
     ar?.abort_reason === "binding_needs_human" ? ar.ready_at : ar?.finished_at ?? 0, ar?.resumed_at ?? 0);
   if (opts.commentAt != null && opts.commentAt <= paused) return reject("stale_comment", "恢复评论早于本次人工介入");

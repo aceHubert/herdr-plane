@@ -4,15 +4,10 @@
 负责人：{{work.assignee}}
 {{/hasAssignee}}
 工单：[{{work.ident}}]({{work.url}})
-MR：[!{{mr.iid}}]({{mr.url}})　{{branch}} → {{trunk}}　提交 {{commit.shortSha}}
+MR：[!{{mr.iid}}]({{mr.url}})　{{branch}} → {{trunk}}{{#hasCommit}}　提交 {{commit.shortSha}}{{/hasCommit}}
+{{#hasDelivery}}
+✅ 主控验收第 {{review.round}} 轮通过。
+{{/hasDelivery}}
 {{#needsHuman}}
-❌ 阶段：{{stage}}第 {{review.round}} 轮未通过（需人工审查，跳过自动合并）
-{{#hasReviewIssues}}
-问题摘要：
-{{review.issues}}
-{{/hasReviewIssues}}
-详情见 MR 描述，排查：`herdr-ctl reports {{binding.id}}`
-{{/needsHuman}}
-{{^needsHuman}}
-✅ 验收第 {{review.round}} 轮通过。
+需人工审查，跳过自动合并。查看报告：`herdr-ctl reports {{binding.id}}`
 {{/needsHuman}}

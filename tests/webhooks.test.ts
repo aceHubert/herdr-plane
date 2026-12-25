@@ -187,6 +187,57 @@ test("handlePlane：PLANE_WEBHOOK_FILTER——未通过筛选的工单不入队�
   assert.deepEqual(d.labelQueries, ["proj-1"]);
 });
 
+test("handlePlane：仅派发未开始分组，状态 ID 回查项目状态，缺失或解析失败不入队", () => {
+  const res = runIsolated(`
+    import { createHmac } from "node:crypto";
+    import { initDb, dbAll } from "./src/db.ts";
+    import { handlePlane } from "./src/webhooks.ts";
+    initDb();
+    const queries = [];
+    globalThis.fetch = async url => {
+      if (url.endsWith("/labels/")) return Response.json([]);
+      queries.push(url);
+      if (url.endsWith("/projects/broken/states/")) return new Response("", { status: 503 });
+      return Response.json({ results: [
+        { id: "s1", name: "待处理", group: "unstarted" },
+        { id: "s2", name: "已取消", group: "cancelled" },
+      ] });
+    };
+    const send = async (id, state, project = "p") => {
+      const body = JSON.stringify({ event: "workitem.updated",
+        data: { id, project, state, labels: ["agent-ready", "repo:demo"] } });
+      const signature = createHmac("sha256", "test").update(body).digest("hex");
+      await handlePlane(new Request("http://localhost/webhooks/plane", {
+        method: "POST", body, headers: { "x-plane-signature": signature },
+      }), "ws");
+      await Bun.sleep(0);
+    };
+    for (const group of ["backlog", "unstarted", "triage", "started", "completed", "cancelled", "other"]) {
+      await send(group, { id: "s1", name: "状态-" + group, group });
+    }
+    await send("by-id", "s1");
+    await send("by-object", { id: "s1" });
+    await send("cancel-id", "s2");
+    await send("missing-id", "missing");
+    await send("missing-state", undefined);
+    await send("failed", "s1", "broken");
+    console.log(JSON.stringify({ queries, ids: dbAll("SELECT work_item_id FROM work_bindings ORDER BY id").map(r => r.work_item_id) }));
+  `, {
+    QUEUE_DB: ":memory:", LOG_RAW_PAYLOAD: "0", PLANE_URL: "http://plane.test",
+    PLANE_WORKSPACES: JSON.stringify({ ws: { secret: "test", api_key: "test" } }),
+  });
+  assert.equal(res.exitCode, 0, res.stderr);
+  assert.deepEqual(res.json().ids, ["backlog", "unstarted", "triage", "by-id", "by-object"]);
+  assert.deepEqual(res.json().queries, [
+    "http://plane.test/api/v1/workspaces/ws/projects/p/states/",
+    "http://plane.test/api/v1/workspaces/ws/projects/broken/states/",
+  ]);
+  assert.match(res.stdout, /\[plane-skip\].*state=状态-started group=started/);
+  assert.match(res.stdout, /\[plane-skip\].*state=已取消 group=cancelled/);
+  assert.match(res.stdout, /\[plane-skip\].*project=broken.*group=unknown/);
+  assert.doesNotMatch(res.stdout, /\[plane-error\]/);
+});
+
 test("handleGitlab：x-gitlab-token 常数时间验签（正确、错误、缺失与未配置拒绝）", () => {
   const mkScript = `
     import { handleGitlab } from "./src/webhooks.ts";

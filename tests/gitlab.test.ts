@@ -182,20 +182,20 @@ test("handleGitlabMrEvent 与 handleGitlabNoteEvent：MR 绑定、SHA 校验、�
       `
       import { initDb, dbRun, dbGet, dbAll } from "./src/db.ts";
       import { handleGitlabMrEvent, handleGitlabNoteEvent } from "./src/gitlab.ts";
-      import { bindingArtifactDir, initLoopState, prepareDelivery, startMrFixBatch } from "./src/review_protocol.ts";
+      import { bindingArtifactDir, initLoopState, writeLoopState, startMrFixBatch } from "./src/review_protocol.ts";
 
       initDb();
       const ins = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        "wi-1", "p1", "demo-1", "demo", "/tmp/r", "/tmp/w", "feat/demo-1", "plane-demo-1", "plane-worker", "working", 1
+        "wi-1", "p1", "demo-1", "demo", "/tmp/r", "/tmp/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator", "working", 1
       );
       const id = Number(ins.lastInsertRowid);
       const dir = bindingArtifactDir(id);
-      initLoopState(dir, {
-        bindingId: id, ident: "demo-1", trunk: "main", branch: "feat/demo-1",
-        worktreePath: "", reviewTemplate: "review-worker", maxRounds: 3, maxErrors: 2, reviewTimeoutSec: 300,
+      const state = initLoopState(dir, {
+        bindingId: id, ident: "demo-1", trunk: "main", branch: "feat/demo-1", worktreePath: "",
       });
-      prepareDelivery(dir, { sha: "1234567abcdef", verdict: "pass", needsHuman: false, round: 1, reportPath: "/r.md" });
+      state.delivery = { sha: "1234567abcdef", verdict: "pass", round: 1, report_path: "accept-r1.md", prepared_at: 1 };
+      writeLoopState(dir, state);
 
       // 1. SHA 不一致时拒绑
       await handleGitlabMrEvent({
@@ -279,4 +279,49 @@ test("handleGitlabMrEvent 与 handleGitlabNoteEvent：MR 绑定、SHA 校验、�
     });
     assert.equal(d.afterFixUpdate.status, "working");
   });
+});
+
+test("首次受阻可由人工建 MR，已有 MR 受阻时重投只补元数据", () => {
+  const res = runIsolated(`
+    import { initDb, dbRun, dbGet } from "./src/db.ts";
+    import { handleGitlabMrEvent } from "./src/gitlab.ts";
+    import { bindingArtifactDir, ensureLoopStateForBinding, readLoopState, writeLoopState } from "./src/review_protocol.ts";
+    initDb();
+    dbRun(
+      "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, status, created_at, needs_human, fail_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      "wi", "p1", "demo-1", "demo", "/r", "/w", "feat/demo-1", "plane-demo-1", "plane-orchestrator", "blocked", 1, 1, "设备占用"
+    );
+    const row = () => dbGet("SELECT * FROM work_bindings WHERE id = 1");
+    const dir = bindingArtifactDir(1);
+    const state = ensureLoopStateForBinding(dir, row());
+    state.phase = "blocked";
+    writeLoopState(dir, state);
+    const event = (action, iid) => handleGitlabMrEvent({
+      project: { id: 9, path: "demo" },
+      object_attributes: { action, iid, source_branch: "feat/demo-1", description: "Plane-Binding: 1", url: "https://gl/mr/" + iid },
+    });
+    await event("close", 17);
+    const noMr = row();
+    await event("open", 21);
+    const manual = row();
+    const phase = readLoopState(dir).phase;
+    dbRun("UPDATE work_bindings SET status = 'blocked', fail_reason = '本地未推送', mr_url = '' WHERE id = 1");
+    await event("update", 22);
+    const other = row();
+    await event("update", 21);
+    console.log(JSON.stringify({ noMr, manual, phase, other, blocked: row() }));
+  `, { QUEUE_DB: ":memory:", WORKER_IDLE_TIMEOUT_SECONDS: "900" });
+  assert.equal(res.exitCode, 0, res.stderr);
+  const d = res.json();
+  assert.equal(d.noMr.status, "blocked");
+  assert.equal(d.noMr.mr_iid, null);
+  assert.equal(d.manual.status, "mr_open");
+  assert.equal(d.manual.mr_iid, 21);
+  assert.equal(d.manual.needs_human, 1);
+  assert.equal(d.phase, "delivered");
+  assert.equal(d.other.mr_url, "");
+  assert.equal(d.blocked.mr_url, "https://gl/mr/21");
+  assert.equal(d.blocked.status, "blocked");
+  assert.equal(d.blocked.needs_human, 1);
+  assert.equal(d.blocked.fail_reason, "本地未推送");
 });

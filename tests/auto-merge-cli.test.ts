@@ -32,7 +32,7 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
         const ins = dbRun(
           "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           "wi-" + iid, "p1", "demo-" + iid, "demo", "/r", "/w", "feat/demo-" + iid,
-          "plane-demo-" + iid, "plane-worker", 7, Number(iid),
+          "plane-demo-" + iid, "plane-orchestrator", 7, Number(iid),
           "https://gl/mr/" + iid, "mr_open", 1
         );
         const id = Number(ins.lastInsertRowid);
@@ -40,7 +40,7 @@ test("herdr-ctl mr：merge/request-changes/escalate 写前复核、评论留痕�
         const dir = bindingArtifactDir(id);
         initLoopState(dir, {
           bindingId: id, ident: "demo-" + iid, trunk: "main", branch: "feat/demo-" + iid,
-          worktreePath: "/w", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+          worktreePath: "/w",
         });
         ensureAutoReviewReady(dir, { sha, now: 100 });
         recordAutoReviewDispatch(dir, { sha, round: 1, reviewerTerminalId: "t" + iid, now: 110 });

@@ -136,13 +136,13 @@ test("handleGitlabMrEvent close：联动 auto_review 中止并保留 reviewer �
       initDb();
       const ins = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        "wi-1", "p1", "demo-1", "demo", "/nonexistent/repo", "/nonexistent/wt", "feat/demo-1", "plane-demo-1", "plane-worker", 7, 12, "mr_open", 1
+        "wi-1", "p1", "demo-1", "demo", "/nonexistent/repo", "/nonexistent/wt", "feat/demo-1", "plane-demo-1", "plane-orchestrator", 7, 12, "mr_open", 1
       );
       const id = Number(ins.lastInsertRowid);
       const dir = bindingArtifactDir(id);
       initLoopState(dir, {
         bindingId: id, ident: "demo-1", trunk: "main", branch: "feat/demo-1",
-        worktreePath: "/nonexistent/wt", reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        worktreePath: "/nonexistent/wt",
       });
       ensureAutoReviewReady(dir, { sha: "abc1234", now: 100 });
       recordAutoReviewDispatch(dir, { sha: "abc1234", round: 1, reviewerTerminalId: "t9", now: 110 });

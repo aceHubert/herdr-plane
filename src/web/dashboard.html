@@ -10,7 +10,7 @@
     --bg: #0b0f14; --panel: #121821; --panel-2: #0e141c; --border: #1f2a37;
     --text: #d7dee8; --muted: #7d8a9a; --accent: #58a6ff;
     --queued: #8b949e; --working: #58a6ff; --publishing: #a371f7; --mr: #d29922; --merged: #3fb950;
-    --failed: #f85149; --timeout: #db6d28; --closed: #6e7681;
+    --blocked: #f088b7; --failed: #f85149; --timeout: #db6d28; --closed: #6e7681;
   }
   * { box-sizing: border-box; }
   body {
@@ -65,7 +65,6 @@
   }
   tbody tr:hover { background: rgba(88, 166, 255, .05); }
   tbody tr:last-child td { border-bottom: none; }
-  td .app { color: var(--mr); }
 
   .badge {
     --c: var(--muted);
@@ -83,16 +82,41 @@
   .tree-section + .tree-section { border-top: 1px dashed var(--border); margin-top: 2px; padding-top: 6px; }
   .tree-section-label { color: var(--accent); font-size: 11px; font-weight: 600; }
   .tree-node { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
-  .tree-branch { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .tree-status {
-    padding: 0 6px; border-radius: 999px; font-size: 11px; border: 1px solid var(--border);
+  .session-tree { min-width: 400px; font-size: 12px; }
+  .session-row {
+    display: grid; grid-template-columns: minmax(0, 1fr) 62px 36px 76px;
+    gap: 6px; align-items: center; height: 24px; white-space: nowrap; contain: inline-size;
   }
-  .tree-status.live { color: var(--working); border-color: rgba(88, 166, 255, .45); }
-  .tree-status.done { color: var(--merged); border-color: rgba(63, 185, 80, .45); }
-  .tree-status.blocked { color: var(--failed); border-color: var(--failed); font-weight: 600; }
-  .tree-status.error { color: var(--failed); background: rgba(248, 81, 73, .14); border-color: rgba(248, 81, 73, .6); font-weight: 600; }
-  .tree-status.finished { color: var(--muted); border-color: var(--border); }
-  .wt-hint { font-size: 11px; color: var(--muted); word-break: break-all; }
+  .session-name { display: flex; align-items: center; min-width: 0; height: 100%; overflow: hidden; }
+  button.session-name { padding: 0; border: none; background: none; font: inherit; color: inherit; cursor: pointer; }
+  button.session-name:hover .session-title, button.session-name:hover .session-toggle { color: var(--accent); }
+  .session-toggle { flex: none; width: 18px; color: var(--muted); text-align: center; }
+  .session-id, .session-count { flex: none; color: var(--muted); font-size: 11px; }
+  .session-title { margin-left: 6px; overflow: hidden; text-overflow: ellipsis; }
+  .session-count { flex: none; white-space: pre; }
+  /* 每个分支包含它的全部后代，竖线贯穿分支，末项只连到首行中点。 */
+  .session-branch { position: relative; padding-left: 18px; --line: #495462; }
+  .session-branch .session-branch { padding-left: 14px; }
+  .session-branch::before, .session-branch::after {
+    content: ""; position: absolute; left: 8px; background: var(--line); width: 1px; top: 0; bottom: 0;
+  }
+  .session-branch:last-child::before { height: 12px; }
+  .session-branch::after { top: 12px; width: 6px; height: 1px; }
+  .session-branch .session-branch::before, .session-branch .session-branch::after { left: 4px; }
+  .tree-status { overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--muted); }
+  .tree-status::before {
+    content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    margin-right: 5px; vertical-align: 1px; background: currentColor;
+  }
+  .tree-status.live { color: var(--working); }
+  .tree-status.done { color: var(--merged); }
+  .tree-status.blocked, .tree-status.error { color: var(--failed); font-weight: 600; }
+  .tree-progress { display: flex; gap: 12px; align-items: center; font-size: 12px; white-space: nowrap; }
+  .tree-progress [data-idle-deadline] { font-variant-numeric: tabular-nums; }
+  .wt-hint { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+  .wt-hint span { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .wt-hint button { flex: none; }
+  .block-reason { color: var(--blocked); font-size: 12px; overflow-wrap: anywhere; }
 
   .notes { display: flex; gap: 4px; flex-wrap: wrap; }
   .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
@@ -151,7 +175,7 @@
   <div class="table-wrap">
     <table>
       <thead><tr>
-        <th>ID</th><th>IDENT</th><th>仓库</th><th>WS</th><th>平台</th>
+        <th>ID</th><th>IDENT</th><th>仓库</th><th>WS</th><th>仓库平台</th>
         <th>状态</th><th>会话树 / 阶段</th><th>MR</th><th>附注</th><th>时间</th><th></th>
       </tr></thead>
       <tbody id="rows"></tbody>
@@ -182,13 +206,14 @@ const STATUS = {
   working:    { label: "处理中", color: "var(--working)" },
   publishing: { label: "发布中", color: "var(--publishing)" },
   mr_open:    { label: "MR 待审", color: "var(--mr)" },
+  blocked:    { label: "交付受阻", color: "var(--blocked)" },
   merged:     { label: "已合并", color: "var(--merged)" },
   failed:     { label: "失败",   color: "var(--failed)" },
   timeout:    { label: "超时",   color: "var(--timeout)" },
   closed:     { label: "已关闭", color: "var(--closed)" },
 };
 const STATUS_KEYS = Object.keys(STATUS);
-const ACTIVE_SET = new Set(["queued", "working", "publishing", "mr_open"]);
+const ACTIVE_SET = new Set(["queued", "working", "publishing", "mr_open", "blocked"]);
 const CONN = {
   live: ["实时", "ok"], polling: ["轮询", "warn"],
   reconnecting: ["重连中", "warn"], connecting: ["连接中", "warn"], offline: ["离线", "bad"],
@@ -196,6 +221,8 @@ const CONN = {
 const NODE_STATUS_ZH = {
   working: "工作中", idle: "等待中", done: "本轮完成", blocked: "已阻塞", error: "异常",
 };
+// SSE 和轮询都会重绘表格。只记录主动收起的树，新主控和独立审核默认展开。
+const collapsedTrees = new Set();
 
 let snap = null;
 let filter = "active";
@@ -267,15 +294,13 @@ function renderStats() {
 }
 
 function renderPools() {
-  const one = (name, p) =>
-    `<span class="pool${p.used >= p.max ? " full" : ""}">${name} <b>${p.used}</b>/${p.max}</span>`;
-  const base = one("App 池", snap.pools.app) + one("普通池", snap.pools.general);
-  if (!snap.autoMergeEnabled) {
-    $("pools").innerHTML = base;
-    return;
-  }
-  const merge = snap.pools.mergeReview || { used: 0, max: 0 };
-  $("pools").innerHTML = base + one("审核池", merge);
+  const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
+  const one = (name, p) => {
+    if (!validCount(p?.used) || !validCount(p?.max)) return `<span class="pool">${name} —</span>`;
+    return `<span class="pool${p.used >= p.max ? " full" : ""}">${name} <b>${p.used}</b>/${p.max}</span>`;
+  };
+  $("pools").innerHTML = one("工单池", snap.pools?.working)
+    + (snap.autoMergeEnabled ? one("审核池", snap.pools?.mergeReview) : "");
 }
 
 function renderNodeStatus(n) {
@@ -283,7 +308,7 @@ function renderNodeStatus(n) {
     const exitDetail = [n.reason, n.exit_code !== null && n.exit_code !== undefined ? `code=${n.exit_code}` : "", n.signal ? `sig=${n.signal}` : ""]
       .filter(Boolean).join(" ");
     const label = exitDetail ? `已退出 (${exitDetail})` : "已退出";
-    return `<span class="tree-status finished">${esc(label)}</span>`;
+    return `<span class="tree-status finished" title="${esc(label)}">已退出</span>`;
   }
   if (n.status === "blocked") {
     return `<span class="tree-status blocked">已阻塞</span>`;
@@ -296,25 +321,45 @@ function renderNodeStatus(n) {
   return `<span class="tree-status live">存活</span>`;
 }
 
-function renderTreeNode(bindingId, node, prefix, isLast) {
-  const connector = prefix === "" ? "" : (isLast ? "└─ " : "├─ ");
-  const label = node.template || node.name || node.agent || "terminal";
-  const logBtn = `<button class="log-btn mini-btn" data-log="${bindingId}" data-terminal="${esc(node.address)}" type="button">日志</button>`;
-  const attachBtn = node.state === "live"
-    ? `<button class="log-btn mini-btn" data-attach="${esc(node.address)}" type="button" title="${esc((snap.hcBin || "hc") + " attach " + node.address)}">复制 attach</button>`
+function renderSessionTree(bindingId, root, rootRole) {
+  const key = `${bindingId}:${root.address}`;
+  const expanded = !collapsedTrees.has(key);
+  const row = (node) => {
+    const count = node === root ? node.children?.length : 0;
+    const name = node.job || node.name || (node === root ? rootRole : "Worker");
+    const template = node.template?.trim();
+    const title = template ? ` title="${esc(template)}"` : "";
+    const label = `<span class="mono session-id">${esc(node.address)}</span>` +
+      `<span class="mono session-title">${esc(name)}</span>` +
+      (count ? `<span class="session-count"> (${count})</span>` : "");
+    const identity = count
+      ? `<button type="button" class="session-name"${title} data-tree="${esc(key)}" aria-expanded="${expanded}">` +
+        `<span class="session-toggle" aria-hidden="true">${expanded ? "▾" : "▸"}</span>${label}</button>`
+      : `<span class="session-name"${title}>${label}</span>`;
+    const attach = esc(`${snap.hcBin || "hc"} attach ${node.address}`);
+    const attachBtn = node.state === "live"
+      ? `<button class="log-btn mini-btn" data-copy="${attach}" type="button" title="${attach}">复制 attach</button>`
+      : "";
+    return `<div class="session-row">${identity}` +
+      renderNodeStatus(node) +
+      `<button class="log-btn mini-btn" data-log="${bindingId}" data-terminal="${esc(node.address)}" type="button">日志</button>` +
+      `${attachBtn}</div>`;
+  };
+  const branch = (node) => `<div class="session-branch">${row(node)}${(node.children || []).map(branch).join("")}</div>`;
+  const children = root.children?.length
+    ? `<div class="session-children"${expanded ? "" : " hidden"}>${root.children.map(branch).join("")}</div>`
     : "";
-  const row = `<div class="tree-node">` +
-    (prefix ? `<span class="tree-branch">${esc(prefix + connector)}</span>` : "") +
-    `<span class="mono">${esc(node.address)}</span>` +
-    `<span class="muted">${esc(label)}</span>` +
-    renderNodeStatus(node) +
-    logBtn + attachBtn +
-    `</div>`;
-  const childPrefix = prefix === "" ? "  " : prefix + (isLast ? "   " : "│  ");
-  const childrenHtml = (node.children || [])
-    .map((c, idx, arr) => renderTreeNode(bindingId, c, childPrefix, idx === arr.length - 1))
-    .join("");
-  return row + childrenHtml;
+  return `<div class="session-tree">${row(root)}${children}</div>`;
+}
+
+function toggleSessionTree(button) {
+  const key = button.dataset.tree;
+  const expanded = collapsedTrees.has(key);
+  if (expanded) collapsedTrees.delete(key);
+  else collapsedTrees.add(key);
+  button.setAttribute("aria-expanded", String(expanded));
+  button.querySelector(".session-toggle").textContent = expanded ? "▾" : "▸";
+  button.closest(".session-tree").querySelector(".session-children").hidden = !expanded;
 }
 
 function hasAiReviewExecuted(ar) {
@@ -344,7 +389,7 @@ function autoReviewSectionHtml(r) {
   if (liveTree || (snap.autoMergeEnabled && running)) {
     const maxRounds = snap.autoMergeMaxRounds || round;
     const statusHtml = `<span class="muted">审核中 · R${round}/${maxRounds}${shaText}</span>`;
-    const treeHtml = r.auto_review_tree ? renderTreeNode(r.id, r.auto_review_tree, "", true) : "";
+    const treeHtml = r.auto_review_tree ? renderSessionTree(r.id, r.auto_review_tree, "合并审核") : "";
     return `<div class="tree-section">` +
       `<div class="tree-node"><span class="tree-section-label">[合并审核]</span>${statusHtml}</div>` +
       `${treeHtml}</div>`;
@@ -365,35 +410,42 @@ function autoReviewSectionHtml(r) {
 function sessionTreeCellHtml(r) {
   const ls = r.loop_state;
   const phaseMap = {
-    developing: "开发中", awaiting_review: "等待验收", fixing: "返修中",
-    ready_to_publish: "待交付", delivered: "已交付", needs_human: "待人工",
+    developing: "开发中", ready_to_publish: "待交付", delivered: "已交付", blocked: "交付受阻",
   };
   const mf = ls && ls.mr_fix;
-  const phaseTag = ls
-    ? (mf && (mf.status === "in_progress" || mf.status === "prepared" || mf.status === "needs_human")
-      ? `<span class="muted">MR批次(${esc(mf.status)}${mf.round ? ` · R${mf.round}/${mf.max_rounds || 3}` : ""})</span>`
-      : `<span class="muted">${esc(phaseMap[ls.phase] || ls.phase)}${ls.round ? ` · R${ls.round}/${ls.max_rounds || 3}` : ""}</span>`)
-    : "";
+  const batch = mf && ["in_progress", "prepared", "needs_human"].includes(mf.status);
+  const phase = batch ? (mf.status === "needs_human" ? "MR 返修受阻" : "MR 返修中")
+    : ls && (phaseMap[ls.phase] || ls.phase);
+  const last = ls && ls.last_acceptance;
+  const summary = last ? ` · 验收 R${last.round} ${last.verdict.toUpperCase()}` : "";
+  const phaseTag = phase ? `<span class="muted">${esc(phase + summary)}</span>` : "";
+  const blocked = r.status === "blocked";
   const iw = ls && ls.idle_window;
-  const idleTag = (r.status === "mr_open" && iw && !iw.recycled_at && r.session_tree && r.session_tree.state === "live")
+  const idleTag = ((r.status === "mr_open" || blocked) && iw && !iw.recycled_at && r.session_tree && r.session_tree.state === "live")
     ? `<span class="muted" data-idle-deadline="${iw.deadline_at}">空闲保留中</span>`
     : "";
   const autoSection = autoReviewSectionHtml(r);
   const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0;
-  const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
-    ? `<div class="wt-hint mono">worktree: ${esc(r.worktree_path)}</div>`
+  const wtLabel = r.status === "queued" ? "worktree（计划）" : ls?.worktree_recycled_at ? "worktree（已回收）" : "worktree";
+  const wtPath = r.worktree_path?.trim() ? esc(r.worktree_path) : "";
+  const wtTip = wtPath
+    ? `<div class="wt-hint mono"><span>${wtLabel}: ${wtPath}</span>` +
+      `<button class="log-btn mini-btn" type="button" data-copy="${wtPath}">复制路径</button></div>`
     : "";
-  if (r.session_tree || autoSection) {
-    const mainTree = r.session_tree
-      ? renderTreeNode(r.id, r.session_tree, "", true)
-      : `<span class="muted">${r.status === "queued" ? "尚未启动" : "开发终端已回收"}</span>`;
-    const upper = `<div class="tree-section">${mainTree}${phaseTag}${idleTag}${wtTip}</div>`;
-    return `<div class="tree">${upper}${autoSection}</div>`;
-  }
-  if (hasArtifacts || phaseTag) {
-    return `<div class="tree"><span class="muted">${r.status === "queued" ? "尚未启动" : "终端已回收"}</span>${phaseTag}${wtTip}</div>`;
-  }
-  return '<span class="muted">—</span>';
+  const resume = `herdr-ctl resume ${r.id}`;
+  const recovery = blocked
+    ? `<div class="block-reason">${esc(r.fail_reason || "等待人工处理")}</div>` +
+      `<div><button class="log-btn mini-btn" type="button" data-copy="${resume}">复制 ${resume}</button></div>`
+    : "";
+  if (!r.session_tree && !autoSection && !hasArtifacts && !phaseTag && !wtTip && !blocked) return '<span class="muted">—</span>';
+  const sessionHint = r.status === "queued" ? "尚未启动"
+    : blocked || r.status === "mr_open" || iw?.recycled_at ? "主控已回收" : "暂无会话信息";
+  const mainTree = r.session_tree
+    ? renderSessionTree(r.id, r.session_tree, "主控")
+    : `<span class="muted">${sessionHint}</span>`;
+  const progress = phaseTag || idleTag ? `<div class="tree-progress">${phaseTag}${idleTag}</div>` : "";
+  const upper = `<div class="tree-section">${mainTree}${progress}${wtTip}${recovery}</div>`;
+  return `<div class="tree">${upper}${autoSection}</div>`;
 }
 
 function rowHtml(r) {
@@ -425,15 +477,17 @@ function rowHtml(r) {
   if (aiBadge) notes.push(`<span class="pill ${aiBadge.cls}">${aiBadge.label}</span>`);
   if (r.blocked) notes.push('<span class="pill p-blocked">终端已阻塞</span>');
   if (r.needs_human) notes.push('<span class="pill p-human">人工处理</span>');
-  if (r.fail_reason) notes.push(`<span class="pill p-blocked">${esc(r.fail_reason)}</span>`);
+  if (r.fail_reason && r.status !== "blocked") notes.push(`<span class="pill p-blocked">${esc(r.fail_reason)}</span>`);
   if (r.pending_notes > 0) notes.push(`<span class="pill p-review">评审 ${r.pending_notes}</span>`);
   if (isWorking && r.live === false && snap.hcAt > (started || 0) * 1000) {
     notes.push('<span class="pill p-exited">主终端已退出</span>');
   }
 
-  const platform = r.is_app === 1
-    ? `<span class="app">${esc(r.platform_hint || "App")}</span>`
-    : (r.is_app === 0 ? `<span class="muted">${esc(r.platform_hint || "General")}</span>` : '<span class="muted">识别中</span>');
+  // 排队时 General 只是数据库默认值，派发前才会检查仓库。
+  const platform = r.platform_hint === "General"
+    ? (r.status === "queued" ? "—" : "通用")
+    : r.platform_hint || "—";
+  const platformTip = platform === "通用" ? ' title="General · 未检测到移动端工程特征"' : "";
   const idCell = r.work_url
     ? `<a class="mr-link" href="${esc(r.work_url)}" target="_blank" rel="noopener">#${r.id}</a>`
     : `#${r.id}`;
@@ -453,7 +507,7 @@ function rowHtml(r) {
     <td class="mono" title="${esc(r.prompt_title)}">${esc(r.ident)}</td>
     <td>${esc(r.repo_name)}</td>
     <td class="muted">${esc(r.ws || "—")}</td>
-    <td class="nowrap">${platform}</td>
+    <td class="nowrap"><span class="muted"${platformTip}>${esc(platform)}</span></td>
     <td><span class="badge${isWorking || autoRunning ? " active-pulse" : ""}" style="--c:${st.color}">${st.label}</span></td>
     <td>${sessionTreeCellHtml(r)}</td>
     <td class="mono">${mrCell}</td>
@@ -476,14 +530,18 @@ function renderRows() {
   }
   empty.hidden = true;
   $("rows").innerHTML = rows.map(rowHtml).join("");
+  for (const btn of $("rows").querySelectorAll("[data-tree]")) {
+    btn.addEventListener("click", () => toggleSessionTree(btn));
+  }
   for (const btn of $("rows").querySelectorAll("[data-log]")) {
     btn.addEventListener("click", () => openLog(Number(btn.dataset.log), btn.dataset.terminal || ""));
   }
   for (const btn of $("rows").querySelectorAll("[data-reports]")) {
     btn.addEventListener("click", () => { void openReports(Number(btn.dataset.reports)); });
   }
-  for (const btn of $("rows").querySelectorAll("[data-attach]")) {
-    btn.addEventListener("click", () => { void copyAttachCmd(btn); });
+  for (const btn of $("rows").querySelectorAll("[data-copy]")) {
+    const label = btn.textContent;
+    btn.addEventListener("click", () => { void copyCommand(btn, label); });
   }
   updateTimes();
 }
@@ -501,14 +559,13 @@ async function copyText(text) {
   return ok;
 }
 
-async function copyAttachCmd(btn) {
-  const cmd = `${snap.hcBin || "hc"} attach ${btn.dataset.attach}`;
-  const ok = await copyText(cmd);
+async function copyCommand(btn, label) {
+  const ok = await copyText(btn.dataset.copy);
   btn.textContent = ok ? "已复制 ✓" : "复制失败";
   btn.classList.toggle("copied", ok);
   btn.classList.toggle("copy-fail", !ok);
   setTimeout(() => {
-    btn.textContent = "复制 attach";
+    btn.textContent = label;
     btn.classList.remove("copied", "copy-fail");
   }, 1400);
 }
@@ -727,7 +784,7 @@ async function openReports(id) {
       `MR: ${b.mr_iid ? "!" + b.mr_iid + " " + (b.mr_url || "") : "-"}`
     );
     if (data.resumeContext) {
-      parts.push(`=== 续接记录 (resume-context.json) ===\n` + JSON.stringify(data.resumeContext, null, 2));
+      parts.push(`=== 续接记录 (resume.json) ===\n` + JSON.stringify(data.resumeContext, null, 2));
     }
     if (data.state) {
       parts.push(`=== 协议状态 (state.json) ===\n` + JSON.stringify(data.state, null, 2));

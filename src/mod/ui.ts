@@ -17,6 +17,7 @@ export const C = {
   working: "#58a6ff",
   publishing: "#a371f7",
   mr: "#d29922",
+  blocked: "#f088b7",
   merged: "#3fb950",
   failed: "#f85149",
   timeout: "#db6d28",
@@ -24,12 +25,13 @@ export const C = {
   log: "#d2d4d9",       // graphite.terminal_foreground
 } as const satisfies Record<string, Color>;
 
-/** 工单的八种状态，顺序与网页的筛选标签一致。 */
+/** 工单状态，顺序与网页的筛选标签一致。 */
 export const STATUS: ReadonlyArray<{ key: string; label: string; color: Color }> = [
   { key: "queued", label: "排队中", color: C.queued },
   { key: "working", label: "处理中", color: C.working },
   { key: "publishing", label: "发布中", color: C.publishing },
   { key: "mr_open", label: "MR 待审", color: C.mr },
+  { key: "blocked", label: "交付受阻", color: C.blocked },
   { key: "merged", label: "已合并", color: C.merged },
   { key: "failed", label: "失败", color: C.failed },
   { key: "timeout", label: "超时", color: C.timeout },
@@ -38,16 +40,15 @@ export const STATUS: ReadonlyArray<{ key: string; label: string; color: Color }>
 export const STATUS_BY_KEY: Record<string, { label: string; color: Color }> = Object.fromEntries(
   STATUS.map((s) => [s.key, s]),
 );
-export const ACTIVE_STATUSES = ["queued", "working", "publishing", "mr_open"];
+export const ACTIVE_STATUSES = ["queued", "working", "publishing", "mr_open", "blocked"];
 
 /** 会话树里终端自己报告的状态。 */
 export const NODE_STATUS_ZH: Record<string, string> = {
   working: "工作中", idle: "等待中", done: "本轮完成", blocked: "已阻塞", error: "异常",
 };
-/** 验收循环的阶段。 */
+/** 主控验收与交付阶段。 */
 export const PHASE_ZH: Record<string, string> = {
-  developing: "开发中", awaiting_review: "等待验收", fixing: "返修中",
-  ready_to_publish: "待交付", delivered: "已交付", needs_human: "待人工",
+  developing: "开发中", ready_to_publish: "待交付", delivered: "已交付", blocked: "交付受阻",
 };
 
 /** 给颜色加透明度：percent 是不透明度的百分比。 */
@@ -112,15 +113,13 @@ export function badge(color: Color, label: string, pulse = false): NativeElement
 
 export type TagStyle = "live" | "done" | "blocked" | "error" | "finished";
 
-/** 会话树里的状态小标签。 */
-export function tag(label: string, style: TagStyle): NativeElement {
+/** 固定状态列宽，让各行的操作按钮对齐。 */
+export function tag(label: string, style: TagStyle, detail = label): NativeElement {
   const color = style === "live" ? C.working : style === "done" ? C.merged : style === "finished" ? C.muted : C.failed;
   const strong = style === "blocked" || style === "error";
-  return h_flex().px(6).py(0).h(18).flex_none().max_w(144).items_center().rounded_full()
-    .border_1()
-    .border_color(style === "error" ? alpha(C.failed, 60) : style === "blocked" ? C.failed : alpha(color, 45))
-    .when(style === "error", (e) => e.bg(alpha(C.failed, 14)))
-    .child(cellText(label, { size: 11, color, weight: strong ? 600 : undefined }));
+  return h_flex().w(62).flex_none().gap(5).items_center().tooltip(detail)
+    .child(dot(color, 6))
+    .child(text(label, { size: 11, color, weight: strong ? 600 : undefined }).min_w(0).truncate());
 }
 
 /** 「附注」一列里的描边小标签。 */

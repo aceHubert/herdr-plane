@@ -14,7 +14,7 @@ const ROW_SQL = `
     const row = {
       work_item_id: "wi-1", plane_project_id: "p-1", plane_workspace: "ws-key", ident: "demo-7",
       repo_name: "demo", repo_dir: "/r", worktree_path: "/w", branch: "feat/demo-7", hc_session: "plane-demo-7",
-      template: "plane-worker", prompt_title: "修复登录", created_at: 100, status: "mr_open", trunk: "main",
+      template: "plane-orchestrator", prompt_title: "修复登录", created_at: 100, status: "mr_open", trunk: "main",
       mr_iid: 12, mr_url: "https://git.example.com/g/demo/-/merge_requests/12", needs_human: 0, ...extra,
     };
     const keys = Object.keys(row);
@@ -82,7 +82,7 @@ test("mr-notify：内置模板在各事件与条件组合下都能完整渲染�
     const row = insertRow({ fail_reason: "mr_fix_needs_human:fix_timeout" });
     fs.mkdirSync(path.join(root, "binding-" + row.id), { recursive: true });
     fs.writeFileSync(path.join(root, "binding-" + row.id, "state.json"), JSON.stringify({
-      delivery: { sha: "0123456789abcdef", round: 2, needs_human: false },
+      delivery: { sha: "0123456789abcdef", round: 2 },
       mr_fix: { batch_id: "b1", note_ids: [1, 2, 3], commit_sha: "fedcba9876543210", last_error: "" },
     }));
     const out = {};
@@ -109,7 +109,7 @@ test("mr-notify：内置模板在各事件与条件组合下都能完整渲染�
   assert.equal(d.out["auto_merge_needs_human:false"].title, "🤖 独立合并审核需人工｜demo-7");
   assert.equal(d.out["merged:false"].title, "✅ MR 已合并｜demo !12");
   assert.equal(d.out["closed:false"].title, "🚪 MR 已关闭（未合并）｜demo !12");
-  assert.ok(d.out["delivered:false"].content.includes("✅ 验收第 2 轮通过"));
+  assert.ok(d.out["delivered:false"].content.includes("✅ 主控验收第 2 轮通过"));
   assert.ok(d.out["delivered:false"].content.includes("提交 01234567"));
   assert.ok(d.out["fix_done:false"].content.includes("✅ 已按 3 条评论返修，推送提交 fedcba98"));
   assert.ok(d.out["merged:true"].content.includes("已自动关闭"));
@@ -208,12 +208,12 @@ test("mr-notify：发送失败、抛错与模板错误分别记录，已安装�
   assert.ok(!d.stale.includes("boom secret"));
 });
 
-test("config：NOTIFY_EVENTS 默认六类，可显式指定并忽略未知名称", () => {
+test("config：NOTIFY_EVENTS 默认七类，可显式指定并忽略未知名称", () => {
   const d = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));
   `);
-  assert.deepEqual(d, ["delivered", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"]);
+  assert.deepEqual(d, ["delivered", "delivery_blocked", "fix_done", "fix_needs_human", "failed", "blocked", "auto_merge_needs_human"]);
   const e = run(`
     const { NOTIFY_EVENTS } = await import("./src/config.ts");
     console.log(JSON.stringify([...NOTIFY_EVENTS]));
@@ -421,7 +421,7 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
     const row = insertRow({ needs_human: 1, status: "failed", fail_reason: "worker_exited:developing:server_stop" });
     const dir = path.join(root, "binding-" + row.id);
     fs.mkdirSync(dir, { recursive: true });
-    const deliveryReport = path.join(dir, "report-r1-a1.md");
+    const deliveryReport = path.join(dir, "accept-r1.md");
     fs.writeFileSync(deliveryReport, [
       "## META",
       "Round: 1",
@@ -432,7 +432,7 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
       "## ISSUES",
       "- [BLOCKING] 无在线真机，请接入设备后验证",
     ].join("\\n"));
-    const fixReport = path.join(dir, "report-fix-r1-a1.md");
+    const fixReport = path.join(dir, "accept-b1-r1.md");
     fs.writeFileSync(fixReport, [
       "## VERDICT",
       "FAIL",
@@ -455,18 +455,20 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
 
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
       phase: "developing",
-      delivery: { sha: "fbaa11320000", round: 1, needs_human: true, report_path: deliveryReport },
+      sha: "fbaa11320000", report: deliveryReport, reason: "device_busy",
       mr_fix: { batch_id: "b1", note_ids: [1], commit_sha: "abcd1234", last_error: "fix_review_failed", history: [{ report_path: fixReport }] },
       auto_review: { round: 2, status: "aborted", feedback: "缺少单元测试覆盖边界条件" },
     }));
 
-    const render = (event, detail = { key: 1 }) => {
-      const ctx = buildContext(row, event, detail, root);
+    const render = (event, detail = { key: 1 }, overrides = {}) => {
+      const ctx = buildContext({ ...row, ...overrides }, event, detail, root);
       return renderVariants(BUILTIN_TEMPLATES[event], ctx.raw, ctx.urls, ctx.flags);
     };
 
     console.log(JSON.stringify({
       delivered: render("delivered"),
+      firstBlocked: render("delivery_blocked", { key: 1 }, { status: "blocked", fail_reason: "", mr_iid: null, mr_url: "" }),
+      fixBlocked: render("delivery_blocked", { key: 2 }, { status: "blocked", fail_reason: "表单测试失败" }),
       fixNeedsHuman: render("fix_needs_human"),
       autoDiff: render("auto_merge_needs_human", { key: 1, autoReviewRound: 2, autoReviewReason: "达到独立审核轮次上限" }),
       autoSame: render("auto_merge_needs_human", { key: 1, autoReviewRound: 2, autoReviewReason: "缺少单元测试覆盖边界条件" }),
@@ -475,12 +477,26 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
       truncated: extractReviewIssues(longReport, 50),
     }));
   `);
-  assert.ok(d.delivered.plain.includes("❌ 阶段：本地验收（review-worker）第 1 轮未通过（需人工审查，跳过自动合并）"), d.delivered.plain);
-  assert.doesNotMatch(d.delivered.plain, /已达上限/);
-  assert.ok(d.delivered.plain.includes("问题摘要：\n- [BLOCKING] 无在线真机，请接入设备后验证"), d.delivered.plain);
+  assert.ok(d.delivered.plain.includes("需人工审查，跳过自动合并"), d.delivered.plain);
+  assert.doesNotMatch(d.delivered.plain, /轮通过|轮未通过/);
   assert.ok(d.delivered.plain.includes("herdr-ctl reports "), d.delivered.plain);
 
-  assert.ok(d.fixNeedsHuman.plain.includes("阶段：MR 评论返修（review-worker）"), d.fixNeedsHuman.plain);
+  assert.equal(d.firstBlocked.title, "⛔ 交付受阻｜demo-7");
+  assert.match(d.firstBlocked.plain, /首次交付受阻.*尚未推送/);
+  assert.match(d.firstBlocked.plain, /原因：device_busy/);
+  assert.match(d.firstBlocked.plain, /主控验收记录：\n- \[BLOCKING\] 无在线真机，请接入设备后验证/);
+  assert.match(d.firstBlocked.plain, /本地提交：fbaa1132/);
+  assert.match(d.firstBlocked.plain, /工作区：\/w/);
+  assert.match(d.firstBlocked.plain, /herdr-ctl resume 1/);
+  assert.doesNotMatch(d.firstBlocked.plain, /MR：|hc attach|表单校验/);
+  assert.match(d.fixBlocked.plain, /MR 评论返修受阻.*尚未推送/);
+  assert.match(d.fixBlocked.plain, /原因：表单测试失败/);
+  assert.match(d.fixBlocked.plain, /表单校验未覆盖空字符串/);
+  assert.match(d.fixBlocked.plain, /本地提交：abcd1234/);
+  assert.match(d.fixBlocked.plain, /MR：!12/);
+  assert.doesNotMatch(d.fixBlocked.plain, /无在线真机|fbaa1132/);
+
+  assert.ok(d.fixNeedsHuman.plain.includes("阶段：MR 评论返修（主控验收）"), d.fixNeedsHuman.plain);
   assert.ok(d.fixNeedsHuman.plain.includes("表单校验未覆盖空字符串"), d.fixNeedsHuman.plain);
 
   assert.ok(d.autoDiff.plain.includes("阶段：独立合并审核（merge-reviewer）"), d.autoDiff.plain);
@@ -488,7 +504,7 @@ test("mr-notify：失败与需人工通知明确展示阶段，并从本地报�
   assert.ok(d.autoDiff.plain.includes("审核意见：\n缺少单元测试覆盖边界条件"), d.autoDiff.plain);
   assert.ok(!d.autoSame.plain.includes("审核意见："), d.autoSame.plain);
 
-  assert.ok(d.failed.plain.includes("阶段：开发（plane-worker）"), d.failed.plain);
+  assert.ok(d.failed.plain.includes("阶段：主控调度与开发"), d.failed.plain);
   assert.ok(d.failed.plain.includes("herdr-core 服务停止导致终端中断（worker_exited:developing:server_stop）"), d.failed.plain);
   assert.equal(d.noneFallback, "回退到摘要文本");
   assert.equal(d.truncated.length, 51);
@@ -528,13 +544,13 @@ test("mr-notify：fail_reason 机器码转为具体中文说明，并在失败�
       },
     }));
   `);
-  assert.equal(d.samples.exited, "主 Agent 终端已退出且未生成对应 MR（worker_exited:developing:exited）");
+  assert.equal(d.samples.exited, "主控终端已退出且未生成对应 MR（worker_exited:developing:exited）");
   assert.ok(d.samples.stall.includes("停摆超时"));
   assert.ok(d.samples.working.includes("有效执行时长超过上限"));
   assert.ok(d.samples.fixTimeout.includes("返修有效执行时长超过上限"));
   assert.ok(d.samples.repo.includes("未找到对应 GitLab 仓库"));
   assert.equal(d.samples.wt, "准备 worktree 失败：git fetch failed");
   assert.ok(!d.tail.includes("\x1b"), d.tail);
-  assert.ok(d.rendered.plain.includes("主 Agent 终端已退出且未生成对应 MR（worker_exited:developing:exited）"), d.rendered.plain);
+  assert.ok(d.rendered.plain.includes("主控终端已退出且未生成对应 MR（worker_exited:developing:exited）"), d.rendered.plain);
   assert.ok(d.rendered.plain.includes("现场信息：\nStarting codex...\nError: 429 rate limit exceeded\nProcess exited with code 1"), d.rendered.plain);
 });

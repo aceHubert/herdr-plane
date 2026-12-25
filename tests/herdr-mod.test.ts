@@ -229,14 +229,14 @@ test("logText / reportsText：弹窗正文与网页控制台逐段相同", () =>
     binding: { status: "mr_open", trunk: "main", needs_human: 1, worktree_path: "/w", fail_reason: null, mr_iid: 38, mr_url: "https://gitlab/x/-/merge_requests/38" },
     state: { phase: "delivered" },
     reviewNotes: [{ id: 7, author: "hubert", file_loc: "a.ts:1", note: "改一下", handled: 0 }],
-    reports: [{ name: "report-r1-a1.md", content: "PASS" }],
+    reports: [{ name: "accept-r1.md", content: "PASS" }],
   });
   const sections = text.split("\n\n");
   assert.equal(sections[0],
     "=== 工单信息 ===\n状态: mr_open | trunk: main | needs_human: 1\nworktree: /w\nfail_reason: -\nMR: !38 https://gitlab/x/-/merge_requests/38");
   assert.equal(sections[1], "=== 协议状态 (state.json) ===\n{\n  \"phase\": \"delivered\"\n}");
   assert.equal(sections[2], "=== MR 评论记录 (1) ===\n- #7 [待处理] @hubert (a.ts:1): 改一下");
-  assert.equal(sections[3], "=== 报告: report-r1-a1.md ===\nPASS");
+  assert.equal(sections[3], "=== 报告: accept-r1.md ===\nPASS");
   // 没有报告时给出提示；空字段用 - 占位
   assert.match(reportsText({ binding: {} }), /=== 报告 ===\n（尚无验收报告）/);
   assert.match(reportsText({ binding: {} }), /状态: - \| trunk: - \| needs_human: 0/);
@@ -283,6 +283,7 @@ test("timingOf / elapsedOf：处理中的工单和合并审核中的 MR 待审�
   assert.deepEqual(timingOf({ status: "working", started_at: 50 }, snap), { startedSec: 50, limitSec: 7200, pausedSec: 0, stallSinceSec: null });
   assert.equal(timingOf({ status: "working" }, snap), null);
   assert.equal(timingOf({ status: "queued", working_started_at: 100 }, snap), null);
+  assert.equal(timingOf({ status: "blocked", working_started_at: 100 }, snap), null);
   const reviewing = { status: "mr_open", loop_state: { auto_review: { status: "running", started_at: 300 } } };
   assert.deepEqual(timingOf(reviewing, snap), { startedSec: 300, limitSec: 900, pausedSec: 0, stallSinceSec: null });
   assert.equal(timingOf(reviewing, { ...snap, autoMergeEnabled: false }), null);

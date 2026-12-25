@@ -62,7 +62,7 @@ const CONN_TEXT: Record<Conn, string> = { connecting: "连接中", live: "实时
 /** 表格的列，顺序与网页一致。宽度为 0 的一列（会话树）占满剩余宽度。 */
 const COLS: ReadonlyArray<{ label: string; w: number }> = [
   { label: "ID", w: 56 }, { label: "IDENT", w: 104 }, { label: "仓库", w: 112 }, { label: "WS", w: 56 },
-  { label: "平台", w: 78 }, { label: "状态", w: 106 }, { label: "会话树 / 阶段", w: 0 },
+  { label: "仓库平台", w: 104 }, { label: "状态", w: 106 }, { label: "会话树 / 阶段", w: 0 },
   { label: "MR", w: 56 }, { label: "附注", w: 156 }, { label: "时间", w: 96 }, { label: "", w: 104 },
 ];
 /** 给子节点缩进、状态和两个操作按钮预留一行空间。 */
@@ -70,6 +70,23 @@ const TREE_MIN_W = 420;
 const FIXED_COLS_W = COLS.reduce((sum, col) => sum + col.w, 0);
 const TABLE_MIN_W = FIXED_COLS_W + TREE_MIN_W;
 const TABLE_SCROLL_ID = "ph-table-scroll";
+const NODE_HEIGHT = 24;
+
+/** 每层记录后面是否还有兄弟节点，末项的竖线只画到行中间。 */
+function treeBranch(levels: boolean[]): NativeElement {
+  const depth = levels.length;
+  const guide = div().relative().flex_none().h(NODE_HEIGHT).w(18 + (depth - 1) * 14);
+  const middle = NODE_HEIGHT / 2;
+  levels.forEach((continues, i) => {
+    const last = i === depth - 1;
+    const x = 8 + i * 14;
+    if (continues || last) {
+      guide.child(div().absolute().left(x).top(0).w(1).h(continues ? NODE_HEIGHT : middle).bg(C.closed));
+    }
+    if (last) guide.child(div().absolute().left(x).top(middle).w(10).h(1).bg(C.closed));
+  });
+  return guide;
+}
 
 type WorkLink = Pick<Binding, "id" | "ident" | "ws" | "created_at" | "work_url">;
 
@@ -110,6 +127,7 @@ function autoReviewBadge(
 
 export class Panel {
   private tableViewportWidth = 0;
+  private collapsedTrees = new Set<string>();
   private snapshot: Snapshot | null = null;
   /** 筛选：active、all 或某个状态键。 */
   private filter = "active";
@@ -123,8 +141,8 @@ export class Panel {
   private list: "loading" | "ready" | "error" = "loading";
   /** 连不上的原因，分两类，见 failed()。 */
   private failure: { kind: "server" | "ws"; message: string } | null = null;
-  /** 刚复制过 attach 命令的终端，按钮短暂显示「已复制 ✓」。 */
-  private copiedAddress = "";
+  /** 刚触发复制的按钮，短暂显示「已复制 ✓」。 */
+  private copiedButton = "";
   private copiedReset: Task | null = null;
   /** 地址、筛选或页码一变就加一，用来丢弃过期的结果。 */
   private generation = 0;
@@ -360,16 +378,19 @@ export class Panel {
     this.reloadView(cx);
   }
 
-  /** 与网页的 copyAttachCmd 相同：把 `hc attach <终端>` 复制到剪贴板，按钮短暂变成「已复制 ✓」。 */
-  private copyAttach(address: string, cx: Context): void {
-    cx.write_to_clipboard(`${this.snapshot?.hcBin || "hc"} attach ${address}`);
-    this.copiedAddress = address;
-    this.copiedReset?.cancel();
-    this.copiedReset = cx.timer.after(1400, (cx) => {
-      this.copiedAddress = "";
+  /** 命令和路径均来自调度机，面板只复制原文。 */
+  private copyButton(id: string, label: string, value: string): NativeElement {
+    const copied = this.copiedButton === id;
+    return button(id, copied ? "已复制 ✓" : label, (cx) => {
+      cx.write_to_clipboard(value);
+      this.copiedButton = id;
+      this.copiedReset?.cancel();
+      this.copiedReset = cx.timer.after(1400, (cx) => {
+        this.copiedButton = "";
+        cx.notify();
+      });
       cx.notify();
-    });
-    cx.notify();
+    }, { mini: true, copied }).tooltip(value);
   }
 
   private openLog(binding: Binding, terminal: string): void {
@@ -392,7 +413,8 @@ export class Panel {
       this.snapshot = null;
       this.list = "loading";
       this.lastMsgMs = 0;
-      this.copiedAddress = "";
+      this.copiedButton = "";
+      this.collapsedTrees.clear();
       this.reloadView(cx, false);
     }
     if (this.hidden && window()?.visible !== false) {
@@ -419,14 +441,18 @@ export class Panel {
    *  在标签页/布局块里，Herdr 的窗格标题已经显示名称，不重复画；以浮层弹出打开时没有窗格标题栏，在左上角显示标题。 */
   private header(serviceLabel: string): NativeElement {
     const snap = this.snapshot;
-    const pool = (name: string, p: Pool | undefined): NativeElement => h_flex().gap(3).flex_none().items_center()
-      .child(text(name, { color: C.muted }))
-      .child(text(String(p?.used ?? 0), { weight: 600, color: p && p.used >= p.max ? C.timeout : C.text }))
-      .child(text(`/${p?.max ?? 0}`, { color: C.muted }));
+    const pool = (name: string, p: Pool | undefined): NativeElement => {
+      const row = h_flex().gap(3).flex_none().items_center().child(text(name, { color: C.muted }));
+      if (!p || p.used === null || !Number.isSafeInteger(p.used) || p.used < 0 || !Number.isSafeInteger(p.max) || p.max < 0) {
+        return row.child(text("—", { color: C.muted }));
+      }
+      return row.child(text(String(p.used), { weight: 600, color: p.used >= p.max ? C.timeout : C.text }))
+        .child(text(`/${p.max}`, { color: C.muted }));
+    };
     const pools: NativeElement[] = [];
     if (snap) {
-      pools.push(pool("App 池", snap.pools.app), pool("普通池", snap.pools.general));
-      if (snap.autoMergeEnabled) pools.push(pool("审核池", snap.pools.mergeReview));
+      pools.push(pool("工单池", snap.pools?.working));
+      if (snap.autoMergeEnabled) pools.push(pool("审核池", snap.pools?.mergeReview));
     }
     const updated = this.lastMsgMs ? `${Math.max(0, Math.floor((Date.now() - this.lastMsgMs) / 1000))}秒前更新` : "—";
     // 网页里：实时是绿色，连接中是黄色，离线是红色
@@ -471,7 +497,7 @@ export class Panel {
       .children(parts);
   }
 
-  /** 筛选标签，与网页的 renderStats 相同：活跃、全部，再加八个状态，各带数量。 */
+  /** 筛选标签，与网页的 renderStats 相同：活跃、全部和各状态的数量。 */
   private stats(): NativeElement {
     const counts = this.snapshot?.counts ?? {};
     const countOf = (key: string): number => counts[key] ?? 0;
@@ -549,16 +575,18 @@ export class Panel {
     const autoRunning = Boolean(snap.autoMergeEnabled && r.status === "mr_open" && review?.status === "running");
     const isWorking = r.status === "working";
     const started = r.working_started_at || r.started_at;
+    // 排队时 General 只是数据库默认值，派发前才会检查仓库。
+    const platform = r.platform_hint === "General"
+      ? (r.status === "queued" ? "—" : "通用")
+      : r.platform_hint || "—";
 
-    // 平台
-    const platform = r.is_app === 1 ? r.platform_hint || "App" : r.is_app === 0 ? r.platform_hint || "General" : "识别中";
     // 附注
     const notes: NativeElement[] = [];
     const aiBadge = autoReviewBadge(review);
     if (aiBadge) notes.push(note(aiBadge.label, aiBadge.color));
     if (r.blocked) notes.push(note("终端已阻塞", C.failed));
     if (r.needs_human) notes.push(note("人工处理", C.timeout));
-    if (r.fail_reason) notes.push(note(r.fail_reason, C.failed));
+    if (r.fail_reason && r.status !== "blocked") notes.push(note(r.fail_reason, C.failed));
     if (r.pending_notes > 0) notes.push(note(`评审 ${r.pending_notes}`, C.mr));
     if (isWorking && r.live === false && snap.hcAt > (started || 0) * 1000) notes.push(note("主终端已退出", C.muted));
     // 时间：处理中和审核中的工单显示已运行时长和进度条（停摆期间暂停），其余显示相对时间
@@ -572,7 +600,8 @@ export class Panel {
       cellText(r.ident, { mono: true }).text_ellipsis_middle(),
       cellText(r.repo_name).text_ellipsis_middle(),
       cellText(r.ws || "—", { color: C.muted }),
-      cellText(platform, { color: r.is_app === 1 ? C.mr : C.muted }),
+      cellText(platform, { color: C.muted })
+        .when(platform === "通用", e => e.tooltip("General · 未检测到移动端工程特征")),
       autoRunning
         ? badge(C.working, "MR 审核中", true)
         : badge((STATUS_BY_KEY[r.status] ?? { color: C.muted }).color, STATUS_BY_KEY[r.status]?.label ?? r.status, isWorking),
@@ -605,46 +634,45 @@ export class Panel {
   private treeCell(r: Binding, snap: Snapshot, nowS: number): NativeElement {
     const ls = r.loop_state;
     const mf = ls?.mr_fix;
-    const fixing = Boolean(mf && (mf.status === "in_progress" || mf.status === "prepared" || mf.status === "needs_human"));
-    const phaseTag = ls
-      ? (fixing
-        ? `MR批次(${mf?.status}${mf?.round ? ` · R${mf.round}/${mf.max_rounds || 3}` : ""})`
-        : `${PHASE_ZH[ls.phase] || ls.phase}${ls.round ? ` · R${ls.round}/${ls.max_rounds || 3}` : ""}`)
-      : "";
-    // 空闲保留：MR 待审、开发终端还活着、且还没被回收
+    const batch = mf && ["in_progress", "prepared", "needs_human"].includes(mf.status);
+    const phase = batch ? (mf.status === "needs_human" ? "MR 返修受阻" : "MR 返修中")
+      : ls && (PHASE_ZH[ls.phase] || ls.phase);
+    const last = ls?.last_acceptance;
+    const summary = last ? ` · 验收 R${last.round} ${last.verdict.toUpperCase()}` : "";
+    const phaseTag = phase ? phase + summary : "";
+    const blocked = r.status === "blocked";
     const iw = ls?.idle_window;
-    const idle = r.status === "mr_open" && iw != null && !iw.recycled_at && r.session_tree?.state === "live";
+    const idle = (r.status === "mr_open" || blocked) && iw != null && !iw.recycled_at && r.session_tree?.state === "live";
     const left = iw ? Math.max(0, Math.floor(iw.deadline_at - nowS)) : 0;
-    const wtTip = (r.status === "failed" || r.status === "timeout" || r.needs_human) && r.worktree_path
-      ? `worktree: ${r.worktree_path}`
-      : "";
+    const path = r.worktree_path?.trim() ? r.worktree_path : "";
+    const pathLabel = r.status === "queued" ? "worktree（计划）" : ls?.worktree_recycled_at ? "worktree（已回收）" : "worktree";
     const hasArtifacts = r.report_count > 0 || r.archived_log_count > 0;
     const muted = (value: string): NativeElement => text(value, { color: C.muted });
 
     const autoSection = this.autoReviewSection(r, snap);
-    if (r.session_tree || autoSection) {
-      const mainTree: NativeElement[] = r.session_tree
-        ? this.nodeRows(r, r.session_tree, "", true)
-        : [muted(r.status === "queued" ? "尚未启动" : "开发终端已回收")];
-      const upper = v_flex().gap(4)
-        .children(mainTree)
-        .when(Boolean(phaseTag), (e) => e.child(muted(phaseTag)))
-        .when(idle, (e) => e.child(left > 0
+    if (!r.session_tree && !autoSection && !hasArtifacts && !phaseTag && !path && !blocked) {
+      return muted("—");
+    }
+    const noSession = r.status === "queued" ? "尚未启动"
+      : r.status === "mr_open" || blocked || iw?.recycled_at ? "主控已回收" : "暂无会话信息";
+    const mainTree = r.session_tree
+      ? v_flex().w_full().children(this.nodeRows(r, r.session_tree))
+      : muted(noSession);
+    const resume = `herdr-ctl resume ${r.id}`;
+    return v_flex().w_full().gap(4)
+      .child(mainTree)
+      .when(Boolean(phaseTag) || idle, (e) => e.child(h_flex().w_full().gap(10).items_center().flex_wrap()
+        .when(Boolean(phaseTag), line => line.child(muted(phaseTag)))
+        .when(idle, line => line.child(left > 0
           ? h_flex().gap(4).items_center().child(muted("空闲保留"))
-            .child(cellText(formatDuration(left), { mono: true, color: C.muted }).w(80).flex_none().text_right())
-          : muted("空闲窗口已到期（待回收）")))
-        .when(Boolean(wtTip), (e) => e.child(text(wtTip, { size: 11, color: C.muted, mono: true })));
-      return v_flex().w_full().gap(4)
-        .child(upper)
-        .when(autoSection !== null, (e) => e.child(h_flex().mt(2).pt(6).border_t(1).border_dashed().border_color(C.border).child(autoSection as NativeElement)));
-    }
-    if (hasArtifacts || phaseTag) {
-      return v_flex().w_full().gap(4)
-        .child(muted(r.status === "queued" ? "尚未启动" : "终端已回收"))
-        .when(Boolean(phaseTag), (e) => e.child(muted(phaseTag)))
-        .when(Boolean(wtTip), (e) => e.child(text(wtTip, { size: 11, color: C.muted, mono: true })));
-    }
-    return text("—", { color: C.muted });
+            .child(cellText(formatDuration(left), { mono: true, color: C.muted }).w(64).flex_none())
+          : muted("空闲窗口已到期（待回收）")))))
+      .when(Boolean(path), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_center()
+        .child(cellText(`${pathLabel}: ${path}`, { size: 11, color: C.muted, mono: true }).text_ellipsis_middle())
+        .child(this.copyButton(`ph-path-${r.id}`, "复制路径", path))))
+      .when(blocked, (e) => e.child(text(r.fail_reason || "等待人工处理", { size: 12, color: C.blocked }))
+        .child(h_flex().child(this.copyButton(`ph-resume-${r.id}`, `复制 ${resume}`, resume))))
+      .when(autoSection !== null, (e) => e.child(h_flex().mt(2).pt(6).border_t(1).border_dashed().border_color(C.border).child(autoSection as NativeElement)));
   }
 
   /** 合并审核一节，与网页的 autoReviewSectionHtml 相同：运行中显示审核终端树；已结束且跑过 AI 审核时保留结果摘要。 */
@@ -656,11 +684,11 @@ export class Panel {
     const shaText = ar?.head_sha ? ` · ${ar.head_sha.slice(0, 8)}` : "";
     if (liveTree || (snap.autoMergeEnabled && running)) {
       const maxRounds = snap.autoMergeMaxRounds || round;
-      return v_flex().gap(4)
+      return v_flex().w_full().gap(4)
         .child(h_flex().gap(6).items_center()
           .child(text("[合并审核]", { size: 11, color: C.accent, weight: 600 }))
           .child(text(`审核中 · R${round}/${maxRounds}${shaText}`, { color: C.muted })))
-        .when(r.auto_review_tree !== null, (e) => e.children(this.nodeRows(r, r.auto_review_tree as SessionNode, "", true)));
+        .when(r.auto_review_tree !== null, (e) => e.child(v_flex().w_full().children(this.nodeRows(r, r.auto_review_tree as SessionNode))));
     }
     const done = autoReviewBadge(ar);
     if (!done) return null;
@@ -671,25 +699,41 @@ export class Panel {
         .child(text(`${done.summary}${roundText}${shaText}`, { color: C.muted })));
   }
 
-  /** 会话树的一个节点和它的子孙，每个节点一行，与网页的 renderTreeNode 相同。 */
-  private nodeRows(binding: Binding, node: SessionNode, prefix: string, isLast: boolean): NativeElement[] {
-    const connector = prefix === "" ? "" : isLast ? "└─ " : "├─ ";
-    const label = node.template || node.name || node.agent || "terminal";
-    const row = h_flex().w_full().min_w(0).gap(6).items_center()
-      .when(Boolean(prefix), (e) => e.child(text(prefix + connector, { color: C.muted, mono: true })
-        .max_w(72).truncate().text_ellipsis_start()))
-      .child(cellText(node.address, { size: 12, mono: true }))
-      .child(cellText(label, { size: 12, color: C.muted }))
+  /** 与网页的 renderSessionTree 一致，每个节点一行，只有根节点可折叠。 */
+  private nodeRows(binding: Binding, node: SessionNode, levels: boolean[] = []): NativeElement[] {
+    const root = levels.length === 0;
+    const canFold = root && node.children.length > 0;
+    const key = `${binding.id}:${node.address}`;
+    const folded = canFold && this.collapsedTrees.has(key);
+    const fallback = root ? (node === binding.auto_review_tree ? "合并审核" : "主控") : "Worker";
+    const name = node.job || node.name || fallback;
+    const template = node.template?.trim() || "";
+    const color = node.job ? C.accent : C.text;
+    const title = h_flex().id(`ph-tree-${key}`).min_w(0).flex_1().items_center().gap(4).overflow_hidden()
+      .when(Boolean(template), e => e.tooltip(template))
+      .when(canFold, e => e.cursor_pointer()
+        .accessibility_label(`${folded ? "展开" : "收起"} ${name} 的 ${node.children.length} 个子会话`)
+        .on_click((_event, cx) => {
+          if (folded) this.collapsedTrees.delete(key);
+          else this.collapsedTrees.add(key);
+          cx.notify();
+        })
+        .child(text(folded ? "▸" : "▾", { color: C.muted }).flex_none().w(18).text_center()))
+      .when(!root, e => e.child(treeBranch(levels)))
+      .child(text(node.address, { size: 11, color: C.muted, mono: true }).max_w(56).flex_none().truncate())
+      .child(text(name, { size: 11, color, mono: true }).min_w(0).truncate().text_ellipsis_middle())
+      .when(canFold, e => e.child(text(`(${node.children.length})`, { size: 11, color: C.muted }).flex_none()));
+    const row = h_flex().w_full().min_w(0).h(NODE_HEIGHT).gap(4).items_center()
+      .child(title)
       .child(this.nodeStatus(node))
       .child(button(`ph-log-${binding.id}-${node.address}`, "日志", () => this.openLog(binding, node.address), { mini: true }))
       .when(node.state === "live", (e) => e.child(
-        button(`ph-attach-${node.address}`, this.copiedAddress === node.address ? "已复制 ✓" : "复制 attach",
-          (cx) => this.copyAttach(node.address, cx), { mini: true, copied: this.copiedAddress === node.address }),
+        this.copyButton(`ph-attach-${node.address}`, "复制 attach", `${this.snapshot?.hcBin || "hc"} attach ${node.address}`),
       ));
-    const childPrefix = prefix === "" ? "  " : prefix + (isLast ? "   " : "│  ");
     const out = [row];
+    if (folded) return out;
     node.children.forEach((child, index) => {
-      out.push(...this.nodeRows(binding, child, childPrefix, index === node.children.length - 1));
+      out.push(...this.nodeRows(binding, child, [...levels, index < node.children.length - 1]));
     });
     return out;
   }
@@ -702,7 +746,7 @@ export class Panel {
         node.exit_code !== null && node.exit_code !== undefined ? `code=${node.exit_code}` : "",
         node.signal ? `sig=${node.signal}` : "",
       ].filter(Boolean).join(" ");
-      return tag(exitDetail ? `已退出 (${exitDetail})` : "已退出", "finished");
+      return tag("已退出", "finished", exitDetail ? `已退出 (${exitDetail})` : "已退出");
     }
     if (node.status === "blocked") return tag("已阻塞", "blocked");
     if (node.status) {

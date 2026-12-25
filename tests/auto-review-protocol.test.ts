@@ -12,10 +12,6 @@ function initState(dir: string) {
     trunk: "main",
     branch: "feat/demo-42",
     worktreePath: "/tmp/wt",
-    reviewTemplate: "review-worker",
-    maxRounds: 2,
-    maxErrors: 2,
-    reviewTimeoutSec: 300,
   });
 }
 

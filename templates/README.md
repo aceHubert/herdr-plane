@@ -1,29 +1,53 @@
 # Templates 模板说明
 
-本目录包含两类模板：
+每个 Plane 工单由一个主控负责。主控按任务选择 Worker，独立验收改动并交付 MR。启用自动合并时，独立审核会话会在合并前重新检查。
 
-- `herdr/`：Herdr Agent 角色模板（`plane-worker.md`、`app-worker.md`、`review-worker.md`、`merge-reviewer.md`）。模板头部的 `command` 只保留占位符，执行 `bun run install-local`（即 `./install.sh`）或 `bun run templates` 时，会按 `.env` / `.env.local` 中对应的启动命令变量渲染后安装到 `~/.config/herdr-core/templates/`；模板引用的变量未配置将报错中止。
-- `notify/`：多渠道消息通知模板（`delivered.md`、`fix_done.md`、`fix_needs_human.md`、`failed.md`、`blocked.md`、`merged.md`、`closed.md`、`auto_merge_needs_human.md`）。守护进程原地读取，修改后即时生效，无需重装。
+## Herdr 角色与启动命令
+
+`templates/herdr/` 下有四个内置模板。
+
+| 模板名 | 职责 | 启动命令变量 |
+| --- | --- | --- |
+| `plane-orchestrator` | 读取工单、拆分派发、验收、提交和交付 MR | `ORCHESTRATOR_COMMAND` |
+| `plane-default-worker` | 通用分析、限定范围内的实现和独立验收 | `WORKER_COMMAND` |
+| `plane-app-worker` | App 分析、实现、构建和独立验收，按设备加锁测试 | `WORKER_COMMAND` |
+| `plane-merge-reviewer` | 独立审核 MR，通过 `herdr-ctl mr` 合并、打回或升级人工 | `MERGE_REVIEWER_COMMAND` |
+
+参照仓库根目录的 `.env.example`，在 `.env` 或 `.env.local` 配置启动命令。切换 Agent CLI 或模型时只需更新配置，在仓库根目录运行 `bun run templates` 即可。安装脚本将模板渲染到 `~/.config/herdr-core/templates/`。`bun run install-local` 也会执行这一步。
+
+安装时按 `已有进程环境变量 > .env.local > .env` 取值。模板头部的 `command` 可用 `{{变量名}}` 引用表中任一变量，也可直接写完整命令。引用的变量缺失或非法时，安装会中止。
+
+建议为 `plane-merge-reviewer` 使用独立模型。它只依据当前 MR、worktree 代码和亲自运行的检查作出判断，不读取 artifacts 中的验收结论。
+
+### 自建 Worker
+
+1. 将 [`templates/examples/custom-worker.md`](examples/custom-worker.md) 复制到 Git 忽略的 `templates/herdr/local/`。安装脚本只加载直接匹配 `templates/herdr/local/*.md` 的自建模板，文件名不能与内置模板重复。
+2. 自行设置 `name`、`description`、`command` 和正文。模板名无需固定前缀。要让主控发现模板，`description` 必须以 `plane-worker[<模式>]` 开头，后接空格和职责说明。模式可选 `read`（只读分析）、`write`（限定范围写入）、`verify`（独立只读验收），多个模式用英文逗号分隔，不加空格。
+3. 运行 `bun run templates` 安装，再用 `herdr-ctl dispatch list` 核对已加载的 Worker 名称、支持模式和职责。主控和合并审核模板没有该前缀，不参与 Worker 派发。
+
+例如，只做 API 分析与验收的 Worker 可以这样声明：
+
+```yaml
+description: plane-worker[read,verify] 只读分析和独立复核 API 字段、错误语义与兼容性
+```
+
+主控执行 `herdr-ctl dispatch run` 时，会自动将 [`templates/protocol/worker-protocol.md`](protocol/worker-protocol.md) 附加到首条任务。这份 Worker 协议规定权限、轮次和回报格式。协议和示例文件本身都不会安装到 Herdr。
+
+## 消息通知
+
+守护进程直接读取 `templates/notify/` 下的通知模板，修改后无需重装。
+
+- 交付与返修包括 `delivered.md`、`delivery_blocked.md`、`fix_done.md`、`fix_needs_human.md`。
+- 运行异常包括 `failed.md`、`blocked.md`。
+- 合并审核与收尾包括 `auto_merge_needs_human.md`、`merged.md`、`closed.md`。
+
+`blocked.md` 提醒人工处理等待输入的终端。`delivery_blocked.md` 表示首次交付或 MR 评论返修受阻，本次改动保留在本机，尚未推送。
 
 ---
 
-## 切换 Herdr Agent `command`
+## Agent 启动命令的通用约束
 
-四个角色模板的正文与具体 Agent CLI 完全解耦，**无需修改仓库内的 `templates/herdr/*.md`（不会产生 Git 变更）**。在 `.env`（或 `.env.local`）中配置以下 3 个环境变量（示例见仓库根目录 `.env.example`），然后执行 `bun run templates`（或 `bun run install-local`）同步即可。启动命令按角色配置，不与模板一对一：
-
-- `EXECUTION_WORKER_COMMAND` → 执行角色，内置的 `plane-worker.md` 与 `app-worker.md` 共用
-- `REVIEW_WORKER_COMMAND` → 本地验收角色，内置的 `review-worker.md` 使用
-- `MERGE_REVIEWER_COMMAND` → 独立合并审核角色，内置的 `merge-reviewer.md` 使用
-
-三个变量对每份模板都可用：模板在自己的 frontmatter `command` 里用 `{{变量名}}` 声明取哪一个，安装时替换。以后新增自定义模板（如把 `DEFAULT_TEMPLATE` 指向自己写的模板）时，在 `command` 里按需任选其中一个即可，不用改安装脚本；`command` 也可以不写占位符而直接写完整命令，此时原样安装。
-
-优先级与守护进程一致：`已有进程环境变量 > .env.local > .env`。模板引用的变量缺失或非法时，安装脚本会直接报错中止。
-
-其中 `merge-reviewer.md` 是独立合并审核模板，建议使用独立模型；它不复用 `review-worker` 的会话或报告，写操作仅通过 `herdr-ctl mr`。
-
-### 通用约束
-
-1. **必须保持交互式运行**：严禁加 `-p` / `--print` / `--no-interactive` 等单次退出参数。Herdr 需要会话持续存活以接收 `hc send` 复验回调和后续 MR 评论。
+1. **必须保持交互式运行**：严禁加 `-p` / `--print` / `--no-interactive` 等单次退出参数。主控需要接收 Worker 回报和后续 MR 评论，Worker 需要接收主控通过 `hc send` 发来的续派、返修或复验任务。
 2. **开启自动权限放行**：无人值守场景建议携带对应 CLI 的免确认参数，减少卡在审批弹窗的概率（若仍触发阻塞，调度器会发 `blocked` 通知提醒人工 `hc attach`）。
 3. **确保命令在 `PATH` 中**：守护进程通过 `launchd` 启动，若 Agent 不在默认 `PATH`，在 `.env` 配置 `EXTRA_PATH` 后重跑 `bun run install-local`。
 4. **目录信任预置**：`src/trust.ts` 已自动为 `agy`、`codex`、`claude`、`qodercli`、`codebuddy`、`kiro-cli` 预置 worktree 信任，避免首条任务被「Trust this folder?」吞掉。
@@ -76,7 +100,7 @@ command: claude --dangerously-skip-permissions
 - `--model <model>`：模型别名或完整名称。
 - `--effort <level>`：会话推理强度。
 
-Claude Code 需要较新版本才向 hc 上报状态：2.1.197 的 `status` 为 `null`，2.1.335 依次上报 `working` → `done`。版本过旧时只能做开发模板；`merge-reviewer` 的完成判定依赖 hc 状态变为 `done`。后台自动升级会打断无人值守的会话，在 `~/.claude/settings.json` 的 `env` 中加 `"DISABLE_AUTOUPDATER": "1"`。
+Claude Code 需要较新版本才向 hc 上报状态。2.1.197 的 `status` 为 `null`，2.1.335 依次上报 `working` → `done`。`plane-merge-reviewer` 的完成判定依赖 hc 状态变为 `done`。后台自动升级会打断无人值守的会话，在 `~/.claude/settings.json` 的 `env` 中加 `"DISABLE_AUTOUPDATER": "1"`。
 
 ### 4. Gemini CLI（`gemini`）
 
@@ -180,4 +204,4 @@ v2 接入自定义网关时，在 `~/.config/opencode/opencode.jsonc` 中声明 
 }
 ```
 
-v2 完成一轮后上报 `idle` 而不是 `done`，不要用于 `merge-reviewer`。
+v2 完成一轮后上报 `idle`，无法满足 `plane-merge-reviewer` 所需的 `done` 状态。

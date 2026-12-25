@@ -27,13 +27,13 @@ exit 0
       const ins = dbRun(
         "INSERT INTO work_bindings (work_item_id, plane_project_id, ident, repo_name, repo_dir, worktree_path, branch, hc_session, template, gitlab_project_id, mr_iid, mr_url, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         "wi-1", "p1", "same-1", "demo", "/r", process.env.TMPDIR, "feat/same-1",
-        "plane-same-1", "plane-worker", 7, 12, "https://gl/mr/12", "mr_open", 1
+        "plane-same-1", "plane-orchestrator", 7, 12, "https://gl/mr/12", "mr_open", 1
       );
       const id = Number(ins.lastInsertRowid);
       const dir = bindingArtifactDir(id);
       initLoopState(dir, {
         bindingId: id, ident: "same-1", trunk: "main", branch: "feat/same-1",
-        worktreePath: process.env.TMPDIR, reviewTemplate: "review-worker", maxRounds: 2, maxErrors: 2, reviewTimeoutSec: 300,
+        worktreePath: process.env.TMPDIR,
       });
       ensureAutoReviewReady(dir, { sha: "abc1234", now: 100 });
       recordAutoReviewDispatch(dir, { sha: "abc1234", round: 1, reviewerTerminalId: "t1", now: 110 });

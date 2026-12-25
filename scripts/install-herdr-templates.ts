@@ -3,7 +3,7 @@
  * 渲染并安装 Herdr 角色模板到 ~/.config/herdr-core/templates/（由 install.sh 或 `bun run templates` 调用）。
  * 用法：bun scripts/install-herdr-templates.ts [--env <.env 路径>] [--src <模板源目录>] [--out <安装目录>] [--force]
  * 环境变量优先级与 daemon 一致：已有进程环境变量 > 同目录 .env.local > .env。
- * 模板 frontmatter 的 command 用 {{变量名}} 引用启动命令（EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND /
+ * 模板 frontmatter 的 command 用 {{变量名}} 引用启动命令（ORCHESTRATOR_COMMAND / WORKER_COMMAND /
  * MERGE_REVIEWER_COMMAND，三个变量对每份模板都可用），所指变量缺失或非法时直接报错退出，不写入占位模板。
  * 正文里独占一行的 {{TOOLS_USE_PROMPT}} 换成同一份配置里的工具调用说明，未配置（默认为空）时剔除该行。
  */
@@ -60,15 +60,28 @@ if (!fs.existsSync(srcDir)) {
 
 const vars = loadMergedEnv(envFile);
 const toolsUsePrompt = resolveToolsUsePrompt(vars);
-const files = fs.readdirSync(srcDir).filter(f => f.endsWith(".md")).sort();
+
+// 内置模板与可选的 local/ 模板平铺安装，不遍历其他目录。
+const files = new Map<string, string>();
+for (const dir of [srcDir, path.join(srcDir, "local")]) {
+  if (!fs.existsSync(dir)) continue;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    if (files.has(entry.name)) {
+      console.error(`自建模板 local/${entry.name} 与内置模板同名，请重命名后再安装`);
+      process.exit(1);
+    }
+    files.set(entry.name, path.join(dir, entry.name));
+  }
+}
 
 // 先全量校验与渲染，任意一项缺失/非法时一次性报错中止，不产生半成品安装。
 const errors: string[] = [];
 const plan: Array<{ file: string; dstPath: string; source: string; content: string; command: string }> = [];
 
-for (const file of files) {
+for (const file of [...files.keys()].sort()) {
   const dstPath = path.join(outDir, file);
-  const raw = fs.readFileSync(path.join(srcDir, file), "utf8");
+  const raw = fs.readFileSync(files.get(file)!, "utf8");
   const resolved = resolveTemplateCommand(raw, vars);
   if (!resolved.ok) {
     errors.push(`模板 ${file}：${resolved.error}`);

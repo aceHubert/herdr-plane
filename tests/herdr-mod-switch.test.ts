@@ -8,21 +8,34 @@ const cases = {
   ws: "旧服务的推送握手晚失败，新服务仍保持实时连接",
   viewer: "切换服务后，已打开的日志与报告仍使用原服务",
   workItem: "工单 ID 打开各服务返回的 Plane 地址，缺失或无效的地址不可点击",
+  display: "面板显示统一工单池和可选审核池，按绑定展示并复制完整 worktree 路径",
+  sessions: "会话树每个终端一行，折叠保留主控，日志与接管始终指向当前终端",
 };
 type Scenario = keyof typeof cases;
 
-/** 保留真实单元格注册的点击处理器和提示，其余样式方法只需支持链式调用。 */
+type Cell = {
+  click?: (event: unknown, cx: unknown) => void;
+  tip: string;
+  label: string;
+  nodes: Cell[];
+};
+
+/** 保留文本、子节点、点击处理器和提示，其余样式方法只需支持链式调用。 */
 function mockDiv() {
-  const cell = {
-    click: undefined as ((event: unknown, cx: unknown) => void) | undefined,
-    tip: "",
-  };
+  const cell: Cell = { click: undefined, tip: "", label: "", nodes: [] };
   return new Proxy(cell, {
     get(target, key, receiver) {
       if (key in target) return Reflect.get(target, key, receiver);
-      return (value: unknown) => {
+      return (value: unknown, apply?: (cell: Cell) => void) => {
         if (key === "on_click") target.click = value as typeof cell.click;
         if (key === "tooltip") target.tip = String(value);
+        if (key === "when" && value) apply?.(receiver);
+        if (key === "child" || key === "children") {
+          for (const child of Array.isArray(value) ? value : [value]) {
+            if (typeof child === "string") target.label = child;
+            else target.nodes.push(child, ...child.nodes);
+          }
+        }
         return receiver;
       };
     },
@@ -51,7 +64,7 @@ async function runScenario(scenario: Scenario): Promise<void> {
     openOverlay: (options: typeof overlays[number]) => overlays.push(options), closeOverlay: () => {},
   }));
   mock.module("gpui-kit", () => ({ div: mockDiv }));
-  mock.module("gpui-base", () => ({ h_flex: () => {}, v_flex: () => {}, Scrollbar: {}, ScrollHandle: {} }));
+  mock.module("gpui-base", () => ({ h_flex: mockDiv, v_flex: mockDiv, Scrollbar: {}, ScrollHandle: {} }));
   mock.module("websocket", () => ({
     WebSocket: { connect: (url: string) => {
       handshakes.push(new URL(url).hostname);
@@ -87,7 +100,11 @@ async function runScenario(scenario: Scenario): Promise<void> {
     openLog(row: typeof binding, terminal: string): void;
     openReports(row: typeof binding): void;
     workItemCell(row: { id: number; work_url?: string | null } & Partial<typeof archived>): ReturnType<typeof mockDiv>;
-    snapshot: { workspaces: string[] } | null;
+    header(service: string): Cell;
+    row(row: Record<string, unknown>, snapshot: unknown, last: boolean): Cell;
+    treeCell(row: Record<string, unknown>, snapshot: unknown, now: number): Cell;
+    nodeRows(row: typeof binding, node: Record<string, unknown>): Cell[];
+    snapshot: { workspaces: string[]; pools?: unknown; autoMergeEnabled?: boolean } | null;
     conn: string;
     destroy(): Promise<void>;
   };
@@ -138,6 +155,86 @@ async function runScenario(scenario: Scenario): Promise<void> {
     for (const url of ["file:///tmp/unsafe", "javascript:alert(1)", "/relative"]) {
       assert.equal(panel.workItemCell({ id: 7, work_url: url }).click, undefined);
     }
+  } else if (scenario === "sessions") {
+    const worker = {
+      address: "t9y", state: "live", template: "plane-default-worker", status: "done",
+      job: "w-write-3fa9c1", name: "w-write-3fa9c1", access: "write", rev: "2", children: [],
+    };
+    const root = {
+      address: "t9x", name: "plane-test-7", state: "live", template: "plane-orchestrator", status: "idle",
+      children: [worker, { ...worker, address: "t9z", name: "w-verify-3fa9c1", job: "w-verify-3fa9c1", access: "verify" }],
+    };
+    const rows = () => panel.nodeRows(binding, root);
+    const [main, firstWorker, secondWorker] = rows();
+    const labels = (row: Cell) => row.nodes.map(n => n.label).filter(Boolean);
+    assert.equal(rows().length, 3);
+    assert.ok(labels(main).includes("plane-test-7"));
+    assert.ok(labels(main).includes("(2)"));
+    assert.deepEqual(labels(firstWorker), ["t9y", "w-write-3fa9c1", "本轮完成", "日志", "复制 attach"]);
+    assert.ok(main.nodes.some(n => n.tip === "plane-orchestrator"));
+    assert.ok(firstWorker.nodes.some(n => n.tip === "plane-default-worker"));
+    const [noTemplate] = panel.nodeRows(binding, { ...worker, template: null });
+    assert.ok(!noTemplate.nodes.some(n => n.tip.includes(worker.job)));
+    assert.ok(labels(secondWorker).includes("w-verify-3fa9c1"));
+    assert.ok(!labels(secondWorker).includes("· verify"));
+    const copied: string[] = [];
+    firstWorker.nodes.find(n => n.label === "复制 attach")?.click?.({}, { ...cx, write_to_clipboard: (v: string) => copied.push(v) });
+    assert.deepEqual(copied, ["hc attach t9y"]);
+    secondWorker.nodes.find(n => n.label === "日志")?.click?.({}, cx);
+    assert.equal(overlays[0].props.terminal, "t9z");
+    const toggle = (row: Cell) => row.nodes.find(n => n.click && !n.label)?.click?.({}, cx);
+    toggle(main);
+    assert.equal(rows().length, 1);
+    assert.equal(panel.nodeRows(binding, { ...root, address: "t10" }).length, 3);
+    assert.equal(panel.nodeRows({ ...binding, id: 8 }, root).length, 3);
+    toggle(rows()[0]);
+    assert.equal(rows().length, 3);
+    const [finished] = panel.nodeRows(binding, { ...worker, template: "custom", state: "finished", exit_code: 1 });
+    assert.ok(!labels(finished).includes("custom"));
+    assert.ok(finished.nodes.some(n => n.tip === "custom"));
+    assert.ok(labels(finished).includes("日志"));
+    assert.ok(!labels(finished).includes("复制 attach"));
+    assert.ok(finished.nodes.some(n => n.tip.includes("code=1")));
+  } else if (scenario === "display") {
+    const header = (pools: unknown, autoMergeEnabled = false) => {
+      panel.snapshot = { workspaces: [], pools, autoMergeEnabled };
+      return panel.header("服务").nodes.map(n => n.label).join("");
+    };
+    const pools = { working: { used: 0, max: 4 }, mergeReview: { used: 1, max: 2 } };
+    assert.match(header(pools, true), /工单池0\/4审核池1\/2/);
+    assert.doesNotMatch(header(pools), /审核池|App 池|普通池/);
+    assert.match(header(undefined, true), /工单池—审核池—/);
+    for (const used of [null, NaN, -1, "0"]) {
+      assert.match(header({ working: { used, max: 4 } }), /工单池—/);
+    }
+    assert.match(header({ working: { used: 1, max: Infinity } }), /工单池—/);
+    assert.match(header({ working: { used: 0, max: 0 } }), /工单池0\/0/);
+
+    const row = (platform_hint: string, status = "working") =>
+      panel.row({ ...binding, status, platform_hint, repo_name: "demo", loop_state: null }, panel.snapshot, true).nodes;
+    assert.ok(row("General").some(n => n.label === "通用" && n.tip.includes("移动端")));
+    assert.ok(row("iOS/Android").some(n => n.label === "iOS/Android"));
+    assert.ok(!row("General", "queued").some(n => /识别中|通用/.test(n.label)));
+
+    const path = "/a long/path/中文/.worktrees/demo-7 ";
+    const tree = (status: string, worktree_path: string | null, recycled = false) =>
+      panel.treeCell({ ...binding, status, worktree_path, loop_state: recycled ? { worktree_recycled_at: 123 } : null }, panel.snapshot, 0).nodes;
+    for (const status of ["working", "publishing", "mr_open", "blocked", "failed", "timeout", "closed"]) {
+      const nodes = tree(status, path);
+      assert.ok(nodes.some(n => n.label === `worktree: ${path}` && n.tip === n.label), status);
+      if (status === "working") assert.ok(nodes.some(n => n.label === "暂无会话信息"));
+      if (status === "mr_open") assert.ok(nodes.some(n => n.label === "主控已回收"));
+      if (status === "blocked") assert.ok(nodes.some(n => n.label === "复制 herdr-ctl resume 7"));
+    }
+    assert.ok(tree("queued", path).some(n => n.label === `worktree（计划）: ${path}`));
+    assert.ok(tree("merged", path, true).some(n => n.label === `worktree（已回收）: ${path}`));
+    for (const empty of [null, "", "   "]) {
+      assert.ok(!tree("blocked", empty).some(n => /worktree|复制路径/.test(n.label)));
+    }
+    const copied: string[] = [];
+    const button = tree("working", path).find(n => n.label === "复制路径");
+    button?.click?.({}, { ...cx, write_to_clipboard: (value: string) => copied.push(value) });
+    assert.deepEqual(copied, [path]);
   } else {
     assert.equal(overlays.length, 2);
     const before = requests.length;

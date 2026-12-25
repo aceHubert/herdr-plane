@@ -3,7 +3,7 @@
 # 依赖：bun（如未装见 README「前置条件」：curl -fsSL https://bun.sh/install | bash）。
 # 用法：./install.sh          正常安装（已存在的同名模板内容变化时备份为 *.bak.*）
 #       FORCE=1 ./install.sh  直接覆盖，不备份
-# 各角色 Agent 启动命令通过 .env / .env.local 中的 EXECUTION_WORKER_COMMAND / REVIEW_WORKER_COMMAND / MERGE_REVIEWER_COMMAND 配置
+# 各角色 Agent 启动命令通过 .env / .env.local 中的 ORCHESTRATOR_COMMAND / WORKER_COMMAND / MERGE_REVIEWER_COMMAND 配置
 # （模板 frontmatter 的 command 用 {{变量名}} 引用，见 .env.example）。
 # 各机器的工具调用说明用 TOOLS_USE_PROMPT 配置（模板正文独占一行的 {{TOOLS_USE_PROMPT}} 在安装时替换，默认为空）。
 set -euo pipefail
@@ -65,7 +65,7 @@ if [ "$OS" != "Darwin" ]; then
   cat <<NEXT
 
 安装完成。剩余手动步骤（详见 LINUX.md）：
-  1. 确认仓库 .env 已无 CHANGEME，之后改 .env 只需 bun run restart 重启服务
+  1. 确认仓库 .env 已无 CHANGEME，修改启动命令后执行 bun run templates，修改服务配置后执行 bun run restart
   2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
   3. sudo loginctl enable-linger $(id -un)     # 保留 /run/user/$(id -u)，hc 的 socket 不随 SSH 退出被删除
   4. sudo systemctl link $UNIT && sudo systemctl enable --now plane-herdr
@@ -82,7 +82,7 @@ cat <<'NEXT'
 
 安装完成。剩余手动步骤（详见 README.md）：
   1. 确认仓库 .env 已无 CHANGEME（多 workspace 用 PLANE_WORKSPACES JSON；单 workspace 用 PLANE_WORKSPACE 三件套），
-     之后改 .env 只需 bun run restart 重启服务
+     修改启动命令后执行 bun run templates，修改服务配置后执行 bun run restart
   2. 确认服务和 Herdr 会话的 PATH 能找到 Bun、hc 与所选 Agent 命令（不足时在 .env 设置 EXTRA_PATH 后重跑本脚本）
   3. sudo pmset -c sleep 0                       # 插电不休眠（防止漏 Webhook、中断模拟器）
   4. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.herdr.mac-daemon.plist

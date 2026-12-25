@@ -1,4 +1,4 @@
-/** 状态同步（webhook 掉线补漏的 GitLab 侧）：mr_open 绑定与 MR 实际状态对账。
+/** 状态同步（webhook 掉线补漏的 GitLab 侧）：核对待审或返修受阻的 MR。
  * 做法：查 GitLab API 的 MR state，构造最小事件 payload 走 handleGitlabMrEvent 原路径，
  * 保证与真实 merge/close webhook 完全一致（含 worktree 清理、会话终止、关单、计数）。
  * 两个入口共用：herdr-ctl sync（手动）与 patrolOnce（每小时自动）。
@@ -21,7 +21,7 @@ async function fetchMr(gitlabUrl: string, token: string, projectId: number, mrIi
 }
 
 /**
- * 对账所有 mr_open 绑定：MR 实际已 merged/closed 但绑定停在 mr_open 的，按对应事件补收尾。
+ * 对账待审和返修受阻的绑定，MR 实际已 merged/closed 时按对应事件补收尾。
  * 返回对账修正的条数；GITLAB 未配置时返回 -1。
  */
 export async function syncMrStates(gitlabUrl: string, gitlabToken: string): Promise<number> {
@@ -30,7 +30,7 @@ export async function syncMrStates(gitlabUrl: string, gitlabToken: string): Prom
     return -1;
   }
   const rows = dbAll(
-    "SELECT * FROM work_bindings WHERE status = 'mr_open' "
+    "SELECT * FROM work_bindings WHERE status IN ('mr_open', 'blocked') "
     + "AND gitlab_project_id IS NOT NULL AND mr_iid IS NOT NULL");
   let fixed = 0;
   for (const row of rows) {
@@ -40,7 +40,7 @@ export async function syncMrStates(gitlabUrl: string, gitlabToken: string): Prom
       continue;
     }
     const action = mr.state === "merged" ? "merge" : mr.state === "closed" ? "close" : null;
-    if (!action) continue; // opened/locked 等状态本就该停在 mr_open
+    if (!action) continue; // opened/locked 等状态不改变本地绑定
     await handleGitlabMrEvent({
       object_kind: "merge_request",
       event_type: "merge_request",
