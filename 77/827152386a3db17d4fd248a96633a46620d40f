@@ -1,0 +1,49 @@
+LINUX.md
+  s_6aecb92253dddd::t_5b6741e0177b70 44,60-62
+docs/histories/2026-12/20261225-1638-fixed-env-location.md
+  s_6aecb92253dddd::t_7d70661fded5b1 5,13,18-19,23-25,29,32-33,37-40,42,47,50,53,62-64
+.env.example
+  s_6aecb92253dddd::t_5b6741e0177b70 2-5
+tests/env-file.test.ts
+  s_6aecb92253dddd::t_5daa13c231cc91 77,112
+src/env-file.ts
+  s_6aecb92253dddd::t_92f5ed529c9eef 2,15-21,29-31,77
+README.md
+  s_6aecb92253dddd::t_5b6741e0177b70 324,363,365-366,368,378-391,565-568,618
+scripts/gen-service.ts
+  s_6aecb92253dddd::t_92f5ed529c9eef 13,26
+scripts/install-herdr-templates.ts
+  s_6aecb92253dddd::t_92f5ed529c9eef 14,51
+AGENTS.md
+  s_6aecb92253dddd::t_5b6741e0177b70 10,38,40-42
+start-plane-herdr.command
+  s_6aecb92253dddd::t_92f5ed529c9eef 17-20
+install.sh
+  s_6aecb92253dddd::t_92f5ed529c9eef 15-18,20-23,26,74,100,104
+tests/install-script.test.ts
+  s_6aecb92253dddd::t_6cfc3578c72630 179-180
+  s_6aecb92253dddd::t_5daa13c231cc91 18,20,26,66-67,70,72-73,79-88,95-96,104,137-139,145-163
+  s_6aecb92253dddd::t_a62719cfba8297 165-178,181-192
+  s_6aecb92253dddd::t_b2ec83ee0a8c46 164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "77827152386a3db17d4fd248a96633a46620d40f",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_6aecb92253dddd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ab2e-073a-7af0-808d-97498d9719ef",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
