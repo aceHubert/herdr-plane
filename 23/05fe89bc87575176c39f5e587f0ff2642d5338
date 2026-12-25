@@ -1,0 +1,73 @@
+package.json
+  s_6aecb92253dddd::t_dc054a97d99d69 8,22-23
+docs/notify.md
+  s_6aecb92253dddd::t_0e89968f443bd2 72-80,114
+src/env-file.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 2-3,6,12-34,69-73
+src/systemd.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 23,31,42
+start-plane-herdr.command
+  s_6aecb92253dddd::t_cfb138ba75f070 7-8,18,42,54-55,59-62
+LINUX.md
+  s_6aecb92253dddd::t_0e89968f443bd2 44,47-51,60
+  s_6aecb92253dddd::t_d314d3240c165b 61
+tests/install-script.test.ts
+  s_6aecb92253dddd::t_58597d6abe8107 18,20-28,39,47-48,52,66-94
+  s_6aecb92253dddd::t_132406db038fb2 96-105,107,116-147
+  s_6aecb92253dddd::t_e0cbacd3b37b17 106,108-115
+  s_6aecb92253dddd::t_1a52454f7a06e8 95
+tests/env-file.test.ts
+  s_6aecb92253dddd::t_b56abec4d57370 77-112
+tests/mr-notify.test.ts
+  s_6aecb92253dddd::t_b56abec4d57370 280,284-288,296,302
+scripts/install-herdr-templates.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 14,51
+  s_6aecb92253dddd::t_e0cbacd3b37b17 4
+src/launchd.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 52,61,75
+AGENTS.md
+  s_6aecb92253dddd::t_0e89968f443bd2 10,38-40
+templates/README.md
+  s_6aecb92253dddd::t_0e89968f443bd2 16,38
+scripts/gen-service.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 7,13,26,69,79
+  s_6aecb92253dddd::t_e0cbacd3b37b17 6
+tests/systemd.test.ts
+  s_6aecb92253dddd::t_b56abec4d57370 15,24,31
+.env.example
+  s_6aecb92253dddd::t_0e89968f443bd2 2-4,132
+  s_6aecb92253dddd::t_e0cbacd3b37b17 6
+README.md
+  s_6aecb92253dddd::t_24e82766c5f820 319,323-325,363-377,381,391,485,551-552,557,602-604
+docs/histories/2026-12/20261225-1638-fixed-env-location.md
+  s_6aecb92253dddd::t_67f279ccaf2566 1-63
+src/config.ts
+  s_6aecb92253dddd::t_dc054a97d99d69 1,4,116-117
+install.sh
+  s_6aecb92253dddd::t_cfb138ba75f070 15-38,60-61,68-73,84,86-87,96,112,116
+uninstall.sh
+  s_6aecb92253dddd::t_cfb138ba75f070 66,81
+tests/launchd.test.ts
+  s_6aecb92253dddd::t_b56abec4d57370 19,51,56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2305fe89bc87575176c39f5e587f0ff2642d5338",
+  "prompts": {},
+  "humans": {
+    "h_8158b585b672a3": {
+      "author": "hubert <hubert@lejian.com>"
+    }
+  },
+  "sessions": {
+    "s_6aecb92253dddd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2ab2e-073a-7af0-808d-97498d9719ef",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hubert <hubert@lejian.com>"
+    }
+  }
+}
